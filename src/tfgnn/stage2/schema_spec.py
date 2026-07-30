@@ -237,7 +237,7 @@ _SPECS: tuple[EdgeSpec, ...] = (
         time_attr="first_seen_event_seq",
     ),
     # ---- derived co-use relations: ring structure, NOT database edge
-    # types. export_stage2_edges walks Party -(Party_Has_*)- endpoint
+    # types. export_relation_edges walks Party -(Party_Has_*)- endpoint
     # -(Party_Has_*)- Party at export time, so the schema is unchanged.
     # An edge exists only when two parties hold the same Device/IP, which
     # is what makes it discriminative: rings share endpoints at p=0.70 /

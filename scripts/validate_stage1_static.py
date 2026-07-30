@@ -879,7 +879,7 @@ def check_stage2_wiring() -> None:
     """Every Stage 2 relation is exportable, loadable, and capped.
 
     The three registries -- schema_spec._SPECS, load.ALL_RELATIONS, and the
-    branch chain in export_stage2_edges.gsql -- name the same relations, or a
+    branch chain in export_graph_edges.gsql -- name the same relations, or a
     relation is silently absent from every batch (spec without export), or the
     export dies at runtime (export without a GSQL branch). This is the same
     failure class as the weight_histogram install-group regression: wiring
@@ -908,7 +908,7 @@ def check_stage2_wiring() -> None:
             f"{sorted(set(PAIR_ONLY) - exported)}"
         )
 
-    gsql = (ROOT / "gsql/export/export_stage2_edges.gsql").read_text(
+    gsql = (ROOT / "gsql/export/export_graph_edges.gsql").read_text(
         encoding="utf-8"
     )
     unbranched = sorted(
@@ -916,7 +916,7 @@ def check_stage2_wiring() -> None:
     )
     if unbranched:
         problems.append(
-            f"export_stage2_edges.gsql has no branch for {unbranched}; the "
+            f"export_graph_edges.gsql has no branch for {unbranched}; the "
             "export aborts with unknown-relation at runtime"
         )
 
@@ -931,7 +931,7 @@ def check_stage2_wiring() -> None:
     )
     if unranged:
         problems.append(
-            f"export_stage2_vid_range has no branch for page-source types "
+            f"export_vertex_id_range has no branch for page-source types "
             f"{unranged}; their relations would export zero rows"
         )
 

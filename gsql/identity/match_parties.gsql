@@ -28,7 +28,7 @@ name collision plus a shared street address cleared threshold 1.0 and
 merged two mules into one Resolved_Entity. That deletes the ring
 structure the Stage 2 GNN exists to detect, before it can see it.
 
-The signal is moved, not dropped: export_stage2_edges derives
+The signal is moved, not dropped: export_relation_edges derives
 Party_Shares_Device / Party_Shares_IP (party-to-party, timestamped at
 the moment the SECOND party attaches to the endpoint) and the R-GCN
 reads ring co-use as message-passing structure.

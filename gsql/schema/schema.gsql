@@ -842,7 +842,7 @@ CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
                                 Stage 2 exists to detect. They feed the
                                 R-GCN instead, as the derived
                                 Party_Shares_Device / Party_Shares_IP
-                                relations in export_stage2_edges.
+                                relations in export_relation_edges.
   Five identity queries once carried the first four as string literals.
   One named a type that does not exist and three named types that must
   not participate, and every one of them failed silently: a literal that

@@ -149,7 +149,7 @@ stage1_pipeline:
     # or IP is several PEOPLE on one endpoint (a household, a fraud ring),
     # not one person with two records, so it must never argue for a merge.
     # That sharing is Stage 2 message-passing structure now -- the derived
-    # Party_Shares_Device / Party_Shares_IP relations in export_stage2_edges.
+    # Party_Shares_Device / Party_Shares_IP relations in export_relation_edges.
     identity_document_weight: 0.6
 
     # Partitions the SOURCE parties, which bounds @party_list on each PII

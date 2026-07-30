@@ -67,7 +67,7 @@ _FORWARD: tuple[str, ...] = (
     "Merchant_Assigned",
     # Derived co-use relations (ring structure) -- self-relations, so the
     # export emits BOTH ordered orientations into the one file and no
-    # reverse is generated here. See export_stage2_edges.gsql's header.
+    # reverse is generated here. See export_graph_edges.gsql's header.
     "Party_Shares_Device",
     "Party_Shares_IP",
 )
@@ -106,7 +106,7 @@ def _vid_range(
     """
     if node_type not in cache:
         result = client.run_installed_with_timeout(
-            "export_stage2_vid_range",
+            "export_vertex_id_range",
             {"node_type": node_type},
             timeout_s=timeout_s,
         )
@@ -168,7 +168,7 @@ def export_relation(
     total = 0
     while page <= hi:
         result = client.run_installed_with_timeout(
-            "export_stage2_edges",
+            "export_relation_edges",
             {
                 "relation": relation,
                 "build_id": build_id,
@@ -214,7 +214,7 @@ def export_vertex_maps(
         path = directory / f"vertexmap_{node_type}.parquet"
         if not path.is_file() or overwrite:
             result = client.run_installed_with_timeout(
-                "export_stage2_vertex_map", {"node_type": node_type},
+                "export_vertex_key_map", {"node_type": node_type},
                 timeout_s=timeout_s,
             )
             rows = _rows(result, "vertices")

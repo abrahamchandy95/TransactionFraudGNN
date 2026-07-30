@@ -123,7 +123,7 @@ CREATE OR REPLACE QUERY assert_resolved_entity(
                                  R-GCN reads that sharing instead, as the
                                  derived Party_Shares_Device /
                                  Party_Shares_IP relations in
-                                 export_stage2_edges.
+                                 export_relation_edges.
 
      The geography reason is the dangerous kind. Those three used to name
      types that did not exist. They exist now, so leaving them in this

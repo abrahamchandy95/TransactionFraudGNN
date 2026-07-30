@@ -247,7 +247,7 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     ),
     ScriptSpec(
         "export_resolved_entity_features",
-        "export/export_resolved_extity_features.gsql",
+        "export/export_resolved_entity_features.gsql",
         ("export_resolved_entity_features",),
         CORE,
     ),
@@ -315,12 +315,12 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     # Edge lists for the cuGraph-resident graph, plus the two vertex maps the
     # embedding join needs. getvid-based, so no 27M-row host-side id dict.
     ScriptSpec(
-        "export_stage2_edges",
-        "export/export_stage2_edges.gsql",
+        "export_graph_edges",
+        "export/export_graph_edges.gsql",
         (
-            "export_stage2_edges",
-            "export_stage2_vertex_map",
-            "export_stage2_vid_range",
+            "export_relation_edges",
+            "export_vertex_key_map",
+            "export_vertex_id_range",
         ),
         STAGE2,
     ),

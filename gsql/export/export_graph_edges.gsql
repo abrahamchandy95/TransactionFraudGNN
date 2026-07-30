@@ -1,10 +1,21 @@
 /*
 ======================================================================
-export_stage2_edges — the graph, as edge lists, for cuGraph
+export_graph_edges — the graph's STRUCTURE, for any GNN backend
+
+Three queries, and none of them is named after a pipeline phase, because a
+name should say what it EXPORTS, not who happens to consume it:
+
+  export_relation_edges   (src, dst, time) for one relation, paged
+  export_vertex_id_range  min/max getvid per page-source type (call FIRST)
+  export_vertex_key_map   (getvid, primary_id) for Card and Merchant
+
+They were export_stage2_edges / _vid_range / _vertex_map, in a file called
+export_stage2_edges.gsql. Renamed 2026-07-30: "stage2" named the caller, and
+the file did not hold only edges.
 ======================================================================
 One query per call, selected by `relation`, emitting (src, dst, time) for
-one relation of one build. The Stage 2 loader turns these into a
-GPU-resident cuGraph graph.
+one relation of one build. The loader turns these into a GPU-resident,
+time-sorted CSR per relation.
 
 ======================================================================
 WHY getvid AND NOT card_number
@@ -26,7 +37,7 @@ Embeddings have to join back onto the Stage 1 matrix on card_number and
 merchant_id, so those two types need (getvid, primary_id) pairs. That is
 14,363 + 639 rows, which is nothing. Payment_Transaction, Party and
 Merchant_Category get NO map: nothing joins to them.
-Run export_stage2_vertex_map for those two types.
+Run export_vertex_key_map for those two types.
 
 ======================================================================
 *** time IS THE LEAK CONTROL. READ THIS BEFORE CHANGING A time SOURCE. ***
@@ -108,7 +119,7 @@ pager that sweeps up from 0 and stops on the first empty page beyond the
 first — or that caps the sweep below the type's minimum vid — exports
 ZERO rows for every relation sourced from such a type, silently. The
 first live run of the loader did exactly that, for Party_Has_Card
-onward. The loader now calls export_stage2_vid_range for the source
+onward. The loader now calls export_vertex_id_range for the source
 type and walks [min_vid, max_vid], tolerating empty pages INSIDE the
 range (segments are sparse) and stopping only past max_vid.
 ======================================================================
@@ -116,7 +127,7 @@ range (segments are sparse) and stopping only past max_vid.
 
 USE GRAPH TF_GNN
 
-CREATE OR REPLACE QUERY export_stage2_edges(
+CREATE OR REPLACE QUERY export_relation_edges(
     STRING relation,
     STRING build_id = "",
     INT    page_start = 0,
@@ -291,9 +302,9 @@ USE GRAPH TF_GNN
 
 /*
 ======================================================================
-export_stage2_vid_range — getvid bounds per PAGE-SOURCE node type
+export_vertex_id_range — getvid bounds per PAGE-SOURCE node type
 ======================================================================
-Run BEFORE paging export_stage2_edges for any relation. See the PAGING
+Run BEFORE paging export_relation_edges for any relation. See the PAGING
 section above: getvid is segment-based, ranges start high (Party begins
 at ~69M on this instance), and a pager that assumes [0, N) exports zero
 rows silently. The four types below are exactly the page sources the
@@ -304,7 +315,7 @@ vertex_count == 0 means the type is empty (nothing loaded); min/max are
 meaningless then and the loader must not page at all.
 ======================================================================
 */
-CREATE OR REPLACE QUERY export_stage2_vid_range(
+CREATE OR REPLACE QUERY export_vertex_id_range(
     STRING node_type
 ) FOR GRAPH TF_GNN SYNTAX V2 {
 
@@ -344,7 +355,7 @@ USE GRAPH TF_GNN
 
 /*
 ======================================================================
-export_stage2_vertex_map — (getvid, primary_id) for Card and Merchant
+export_vertex_key_map — (getvid, primary_id) for Card and Merchant
 ======================================================================
 The ONLY two types that need one, because the embeddings join back onto
 the Stage 1 matrix on card_number and merchant_id. 14,363 + 639 rows.
@@ -354,7 +365,7 @@ needed downstream, and a 27M-row map would be the single largest
 host-side structure in Stage 2 for no purpose.
 ======================================================================
 */
-CREATE OR REPLACE QUERY export_stage2_vertex_map(
+CREATE OR REPLACE QUERY export_vertex_key_map(
     STRING node_type
 ) FOR GRAPH TF_GNN SYNTAX V2 {
 
