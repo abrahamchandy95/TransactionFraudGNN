@@ -136,12 +136,13 @@ class EdgeSpec:
     time_attr: str
 
     def __post_init__(self) -> None:
-        if not self.time_attr:
-            raise SchemaSpecError(
-                f"{self.name}: every exported relation must declare a time "
-                "attribute, or the sampler applies no temporal constraint "
-                "(DECISIONS_LEAK_CONTROL D3a)."
-            )
+        # The "must declare a time attribute" rule moved to _assert_contract,
+        # because the honest rule needs NOT_TIME_FILTERABLE, which is defined
+        # below this class. Stating it here forced every spec to name SOME
+        # attribute, and Card_Card -- which genuinely has none, it carries only
+        # `weight INT` -- satisfied that by naming `last_event_seq`, an
+        # attribute the schema never declares. A mandatory field answered with
+        # a fiction is worse than an empty one.
         if self.undirected and self.reverse_name is not None:
             raise SchemaSpecError(
                 f"{self.name}: an undirected edge is one object in TigerGraph "
@@ -190,22 +191,37 @@ _SPECS: tuple[EdgeSpec, ...] = (
         time_attr="edge_event_seq",
     ),
     # ---- the deduplicated pair graph: ALSO RECONSTRUCTS THE TARGET ----
+    # first_event_seq, NOT last_event_seq, and this is the one field on this
+    # spec that must not be "corrected" back. The edge is one row per (card,
+    # merchant) PAIR summarising many transactions, so the question it answers
+    # is "had these two interacted before t" -- and the pair has existed since
+    # its FIRST transaction. Filtering on last_event_seq deletes the whole pair
+    # whenever its most recent transaction is in the future, taking its
+    # legitimate past with it and biasing the graph toward dormant
+    # relationships. This said last_event_seq until 2026-07-31 while the export
+    # read first_event_seq; the export was right and this was inert, because
+    # nothing calls time_attr_for.
     EdgeSpec(
         name="Has_Interaction_With_Merchant",
         src=CARD,
         dst=MERCHANT,
         reverse_name=None,
         undirected=True,
-        time_attr="last_event_seq",
+        time_attr="first_event_seq",
     ),
     # ---- derived from the above, so transitively reconstructs it ----
+    # time_attr is EMPTY, and that is the honest declaration: schema.gsql gives
+    # Card_Card exactly one attribute, `weight INT`. There is no time on this
+    # edge to name -- its weight is a per-BUILD count of shared merchants, not
+    # an event -- which is precisely why it is in NOT_TIME_FILTERABLE. Naming
+    # `last_event_seq` here, as this did, invented a column.
     EdgeSpec(
         name="Card_Card",
         src=CARD,
         dst=CARD,
         reverse_name=None,
         undirected=True,
-        time_attr="last_event_seq",
+        time_attr="",
     ),
     # ---- SAFE to message-pass over: no card-merchant event in them ----
     EdgeSpec(
@@ -499,6 +515,26 @@ def _assert_contract() -> None:
             "That was a real bug once; do not reintroduce it by widening "
             "NOT_TIME_FILTERABLE."
         )
+    # TIME ATTRIBUTES, BOTH DIRECTIONS. A relation that carries messages must
+    # name the attribute its time comes from (D3a: exported untimed means
+    # sampled with no temporal constraint). A relation in NOT_TIME_FILTERABLE
+    # must name NOTHING, because it has no time -- and inventing a plausible
+    # attribute name to satisfy a mandatory field is how Card_Card came to
+    # declare `last_event_seq`, which schema.gsql does not give it.
+    for item in _SPECS:
+        untimeable = item.name in NOT_TIME_FILTERABLE
+        if not untimeable and not item.time_attr:
+            raise SchemaSpecError(
+                f"{item.name} carries messages but names no time attribute, so "
+                "the sampler would apply no temporal constraint to it "
+                "(DECISIONS_LEAK_CONTROL D3a)."
+            )
+        if untimeable and item.time_attr:
+            raise SchemaSpecError(
+                f"{item.name} is in NOT_TIME_FILTERABLE -- it has no per-event "
+                f"time -- yet declares time_attr={item.time_attr!r}. Naming an "
+                "attribute here claims a filter that cannot be applied."
+            )
     # Every directed spec must name a reverse, or D3c's pairing is impossible.
     for item in _SPECS:
         if not item.undirected and item.reverse_name is None:

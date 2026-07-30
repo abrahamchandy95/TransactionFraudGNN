@@ -875,6 +875,39 @@ def check_match_surface() -> None:
     print("  match surface: six entries, byte-identical in all five files")
 
 
+def _export_branch(gsql: str, relation: str) -> str | None:
+    """The body of one `relation == "X" THEN` branch in the export query."""
+    marker = f'relation == "{relation}"'
+    start = gsql.find(marker)
+    if start < 0:
+        return None
+    nxt = gsql.find('relation == "', start + len(marker))
+    end = gsql.find("PRINT @@rows", start) if nxt < 0 else nxt
+    return gsql[start : end if end > start else len(gsql)]
+
+
+def _edgerow_time_expression(branch: str) -> str | None:
+    """The THIRD argument of the branch's ``EdgeRow(...)`` -- its time value."""
+    at = branch.find("EdgeRow(")
+    if at < 0:
+        return None
+    depth, current, args = 0, "", []
+    for char in branch[at + len("EdgeRow(") :]:
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth == 0:
+            args.append(current)
+            break
+        elif char == ")":
+            depth -= 1
+        if char == "," and depth == 0:
+            args.append(current)
+            current = ""
+            continue
+        current += char
+    return args[2].strip() if len(args) >= 3 else None
+
+
 def check_stage2_wiring() -> None:
     """Every Stage 2 relation is exportable, loadable, and capped.
 
@@ -892,6 +925,7 @@ def check_stage2_wiring() -> None:
         message_triple_of,
         pyg_metadata,
     )
+    from tfgnn.stage2.schema_spec import spec as edge_spec
 
     problems: list[str] = []
     passing = {item.name for item in message_passing_specs()}
@@ -919,6 +953,45 @@ def check_stage2_wiring() -> None:
             f"export_graph_edges.gsql has no branch for {unbranched}; the "
             "export aborts with unknown-relation at runtime"
         )
+
+    # *** time_attr MUST NAME THE ATTRIBUTE THE EXPORT ACTUALLY READS. ***
+    # These are two independent statements of the same fact -- a Python
+    # declaration and a GSQL expression -- and nothing forced them to agree.
+    # Has_Interaction_With_Merchant declared last_event_seq while the export
+    # read first_event_seq, which are not interchangeable: filtering a
+    # deduplicated pair on its LAST transaction deletes the pair whenever that
+    # transaction is in the future, discarding its legitimate past. It went
+    # unnoticed because time_attr's only reader, graph.time_attr_for, is called
+    # by nothing -- so the declaration was free to be wrong.
+    for relation in sorted(exported):
+        branch = _export_branch(gsql, relation)
+        if branch is None:
+            continue  # already reported as unbranched above
+        declared = edge_spec(relation).time_attr
+        read = _edgerow_time_expression(branch)
+        if read is None:
+            problems.append(
+                f"{relation}: export branch builds no EdgeRow, so nothing "
+                "carries a time into the graph"
+            )
+        elif "." in read:
+            attribute = read.split(".", 1)[1].strip()
+            if attribute != declared:
+                problems.append(
+                    f"{relation}: schema_spec declares time_attr="
+                    f"{declared!r} but the export branch emits {read!r}. "
+                    "One of the two is wrong about which column is the "
+                    "temporal guarantee."
+                )
+        elif declared not in branch:
+            # A computed local (the derived co-use relations build `seq` from
+            # two stamps). Then the branch must at least READ the declared
+            # attribute somewhere, or the declaration is unmoored.
+            problems.append(
+                f"{relation}: export emits computed {read!r} and its branch "
+                f"never reads {declared!r}, which schema_spec declares as its "
+                "time attribute"
+            )
 
     # Every page-SOURCE type needs a vid-range branch: getvid does not start
     # at zero (Party begins at ~69M), so a source type the range query cannot
