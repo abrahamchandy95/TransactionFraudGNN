@@ -27,7 +27,7 @@ fresh instance and nothing else.
 The default set used to be the CORE group, flat. But ``config.yaml`` has
 ``stage1_pipeline.optional.louvain: true``, and with louvain enabled
 ``pipeline.build_calls`` emits ``louvain_card`` / ``louvain_merchant`` -- both
-registered OPTIONAL, so neither was installed. ``bash scripts/run_stage1.sh``
+registered OPTIONAL, so neither was installed. ``bash scripts/run_all.sh``
 therefore installed a set that could not serve the run it was about to start,
 and failed on a missing REST endpoint partway into the first build, AFTER
 ``reset_build`` had already destroyed the previous one. It never bit only

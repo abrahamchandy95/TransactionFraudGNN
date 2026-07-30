@@ -85,7 +85,7 @@ sampling. ``fanout.NeighborFanout`` is passed straight through to
 IMPORT IS DEFERRED, DELIBERATELY
 ======================================================================
 cugraph/cudf are Linux+CUDA only and are NOT in requirements.txt (see
-requirements-stage2.txt for why). Importing at module scope would break Stage 1
+requirements.txt's RAPIDS note for why). Importing at module scope would break Stage 1
 on the development Mac, so the import happens inside ``_import_cugraph`` and
 raises something actionable if it is missing.
 """

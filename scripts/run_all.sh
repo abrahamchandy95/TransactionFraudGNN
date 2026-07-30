@@ -3,12 +3,13 @@
 # EVERYTHING, one command: install queries -> entity resolution -> communities
 # -> features -> export -> Stage 1 (XGBoost) -> Stage 2 (R-GCN + XGBoost).
 #
-#   scripts/run_all.sh                    full run
-#   scripts/run_all.sh --stage1-only      stop after Stage 1
-#   scripts/run_all.sh --stage2-only      reuse Stage 1's build, skip to the GNN
-#   scripts/run_all.sh --pair-graph       Stage 2 on the 382k-edge graph, not 81M
-#   scripts/run_all.sh --from-export      reuse the feature build AND fact export
-#   scripts/run_all.sh --dry-run          validate and print the plan, touch nothing
+#   scripts/run_all.sh                 everything
+#   scripts/run_all.sh --no-gnn        stop after the XGBoost arms
+#   scripts/run_all.sh --gnn-only      reuse the feature build, skip to the R-GCN
+#   scripts/run_all.sh --lift-only     four-arm comparison + charts, from disk
+#   scripts/run_all.sh --from-export   reuse the feature build AND the fact export
+#   scripts/run_all.sh --pair-graph    small-graph export smoke; CANNOT train
+#   scripts/run_all.sh --dry-run       validate and print the plan, write nothing
 #
 # ASSUMES: the TF_GNN schema exists and the data is loaded. It does NOT create
 # the schema -- the REST++ secret is minted per graph in Savanna, so a graph that
@@ -51,11 +52,12 @@ cd "${ROOT}"
 export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 export PYTHONUNBUFFERED=1
 
-STAGE1_ONLY=0; STAGE2_ONLY=0; PAIR_GRAPH=0; FROM_EXPORT=0; DRY_RUN=0
+NO_GNN=0; GNN_ONLY=0; LIFT_ONLY=0; PAIR_GRAPH=0; FROM_EXPORT=0; DRY_RUN=0
 for argument in "$@"; do
   case "${argument}" in
-    --stage1-only) STAGE1_ONLY=1 ;;
-    --stage2-only) STAGE2_ONLY=1 ;;
+    --no-gnn)      NO_GNN=1 ;;
+    --gnn-only)    GNN_ONLY=1 ;;
+    --lift-only)   LIFT_ONLY=1 ;;
     --pair-graph)  PAIR_GRAPH=1 ;;
     --from-export) FROM_EXPORT=1 ;;
     --dry-run)     DRY_RUN=1 ;;
@@ -86,14 +88,21 @@ if [[ ! -x "${PYTHON}" ]]; then
 fi
 
 step "0/8  dependencies"
+# ONE requirements file, both halves. torch and torch-geometric used to be
+# installed ad hoc on the line below this one, from a separate
+# requirements-stage2.txt that claimed to be Linux-only and was not.
 "${PYTHON}" -m pip install --quiet --upgrade pip
 "${PYTHON}" -m pip install --quiet -r requirements.txt
-# Stage 2 needs torch; cugraph/cudf are Linux+CUDA and are NOT installed here.
-# The backend raises an actionable error if they are missing, so a Mac run still
-# gets through Stage 1 and the torch half of Stage 2.
-if [[ "${STAGE1_ONLY}" -eq 0 ]]; then
-  "${PYTHON}" -m pip install --quiet torch torch-geometric || \
-    echo "  NOTE torch install failed; Stage 2 will not run"
+
+# The four-arm comparison reads the matrix and the embeddings off DISK, so it
+# needs neither TigerGraph nor a GPU. Exiting here is what makes the
+# two-machine split's last step a normal run rather than a remembered
+# incantation.
+if [[ "${LIFT_ONLY}" -eq 1 ]]; then
+  step "LIFT  four arms + charts (reuses the matrix and the embeddings)"
+  "${PYTHON}" -m baseline.train_xgboost --variant all
+  "${PYTHON}" -m tfgnn.report
+  echo; echo "--lift-only: done. Nothing was read from TigerGraph."; exit 0
 fi
 
 step "1/8  static validation (no TigerGraph)"
@@ -134,7 +143,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "${STAGE2_ONLY}" -eq 0 ]]; then
+if [[ "${GNN_ONLY}" -eq 0 ]]; then
   if [[ "${FROM_EXPORT}" -eq 0 ]]; then
     step "4/8  CREATE + INSTALL all queries (core, optional, stage2 exporters)"
     # ALWAYS, AND THIS IS THE ONLY PLACE IT NEEDS TO HAPPEN. There is no
@@ -188,8 +197,8 @@ if [[ "${STAGE2_ONLY}" -eq 0 ]]; then
   "${PYTHON}" -m tfgnn.report
 fi
 
-if [[ "${STAGE1_ONLY}" -eq 1 ]]; then
-  echo; echo "--stage1-only: stopping here."; exit 0
+if [[ "${NO_GNN}" -eq 1 ]]; then
+  echo; echo "--no-gnn: stopping after the XGBoost arms."; exit 0
 fi
 
 RELATIONS_FLAG=""

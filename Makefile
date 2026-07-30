@@ -1,148 +1,118 @@
-# TF_GNN — top-level entry point.
+# TF_GNN — transaction fraud detection over TigerGraph.
 #
-# ONE COMMAND FOR EVERYTHING:
+# ======================================================================
+# THREE TARGETS. THAT IS THE WHOLE INTERFACE.
+# ======================================================================
 #
-#     make
+#     make            everything, end to end
+#     make check      validate and print the plan. Writes NO data.
+#     make report     redraw the charts from artifacts already on disk.
 #
-# THIS IS THE ONLY COMMAND YOU NEED once the loader has finished. It creates
-# .venv if missing, installs dependencies, runs the offline checks, preflights
-# the instance, CREATEs and INSTALLs every query, then runs Stage 1 AND Stage 2:
-# entity resolution, communities, features, export, assemble, the three XGBoost
-# arms, the graph export, the R-GCN and the fourth (embedding) arm.
+# `make` assumes the schema exists and the data is loaded. Neither this file
+# nor run_all.sh creates the schema or loads rows -- the REST++ secret is
+# minted per graph in Savanna, so a graph that does not exist cannot be reached
+# with these credentials, and there is no loading job here. Both live in
+# tf_gnn_loader_v2.
 #
-# There is NO separate install step to remember -- installing is step 4/8 of the
-# run itself, and it is unconditional on purpose. TigerGraph silently ignores
-# unknown query parameters, so a query whose signature changed would otherwise
-# keep serving its old compiled body and quietly return the old answer.
+# ======================================================================
+# WHAT `make` ACTUALLY RUNS
+# ======================================================================
+# One pipeline in two halves, and the second one is measured against the first:
 #
-# It delegates to scripts/run_all.sh, which owns the order and prints a reason
-# next to every step -- this file adds no logic, so the two cannot disagree.
+#   GRAPH FEATURES + BOOSTING
+#     entity resolution -> communities -> centrality -> aggregates, once per
+#     forward-chaining snapshot; export the fact table; assemble the matrix;
+#     then three XGBoost arms (raw, + aggregates, + graph).
 #
-# ASSUMES THE SCHEMA EXISTS AND THE DATA IS LOADED. Neither this repo nor
-# run_all.sh creates the schema or loads rows: the REST++ secret is minted per
-# graph in Savanna, so a graph that does not exist cannot be reached with these
-# credentials, and there is no loading job here. Both live in tf_gnn_loader_v2.
+#   GNN EMBEDDINGS + BOOSTING
+#     materialise the link-prediction target, export the graph, train the
+#     R-GCN, then a FOURTH XGBoost arm on its embeddings.
 #
-# Narrower entry points, all of which take the same flags:
+# So both halves end in XGBoost. That is the point: the R-GCN's value is a
+# PAIRED BOOTSTRAP of the fourth arm against the third, not a number the GNN
+# reports about itself.
 #
-#     make dry-run        validate and print the plan; touch nothing
-#     make stage1         stop after the Stage 1 arms      <-- no GPU needed
-#     make stage2         reuse Stage 1's build, skip to the GNN  <-- needs CUDA
-#     make gnn-lift       the fourth arm + THE GNN LIFT (alias: fourth-arm)
-#     make pair-graph     Stage 2 export smoke on the small graph (cannot train)
-#     make report         re-draw the charts from existing artifacts
-#     make offline        the two checks that need no TigerGraph at all
+# Installing every query is step 4 of the run and is unconditional on purpose:
+# TigerGraph silently ignores unknown query parameters, so a query whose
+# signature changed would otherwise keep serving its old compiled body and
+# quietly return the old answer. There is no separate install command.
 #
-# Running Stage 1 and Stage 2 on DIFFERENT machines is supported and is the
-# intended topology. See the two-machine block further down for the three steps
-# and what to copy between them.
+# ======================================================================
+# NARROWER RUNS: ARGS=, NOT MORE TARGETS
+# ======================================================================
+#     make ARGS=--no-gnn        stop after the XGBoost arms
+#     make ARGS=--gnn-only      reuse the feature build, skip to the R-GCN
+#     make ARGS=--lift-only     four arms + charts, read from disk only
+#     make ARGS=--from-export   reuse the feature build AND the fact export
+#     make ARGS=--pair-graph    small-graph export smoke; CANNOT train
 #
-# Per-stage targets are in Makefile.stage1.inc and are still available:
+# --pair-graph excludes Card_Merchant_Transaction, and the training seeds ARE
+# that relation's edges, so it proves the export path and stops there.
 #
-#     make -f Makefile.stage1.inc stage1-features
+# ======================================================================
+# TWO MACHINES: features where there is no GPU, the R-GCN where there is
+# ======================================================================
+# The Stage 2 graph is GPU-resident -- the sampler walks CSRs already in device
+# memory -- while the feature build needs only TigerGraph, pandas and XGBoost.
+# Splitting them is the intended topology, not a workaround. Three steps,
+# because the lift needs the matrix AND the embeddings in one place:
 #
-# ARGS= passes anything straight through to run_all.sh:
+#   1. CPU box   make ARGS=--no-gnn
+#   2.           copy data/stage1/export/dimensions/  -> GPU box   (small)
+#      GPU box   make ARGS=--gnn-only
+#   3.           copy artifacts/stage2/embeddings/    -> CPU box   (~4 MB)
+#      CPU box   make ARGS=--lift-only
 #
-#     make ARGS="--from-export --pair-graph"
+# Move the megabytes, not the gigabytes: embeddings are ~15k x 64 float32; the
+# matrix is 22M rows. Both machines talk to the SAME TigerGraph, so the GPU box
+# needs .env and network reach.
+#
+# The sampler backend is `torch`, NOT cuGraph. It is GPU-resident too and its
+# temporal guarantee is STRONGER -- per-seed exact rather than per-fold.
+# `--backend cugraph` is refused with an explanation; see
+# src/tfgnn/stage2/cugraph_backend.py for the three things left to finish.
+#
+# ======================================================================
+# RERUNNING ONE STEP
+# ======================================================================
+# These were once a dozen Make targets in a separate include. They are one-line
+# module invocations, so they did not earn targets -- and the include's
+# whole-pipeline target was a WEAKER duplicate of `make`, with a non-blocking
+# preflight and an install set that omitted the graph exporters.
+#
+#     .venv/bin/python -m tfgnn.tigergraph.preflight        auth + schema
+#     .venv/bin/python -m tfgnn.tigergraph.install_gsql     CREATE + INSTALL
+#     .venv/bin/python -m tfgnn.tigergraph.pipeline         the feature build
+#     .venv/bin/python -m tfgnn.tigergraph.pipeline --list  resolve + print only
+#     .venv/bin/python -m tfgnn.tigergraph.export           the fact table
+#     .venv/bin/python -m tfgnn.tigergraph.assemble         join the matrix
+#     .venv/bin/python -m tfgnn.tigergraph.target_edges     the LP target edge
+#     .venv/bin/python -m baseline.train_xgboost --variant all
+#
+# The feature build is resumable: `pipeline --from-index N` picks up where a
+# failed run stopped, which matters because it is the expensive step.
 
 PYTHON ?= .venv/bin/python
 ARGS ?=
 
 .DEFAULT_GOAL := all
+.PHONY: all check report
 
-.PHONY: all dry-run stage1 stage2 gnn-lift fourth-arm pair-graph offline report help
-
-# Everything, Stage 1 and Stage 2, in one command.
+# Everything. The only command needed once the loader has finished.
 all:
 	bash scripts/run_all.sh $(ARGS)
 
-# Stops before anything is written to the graph, but AFTER connecting: it
-# resolves the real cutoffs off derive_build_plan and prints the whole call list,
-# so train_folds is expanded and a fold_source disagreement surfaces here rather
-# than 40 minutes into a build. Worth running first on a fresh load.
-dry-run:
+# Offline checks, then a CONNECTED plan: it resolves the real cutoffs off
+# derive_build_plan and prints the whole call list, so the fold expansion and
+# any fold_source disagreement surface here rather than 40 minutes into a
+# build. It INSTALLS query definitions -- which is not data -- because the plan
+# is resolved by calling a query, and an uninstalled query has no endpoint.
+check:
 	bash scripts/run_all.sh --dry-run $(ARGS)
 
-# ----------------------------------------------------------------------
-# TWO MACHINES: Stage 1 where there is no GPU, Stage 2 where there is.
-# ----------------------------------------------------------------------
-# The Stage 2 graph is GPU-RESIDENT: the sampler walks CSRs already in device
-# memory, so Stage 2 wants the NVIDIA box while Stage 1 needs only TigerGraph,
-# pandas and XGBoost. Splitting them is the intended topology, not a workaround.
-#
-# The backend is `torch` (tfgnn.stage2.sampler), NOT cuGraph. It is GPU-resident
-# too and its temporal guarantee is STRONGER -- per-seed exact rather than
-# per-fold, so it avoids the ~10-month within-fold coarsening cuGraph would
-# cost. `--backend cugraph` is refused with an explanation; see
-# stage2/cugraph_backend.py for the three things left to finish there.
-#
-# It is THREE steps, because the fourth arm is where Stage 2's value is actually
-# measured and it needs the matrix AND the embeddings in one place:
-#
-#   1. mac      make stage1
-#   2.          copy data/stage1/export/dimensions/ -> NVIDIA   (small)
-#      NVIDIA   make stage2          (the fourth arm SKIPS here: no matrix)
-#   3.          copy artifacts/stage2/embeddings/ -> mac        (~4 MB)
-#      mac      make gnn-lift
-#
-# The direction is deliberate: embeddings are ~15k rows x 64 float32; the matrix
-# is 22M rows. Move the megabytes, not the gigabytes.
-#
-# Both machines talk to the SAME TigerGraph, so the NVIDIA box needs .env and
-# network reach. It does NOT need Stage 1's fact export or matrix to build the
-# graph -- `stage2.run --export-only` pulls the edges from TigerGraph itself.
-# It DOES need dimensions/, which is where it reads the build ids and the node
-# features (see stage2/load.py and run.py:_build_ids).
-#
-# --stage2-only skips the INSTALL, which is fine only because machine 1 already
-# installed every query including the Stage 2 exporter against the shared
-# instance. If you have not run `make stage1` first, run `make` there once or
-# install explicitly.
-stage1:
-	bash scripts/run_all.sh --stage1-only $(ARGS)
-
-stage2:
-	bash scripts/run_all.sh --stage2-only $(ARGS)
-
-# THE GNN LIFT: run this on the machine holding the matrix, once the Stage 2
-# embeddings have been copied back. Produces the one number that says whether
-# the R-GCN was worth it.
-#
-# IT IS `--variant all`, NOT `--variant raw_plus_embeddings`, AND THAT MATTERS.
-# The single-variant path trains and saves that arm and computes NO lift --
-# `run_variant` returns, and only `run_all` builds the comparison. The GNN lift
-# is a PAIRED bootstrap of raw_plus_graph against raw_plus_embeddings, so both
-# arms' predictions must exist in one process on identical rows. That is why all
-# four are retrained rather than reloaded: pairing against a prediction column
-# saved by an earlier run could silently pair different rows.
-#
-# If artifacts/stage2/embeddings/ is absent the embedding arm is SKIPPED with a
-# NOTE and you get the three Stage 1 arms again -- check the output actually
-# names raw_plus_embeddings.
-gnn-lift:
-	$(PYTHON) -m baseline.train_xgboost --variant all
-
-# Kept as an alias, because "the fourth arm" is what the docs call it.
-fourth-arm: gnn-lift
-
-pair-graph:
-	bash scripts/run_all.sh --pair-graph $(ARGS)
-
-# Charts for whatever artifacts exist: test AUC-PR per arm with bootstrap
-# intervals, every lift on an axis centred on zero, F1 at the operating
-# threshold, and the R-GCN loss curve. Reads artifacts only -- never touches
-# TigerGraph, so it is safe to re-run any time.
-# Writes artifacts/report.png. matplotlib on the Agg backend, selected before
-# pyplot is imported, so it renders headless on the GPU box.
+# Test AUC-PR per arm with bootstrap intervals, every lift on an axis centred
+# on zero, F1 at the operating threshold, and the R-GCN loss curve. Reads
+# artifacts only, never TigerGraph, so it is safe to re-run any time. Writes
+# artifacts/report.png via matplotlib on the Agg backend, so it works headless.
 report:
 	$(PYTHON) -m tfgnn.report
-
-# No TigerGraph needed. The static checker plus the synthetic end-to-end run.
-offline:
-	$(PYTHON) scripts/validate_stage1_static.py
-	$(PYTHON) scripts/smoke_stage1_offline.py
-
-help:
-	@sed -n '1,40p' Makefile
-
-include Makefile.stage1.inc

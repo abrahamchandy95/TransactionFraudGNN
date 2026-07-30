@@ -43,7 +43,7 @@ GROUPS
              and install_gsql's default set includes whatever the configured
              plan actually calls -- derived from pipeline.build_calls, so the
              install set and the call set cannot disagree. Installing the group
-             list literally is what made run_stage1.sh die on a missing
+             list literally is what made a full run die on a missing
              louvain_card endpoint mid-build while config.yaml had
              `optional.louvain: true`. The three no flag reaches -- both
              hierarchical WCC sweeps and permutation_control -- still need

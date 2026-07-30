@@ -1,3 +1,12 @@
+# Every dependency, both halves of the pipeline, one file.
+#
+# requirements-stage2.txt is merged in here and deleted. It only ever held TWO
+# installable lines -- torch and torch-geometric -- and its header's claim that
+# "nothing here is installable on macOS" was wrong about both: they resolve to
+# CPU wheels on macOS and CUDA wheels on Linux, and pip picks. The RAPIDS names
+# it also listed were commented out, so the file was never the platform hazard
+# it described itself as.
+
 pyTigerGraph>=1.8
 PyYAML==6.0.3
 pydantic>=2
@@ -8,6 +17,29 @@ numpy>=1.26
 xgboost>=2
 scikit-learn>=1.4
 matplotlib>=3.8
+
+# The R-GCN half. CPU wheels on macOS, CUDA wheels on the GPU box.
+torch>=2.9
+torch-geometric>=2.7
+
+# type stubs
 pandas-stubs==3.0.3.260530
 types-PyYAML==6.0.12.20260518
 scikit-learn-stubs==0.0.3
+
+# ----------------------------------------------------------------------
+# NOT INSTALLED, AND NOT CURRENTLY REACHABLE: RAPIDS / cuGraph
+# ----------------------------------------------------------------------
+# `--backend cugraph` is refused by tfgnn.stage2.run: that backend is not wired
+# to the training loop and would leak (see stage2/cugraph_backend.py for the
+# three specifics). The torch sampler is the supported path and its temporal
+# guarantee is STRONGER -- per-seed exact rather than per-fold.
+#
+# If it is ever finished, install from NVIDIA's index pinned to the box's CUDA
+# version -- NOT from PyPI proper, where these names resolve to nothing:
+#
+#     pip install --extra-index-url=https://pypi.nvidia.com \
+#         cugraph-cu12 cugraph-pyg-cu12 cudf-cu12
+#
+# Left commented deliberately. An uncommented `cugraph` line would make this
+# file look installable when it is not.

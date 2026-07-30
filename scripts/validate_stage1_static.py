@@ -334,7 +334,7 @@ def check_pipeline(catalogue: dict[str, Query]) -> None:
     #
     #   config.yaml enables optional.louvain, so build_calls emits louvain_card /
     #   louvain_merchant, but both are OPTIONAL scripts and `make stage1-install`
-    #   installed the CORE group only. run_stage1.sh would have died on a missing
+    #   installed the CORE group only. the runner would have died on a missing
     #   REST endpoint partway into the first build, AFTER reset_build destroyed
     #   the previous one. It never bit because the archived runs went through
     #   run_all.sh, which passes --include-optional.

@@ -25,7 +25,7 @@ creates `.venv` if it is missing, installs the Python dependencies, and stops on
 the first failure:
 
 ```bash
-scripts/run_stage1.sh
+make ARGS=--no-gnn
 ```
 
 That is: static validation → offline smoke test → preflight → CREATE and INSTALL
@@ -36,15 +36,15 @@ exists. It tees a timestamped log to `logs/stage1/`, and on failure it prints th
 `--from-index` needed to resume, because the feature build is the expensive part
 and it is resumable.
 
-`make -f Makefile.stage1.inc stage1-all` is the same run — the target delegates
+`make ARGS=--no-gnn` is the same run — the target delegates
 to this script rather than re-chaining the steps, so the two cannot drift.
 
 Flags, and the same names work as `ARGS=` on the make target:
 
 ```bash
-scripts/run_stage1.sh --dry-run       # stop before anything is written to the graph
-scripts/run_stage1.sh --skip-install  # queries already installed
-scripts/run_stage1.sh --from-export   # reuse the existing feature build
+make check                           # stop before anything is written to the graph
+
+make ARGS=--from-export              # reuse the existing feature build
 ```
 
 For Stage 2 as well, use `scripts/run_all.sh` — it wraps the same ground and then
@@ -94,15 +94,15 @@ pipeline before paying for the transaction path.
 Or a stage at a time:
 
 ```bash
-make -f Makefile.stage1.inc stage1-validate    # offline. No TigerGraph.
-make -f Makefile.stage1.inc stage1-smoke       # offline end-to-end, synthetic graph.
-make -f Makefile.stage1.inc stage1-preflight   # auth, r3 schema, installed queries.
-make -f Makefile.stage1.inc stage1-install     # CREATE then INSTALL what the config calls.
-make -f Makefile.stage1.inc stage1-plan        # resolve cutoffs, print the calls.
-make -f Makefile.stage1.inc stage1-features    # the build. The expensive one.
-make -f Makefile.stage1.inc stage1-export      # fact table.
-make -f Makefile.stage1.inc stage1-assemble    # join into the training matrix.
-make -f Makefile.stage1.inc stage1-train       # three arms.
+.venv/bin/python scripts/validate_stage1_static.py   # offline. No TigerGraph.
+.venv/bin/python scripts/smoke_stage1_offline.py     # offline end-to-end, synthetic graph.
+.venv/bin/python -m tfgnn.tigergraph.preflight       # auth, schema, installed queries.
+.venv/bin/python -m tfgnn.tigergraph.install_gsql    # CREATE then INSTALL.
+.venv/bin/python -m tfgnn.tigergraph.pipeline --list # resolve cutoffs, print the calls.
+.venv/bin/python -m tfgnn.tigergraph.pipeline        # the build. The expensive one.
+.venv/bin/python -m tfgnn.tigergraph.export          # fact table.
+.venv/bin/python -m tfgnn.tigergraph.assemble        # join into the training matrix.
+.venv/bin/python -m baseline.train_xgboost --variant all   # the arms.
 ```
 
 ## Order of operations
@@ -319,7 +319,7 @@ python -m tfgnn.tigergraph.pipeline --list                 # numbered call list
 python -m tfgnn.tigergraph.pipeline --from-index 24        # resume
 python -m tfgnn.tigergraph.pipeline --builds b_test        # one build only
 python -m tfgnn.tigergraph.pipeline --no-export            # skip dimension export
-scripts/run_stage1.sh --from-export                        # reuse the build
+make ARGS=--from-export                                   # reuse the build
 ```
 
 Resuming mid-build is safe: the previous calls' state is in the graph. Resuming
