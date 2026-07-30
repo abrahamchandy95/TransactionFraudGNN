@@ -144,10 +144,13 @@ stage1_pipeline:
     email_weight: 0.5
     name_weight: 0.2
     phone_weight: 0.5
-    # fraud PII the kit ships no weights for. 0 disables a signal.
+    # fraud PII the kit ships no weight for. 0 disables the signal.
+    # device_weight and ip_weight are DELETED, not zeroed: a shared device
+    # or IP is several PEOPLE on one endpoint (a household, a fraud ring),
+    # not one person with two records, so it must never argue for a merge.
+    # That sharing is Stage 2 message-passing structure now -- the derived
+    # Party_Shares_Device / Party_Shares_IP relations in export_stage2_edges.
     identity_document_weight: 0.6
-    device_weight: 0.6
-    ip_weight: 0.3
 
     # Partitions the SOURCE parties, which bounds @party_list on each PII
     # vertex -- what stops one shared birthdate accumulating the whole roster
@@ -161,7 +164,8 @@ stage1_pipeline:
     # ABSOLUTE one matters more: 50 records is a chain, not a person, and 50
     # out of 8,000 passes any fraction test. Read
     # worst_hub_per_relation_in_largest_entity before tightening anything --
-    # a big number on Party_Has_Device is a fraud ring, not a bug.
+    # a big number on Party_Has_Identity_Document can be synthetic identity,
+    # where the merge is correct rather than a bug.
     max_member_count: 50
     max_component_fraction: 0.05
 

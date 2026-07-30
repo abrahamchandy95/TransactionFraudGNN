@@ -108,6 +108,14 @@ _DEFAULTS: dict[str, tuple[int, int]] = {
     # ~64 merchants per category, and category nodes carry almost no
     # information, so keep it tiny.
     "Merchant_Assigned": (4, 2),
+    # ---- derived co-use relations (Party-Party via a shared Device/IP) ----
+    # The ring signal. Upstream clamps rings at 150 members joining the
+    # shared endpoint with p=0.70 (device) / 0.60 (IP), so a party's co-user
+    # degree tops out around ~105 and is usually far smaller; 10 samples a
+    # ring without letting one own the batch. The export additionally
+    # excludes endpoints shared by 1000+ parties as pathological hubs.
+    "Party_Shares_Device": (10, 5),
+    "Party_Shares_IP": (10, 5),
 }
 
 #: Directions where the DESTINATION side is a measured hub. Raising a cap on

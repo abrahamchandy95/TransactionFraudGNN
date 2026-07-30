@@ -29,7 +29,8 @@
 #     make stage1         stop after the Stage 1 arms      <-- no GPU needed
 #     make stage2         reuse Stage 1's build, skip to the GNN  <-- needs CUDA
 #     make gnn-lift       the fourth arm + THE GNN LIFT (alias: fourth-arm)
-#     make pair-graph     Stage 2 on the 382k-edge graph instead of 81M
+#     make pair-graph     Stage 2 export smoke on the small graph (cannot train)
+#     make report         re-draw the charts from existing artifacts
 #     make offline        the two checks that need no TigerGraph at all
 #
 # Running Stage 1 and Stage 2 on DIFFERENT machines is supported and is the
@@ -49,7 +50,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := all
 
-.PHONY: all dry-run stage1 stage2 gnn-lift fourth-arm pair-graph offline help
+.PHONY: all dry-run stage1 stage2 gnn-lift fourth-arm pair-graph offline report help
 
 # Everything, Stage 1 and Stage 2, in one command.
 all:
@@ -65,10 +66,15 @@ dry-run:
 # ----------------------------------------------------------------------
 # TWO MACHINES: Stage 1 where there is no GPU, Stage 2 where there is.
 # ----------------------------------------------------------------------
-# cuGraph is GPU-RESIDENT -- uniform_neighbor_sample walks a graph already in
-# device memory -- so Stage 2 needs the NVIDIA box while Stage 1 needs only
-# TigerGraph, pandas and XGBoost. Splitting them is the intended topology, not
-# a workaround.
+# The Stage 2 graph is GPU-RESIDENT: the sampler walks CSRs already in device
+# memory, so Stage 2 wants the NVIDIA box while Stage 1 needs only TigerGraph,
+# pandas and XGBoost. Splitting them is the intended topology, not a workaround.
+#
+# The backend is `torch` (tfgnn.stage2.sampler), NOT cuGraph. It is GPU-resident
+# too and its temporal guarantee is STRONGER -- per-seed exact rather than
+# per-fold, so it avoids the ~10-month within-fold coarsening cuGraph would
+# cost. `--backend cugraph` is refused with an explanation; see
+# stage2/cugraph_backend.py for the three things left to finish there.
 #
 # It is THREE steps, because the fourth arm is where Stage 2's value is actually
 # measured and it needs the matrix AND the embeddings in one place:
@@ -121,6 +127,15 @@ fourth-arm: gnn-lift
 
 pair-graph:
 	bash scripts/run_all.sh --pair-graph $(ARGS)
+
+# Charts for whatever artifacts exist: test AUC-PR per arm with bootstrap
+# intervals, every lift on an axis centred on zero, F1 at the operating
+# threshold, and the R-GCN loss curve. Reads artifacts only -- never touches
+# TigerGraph, so it is safe to re-run any time.
+# Writes artifacts/report.png. matplotlib on the Agg backend, selected before
+# pyplot is imported, so it renders headless on the GPU box.
+report:
+	$(PYTHON) -m tfgnn.report
 
 # No TigerGraph needed. The static checker plus the synthetic end-to-end run.
 offline:

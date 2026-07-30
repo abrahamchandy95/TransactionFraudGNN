@@ -1,0 +1,180 @@
+"""Materialise Card_Merchant_Transaction, Stage 2's link-prediction target.
+
+======================================================================
+WHY THIS MODULE EXISTS: THE QUERY WAS INSTALLED AND CALLED BY NOTHING
+======================================================================
+``build_card_merchant_transaction_edges`` has been in the STAGE2 install group
+since it was written, so every run compiled it — and no Python or shell path
+ever invoked it. The edge it materialises is the TARGET of Stage 2's link
+prediction, so the failure was not subtle in effect, only in timing: Stage 1
+would complete normally over 40 minutes, then the Stage 2 export would raise
+"exported zero edges" (or, before the guard in ``stage2.run``, a bare
+StopIteration looking for the target triple).
+
+Measured on the regenerated load, 2026-07-30, BEFORE this ran:
+
+    Card_Send_Transaction            33,728,761
+    Merchant_Received_Transaction    33,728,761
+    Card_Merchant_Transaction                 0   <-- the target
+    Merchant_Transaction_From_Card            0   <-- its free reverse
+
+``validate_stage1_static.check_no_orphan_queries`` now fails if a registered
+query has no caller and is not on an explicit intentional list, so this class
+of gap cannot return silently.
+
+======================================================================
+WHY NOT IN THE PER-BUILD PIPELINE
+======================================================================
+Deliberate, and the query's own header argues it: this is a LOADED relation,
+not a derived one. It declares no ``build_id``, ``reset_build`` does not clear
+it, and it carries NO cutoff — Stage 2 needs the full history and filters at
+sample time. Running it once per build (6 builds at train_folds=5) would
+rewrite the same 33.7M edges six times for no effect.
+
+So it runs ONCE, here, between Stage 1 and the Stage 2 export.
+
+======================================================================
+IDEMPOTENT, AND THE COUNT IS THE GATE
+======================================================================
+TigerGraph upserts on (FROM, TO, DISCRIMINATOR) and the discriminator is
+``transaction_id``, unique per transaction. Re-running rewrites identical
+rows, so a partial build (a killed run) is resumed simply by running again.
+
+That makes the edge COUNT a sufficient decision procedure, which is why this
+does not track state in a file: one transaction yields exactly one target edge
+(``assert_cardinality`` owns the exactly-one-merchant-per-transaction
+invariant), so ``count(target) == count(Card_Send_Transaction)`` means done and
+anything less means resume. The counts come from TigerGraph's builtin
+``stat_edge_number`` rather than a traversal, so the check costs a round trip
+rather than a scan over 96,811 cards.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping
+from typing import Any, cast
+
+from tfgnn.tigergraph.client import Client
+from tfgnn.tigergraph.settings import Settings
+
+#: Stage 2's link-prediction target, and the loaded path it is derived from.
+TARGET_EDGE = "Card_Merchant_Transaction"
+SOURCE_EDGE = "Card_Send_Transaction"
+BUILD_QUERY = "build_card_merchant_transaction_edges"
+
+#: 33.7M inserts each way is minutes, not seconds, so the query runs detached
+#: and this is the poll deadline rather than an HTTP read timeout.
+DEFAULT_TIMEOUT_S = 7200.0
+
+
+class TargetEdgeError(RuntimeError):
+    pass
+
+
+def _scalar(result: list[object], key: str) -> int:
+    for block in result:
+        if isinstance(block, dict) and key in block:
+            return int(cast("dict[str, Any]", block)[key])
+    return 0
+
+
+def edge_count(client: Client, edge_type: str) -> int:
+    """Builtin stat_edge_number. A round trip, not a traversal.
+
+    pyTigerGraph returns a bare int for a named edge type and a
+    ``{type: count}`` mapping for the wildcard form; tolerate both rather than
+    depending on which overload a given version picks.
+    """
+    raw = cast("object", client.conn.getEdgeCount(edge_type))
+    if isinstance(raw, Mapping):
+        values = cast("Mapping[str, Any]", raw).values()
+        return int(sum(int(v) for v in values))
+    return int(cast("int", raw))
+
+
+def ensure_target_edges(
+    client: Client,
+    num_of_batches: int = 10,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    force: bool = False,
+) -> int:
+    """Build the target relation if it is missing or short. Returns its count."""
+    expected = edge_count(client, SOURCE_EDGE)
+    if expected == 0:
+        raise TargetEdgeError(
+            f"{SOURCE_EDGE} is empty, so there is nothing to derive "
+            f"{TARGET_EDGE} from. Load the graph with tf_gnn_loader_v2 first."
+        )
+
+    present = edge_count(client, TARGET_EDGE)
+    print(f"  {TARGET_EDGE}: {present:,} / {expected:,} expected")
+
+    if present >= expected and not force:
+        print("  already materialised; skipping (pass --force to rewrite)")
+        return present
+    if present == 0:
+        print(f"  building {expected:,} edges (plus the free reverse). Minutes.")
+    else:
+        print(
+            f"  partial: {expected - present:,} missing. Re-running is an upsert, "
+            "so this resumes rather than duplicating."
+        )
+
+    result = client.run_installed_detached(
+        BUILD_QUERY,
+        {"num_of_batches": num_of_batches, "only_batch": -1},
+        timeout_s=timeout_s,
+    )
+    inserted = _scalar(result, "edges_inserted")
+    scanned = _scalar(result, "transactions_scanned")
+    unknown = _scalar(result, "txns_with_unknown_event_seq_MUST_BE_ZERO")
+    print(f"  inserted {inserted:,} over {scanned:,} transactions scanned")
+
+    if unknown:
+        raise TargetEdgeError(
+            f"{unknown:,} transactions have event_seq 0. An edge with no time "
+            "passes `edge_event_seq < seed_event_seq` for EVERY seed, so it "
+            "would enter every Stage 2 sample with no temporal constraint at "
+            "all. Fix the loader stamp before training."
+        )
+
+    final = edge_count(client, TARGET_EDGE)
+    if final < expected:
+        raise TargetEdgeError(
+            f"{TARGET_EDGE} is {final:,} after the build but "
+            f"{SOURCE_EDGE} is {expected:,}. Every transaction should yield "
+            "exactly one target edge, so a shortfall means transactions with no "
+            "Transaction_To_Merchant edge — the two-hop pattern cannot bind "
+            "them. Run assert_cardinality: the target relation is incomplete "
+            "and seeds drawn from it would silently under-represent those cards."
+        )
+    print(f"  {TARGET_EDGE}: {final:,} edges")
+    return final
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Materialise Card_Merchant_Transaction (Stage 2's target). "
+            "Idempotent and count-gated: a no-op once complete."
+        )
+    )
+    _ = parser.add_argument("--num-of-batches", type=int, default=10)
+    _ = parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    _ = parser.add_argument(
+        "--force", action="store_true", help="rewrite even when already complete"
+    )
+    args = parser.parse_args()
+
+    client = Client(Settings())
+    _ = ensure_target_edges(
+        client,
+        num_of_batches=args.num_of_batches,
+        timeout_s=args.timeout_s,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()

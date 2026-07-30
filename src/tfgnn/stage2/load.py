@@ -5,9 +5,11 @@
 ======================================================================
 cuGraph is GPU-RESIDENT by definition: `uniform_neighbor_sample` walks a graph
 that is already in device memory. So the edges must be transferred ONCE. There
-is no cuGraph design where batches arrive over REST -- that would be
-tfgnn.stage2.sampler with a GSQL backend, which is a different (and also
-implemented) thing.
+is no cuGraph design where batches arrive over REST -- that would be a GSQL
+sampling backend, which is NOT implemented and, measured on this instance,
+should not be: GSQL's SAMPLE k EDGE runs BEFORE the WHERE, so a temporal
+cutoff shrinks the effective fanout to k x (admissible fraction) and starves
+the early folds silently. See systemprompt 0c-ter for the measurement.
 
 What this module does instead is make the transfer happen ONCE EVER:
 
@@ -22,8 +24,10 @@ Sizes, so the one-time cost is known rather than feared:
     Transaction_To_Merchant     27,019,580
     Has_Interaction_With_Merchant   358,661        <-- 75x smaller than the above
     Party_Has_Card / Party_Is_Merchant / Merchant_Assigned   ~23,000 total
+    Party_Shares_Device / Party_Shares_IP   derived co-use pairs, small
+                                            (bounded by ring sizes)
 
-``--relations pair`` loads only the last two groups: 382k edges instead of 81M,
+``--relations pair`` loads only the non-transaction groups: ~400k edges instead of 81M,
 which is a complete graph for a first end-to-end run and transfers in seconds.
 Use it to prove the pipeline before paying for the transaction path.
 """
@@ -37,7 +41,12 @@ from typing import Any, cast
 import torch
 from torch import Tensor
 
-from tfgnn.stage2.schema_spec import EdgeTriple, pyg_metadata, spec
+from tfgnn.stage2.schema_spec import (
+    EdgeTriple,
+    pyg_metadata,
+    spec,
+    spec_for_triple,
+)
 from tfgnn.tigergraph.client import Client
 from tfgnn.tigergraph.settings import Settings
 
@@ -56,6 +65,11 @@ _FORWARD: tuple[str, ...] = (
     "Party_Has_Card",
     "Party_Is_Merchant",
     "Merchant_Assigned",
+    # Derived co-use relations (ring structure) -- self-relations, so the
+    # export emits BOTH ordered orientations into the one file and no
+    # reverse is generated here. See export_stage2_edges.gsql's header.
+    "Party_Shares_Device",
+    "Party_Shares_IP",
 )
 
 #: The cheap subset: a complete graph with no 27M-edge relation in it.
@@ -64,12 +78,44 @@ PAIR_ONLY: tuple[str, ...] = (
     "Party_Has_Card",
     "Party_Is_Merchant",
     "Merchant_Assigned",
+    "Party_Shares_Device",
+    "Party_Shares_IP",
 )
 
 #: Public alias, so callers do not reach for the underscore name.
 ALL_RELATIONS: tuple[str, ...] = _FORWARD
 
 _PAGE = 2_000_000
+
+
+def _vid_range(
+    client: Client,
+    node_type: str,
+    timeout_s: float,
+    cache: dict[str, tuple[int, int, int]],
+) -> tuple[int, int, int]:
+    """(min_vid, max_vid, vertex_count) for a page-source node type.
+
+    getvid is SEGMENT-based and does not start at zero: Party begins at
+    69,206,016 on the measured instance. The first version of this pager
+    swept up from 0, stopped on the first empty page beyond the first, and
+    hard-capped at 60M -- BELOW Party's minimum vid -- so every
+    Party-sourced relation exported zero rows, silently, and the failure
+    surfaced as a misleading "relation is empty" error. Asking the graph
+    for the range is what makes the sweep exact instead of heuristic.
+    """
+    if node_type not in cache:
+        result = client.run_installed_with_timeout(
+            "export_stage2_vid_range",
+            {"node_type": node_type},
+            timeout_s=timeout_s,
+        )
+        cache[node_type] = (
+            _scalar(result, "min_vid"),
+            _scalar(result, "max_vid"),
+            _scalar(result, "vertex_count"),
+        )
+    return cache[node_type]
 
 
 def _rows(result: list[object], key: str) -> list[dict[str, Any]]:
@@ -95,6 +141,7 @@ def export_relation(
     directory: Path,
     timeout_s: float,
     overwrite: bool = False,
+    vid_cache: dict[str, tuple[int, int, int]] | None = None,
 ) -> Path:
     """Page one relation to parquet. Skips the transfer if the file exists."""
     import pandas as pd
@@ -104,10 +151,22 @@ def export_relation(
         print(f"    {relation:<32s} cached -> {path.name}")
         return path
 
+    # Page over the SOURCE type's real vid range -- see _vid_range for why
+    # sweeping up from zero silently exported nothing for Party.
+    source_type = spec(relation).src
+    lo, hi, count = _vid_range(
+        client, source_type, timeout_s, vid_cache if vid_cache is not None else {}
+    )
+    if count == 0:
+        raise LoadError(
+            f"{relation}: source type {source_type} has no vertices. Load the "
+            "graph before exporting."
+        )
+
     frames: list[Any] = []
-    page = 0
+    page = lo
     total = 0
-    while True:
+    while page <= hi:
         result = client.run_installed_with_timeout(
             "export_stage2_edges",
             {
@@ -129,13 +188,9 @@ def export_relation(
         if rows:
             frames.append(pd.DataFrame(rows))
             total += len(rows)
+        # Empty pages INSIDE [lo, hi] are normal -- segments are sparse -- so
+        # the only stop condition is passing the type's real maximum vid.
         page += _PAGE
-        # Vertex-id space is bounded by the largest type; stop once a page beyond
-        # every vertex returns nothing AND we have made at least one pass.
-        if not rows and page > _PAGE:
-            break
-        if page > 60_000_000:
-            break
 
     if not frames:
         raise LoadError(
@@ -182,10 +237,12 @@ def export_graph(
     settings = Settings()
     client = Client(settings)
     print(f"  exporting Stage 2 graph to {directory}")
+    vid_cache: dict[str, tuple[int, int, int]] = {}
     for relation in relations:
         export_relation(
             client, relation, build_id, directory,
             timeout_s=settings.query_timeout_s, overwrite=overwrite,
+            vid_cache=vid_cache,
         )
     export_vertex_maps(
         client, directory, timeout_s=settings.query_timeout_s, overwrite=overwrite
@@ -248,12 +305,14 @@ def load_edges(
     edges: dict[EdgeTriple, tuple[Tensor, Tensor, Tensor]] = {}
     _, expected = pyg_metadata()
     for triple in expected:
-        src_type, relation, dst_type = triple
-        if relation not in raw:
+        # Resolve by TRIPLE, not by triple[1]. A directed reverse triple is
+        # named after the reverse edge, which is never an export key, so keying
+        # on the name skipped all five of them and left the graph unbuildable.
+        # See schema_spec.spec_for_triple.
+        item, forward = spec_for_triple(triple)
+        if item.name not in raw:
             continue
-        src, dst, time = raw[relation]
-        item = spec(relation)
-        forward = (item.src, item.dst) == (src_type, dst_type)
+        src, dst, time = raw[item.name]
         a, b = (src, dst) if forward else (dst, src)
         a_type, b_type = (item.src, item.dst) if forward else (item.dst, item.src)
         edges[triple] = (
@@ -262,7 +321,9 @@ def load_edges(
             time.to(device),
         )
 
-    missing = sorted({t[1] for t in expected} - present)
+    missing = sorted(
+        {spec_for_triple(t)[0].name for t in expected} - present
+    )
     if missing:
         print(
             f"  NOTE relations not exported and therefore absent from the graph: "

@@ -1,6 +1,6 @@
 /*
 ======================================================================
-match_parties — REVISED. All eight signals are hash-bucket collisions.
+match_parties — REVISED. All six signals are hash-bucket collisions.
 ======================================================================
 Finds Party records that are the same real-world person and links them
 with Same_As. unify_parties then collapses each connected group into one
@@ -10,6 +10,32 @@ Runs after reset_identity. Independent of the topology branch: nothing in
 card_card_with_weights, merchant_merchant_with_weights, wcc_*, pagerank_*,
 louvain_*, kcore_* or fastrp_* reads Party, Same_As or re_id. The two
 chains meet only at export time, through Card.re_id.
+
+======================================================================
+CHANGE: DEVICE AND IP ARE OFF THE MATCH SURFACE. CO-USE IS NOT IDENTITY
+======================================================================
+device_weight and ip_weight are GONE, and Party_Has_Device /
+Party_Has_IP are out of @@edge_type_set in all five identity queries.
+
+A shared device or IP is several PEOPLE using one endpoint -- a
+household, an office, a fraud ring -- not one person with two records.
+The generator makes this concrete: every fraud ring shares one device
+(each member joins with p=0.70) and one IP (p=0.60), against ~5%
+household-style noise among legitimate users. So the old weights scored
+ring co-membership as same-person evidence -- device at 0.6 outweighed
+an IDENTICAL EMAIL ADDRESS at 0.5 -- and a shared device plus a soundex
+name collision plus a shared street address cleared threshold 1.0 and
+merged two mules into one Resolved_Entity. That deletes the ring
+structure the Stage 2 GNN exists to detect, before it can see it.
+
+The signal is moved, not dropped: export_stage2_edges derives
+Party_Shares_Device / Party_Shares_IP (party-to-party, timestamped at
+the moment the SECOND party attaches to the endpoint) and the R-GCN
+reads ring co-use as message-passing structure.
+
+identity_document_weight STAYS. Two records holding one passport are
+the same person -- or one operator's synthetic identities, and merging
+those is equally correct. That is identity evidence; co-use is not.
 
 ======================================================================
 CHANGE: jaroWinklerDistance IS GONE, AND IT WAS NEVER AVAILABLE
@@ -46,7 +72,7 @@ the hash IS the similarity decision. Measured on the loaded data:
                          and it is the only place a similarity function
                          would have added anything.
 
-So all eight signals are now scored identically: a shared PII vertex under
+So all six signals are now scored identically: a shared PII vertex under
 the cutoff contributes that type's weight. No raw-value comparison, no
 per-type MaxAccum maps, no tuple lists.
 
@@ -68,7 +94,7 @@ numbers did not:
     phone_weight  0.5   fires on the same number. Same argument.
     name_weight   0.2   fires on a soundex collision, which "Welch" and
                         "Walsh" satisfy. Correctly the weakest and
-                        noisiest of the eight. On the loaded data 345 name
+                        noisiest of the six. On the loaded data 345 name
                         hashes are shared, against 4 email and 3 phone, so
                         this is also the highest-VOLUME fuzzy signal and
                         the one most able to move the match count.
@@ -188,10 +214,10 @@ CREATE OR REPLACE DISTRIBUTED QUERY match_parties(
   FLOAT name_weight = 0.2,
   FLOAT phone_weight = 0.5,
 
-  /* fraud PII the kit ships no weights for. Set to 0 to disable. */
+  /* fraud PII the kit ships no weight for. Set to 0 to disable.
+     device_weight and ip_weight are DELETED, not zeroed -- co-use is not
+     identity. See the CHANGE block in the header. */
   FLOAT identity_document_weight = 0.6,
-  FLOAT device_weight = 0.6,
-  FLOAT ip_weight = 0.3,
 
   INT   num_of_source_batches = 10,
   FLOAT threshold = 1.0,
@@ -200,7 +226,7 @@ CREATE OR REPLACE DISTRIBUTED QUERY match_parties(
 ) FOR GRAPH TF_GNN {
 
   /* One list per PII vertex: the Parties observed holding that value under
-     the cutoff. All eight types populate it the same way now. */
+     the cutoff. All six types populate it the same way now. */
   ListAccum<VERTEX<Party>>                 @party_list;
   MapAccum<VERTEX<Party>, SumAccum<FLOAT>> @party_map;
   OrAccum                                  @is_candidate;
@@ -231,22 +257,18 @@ CREATE OR REPLACE DISTRIBUTED QUERY match_parties(
     "Party_Has_Birthdate",
     "Party_Has_Street_Address",
     "Party_Has_Identity_Document",
-    "Party_Has_Device",
-    "Party_Has_IP",
     "Party_Has_Email_Address_Hash",
     "Party_Has_Name_Hash",
     "Party_Has_Phone_Hash"
   );
 
-  /* The weight table replaces eight CASE branches that are now identical.
+  /* The weight table replaces six CASE branches that are now identical.
      A type absent from this map contributes 0, which is the same as being
      absent from @@edge_type_set -- so the two must be kept in step, and
      scored_relations in the output is what tells you they are. */
   @@type_weight += ("Party_Has_Birthdate"          -> birthdate_weight);
   @@type_weight += ("Party_Has_Street_Address"     -> street_address_weight);
   @@type_weight += ("Party_Has_Identity_Document"  -> identity_document_weight);
-  @@type_weight += ("Party_Has_Device"             -> device_weight);
-  @@type_weight += ("Party_Has_IP"                 -> ip_weight);
   @@type_weight += ("Party_Has_Email_Address_Hash" -> email_weight);
   @@type_weight += ("Party_Has_Name_Hash"          -> name_weight);
   @@type_weight += ("Party_Has_Phone_Hash"         -> phone_weight);

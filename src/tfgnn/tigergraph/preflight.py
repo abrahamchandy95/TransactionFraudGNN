@@ -95,13 +95,14 @@ _REQUIRED_EDGES: frozenset[str] = frozenset(
     }
 )
 
-# The eight-entry match surface, byte-identical in five identity queries.
+# The six-entry match surface, byte-identical in five identity queries.
+# Party_Has_Device / Party_Has_IP are deliberately absent: co-use is not
+# identity. They are Stage 2 message-passing inputs (Party_Shares_*), not
+# match evidence -- see match_parties.gsql's header.
 _MATCH_SURFACE: tuple[str, ...] = (
     "Party_Has_Birthdate",
     "Party_Has_Street_Address",
     "Party_Has_Identity_Document",
-    "Party_Has_Device",
-    "Party_Has_IP",
     "Party_Has_Email_Address_Hash",
     "Party_Has_Name_Hash",
     "Party_Has_Phone_Hash",

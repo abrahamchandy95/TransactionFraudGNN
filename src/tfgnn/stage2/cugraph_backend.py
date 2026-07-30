@@ -1,6 +1,35 @@
 """cuGraph-resident graph and sampling for Stage 2.
 
 ======================================================================
+*** NOT WIRED TO THE TRAINING LOOP. run.py REFUSES THIS BACKEND. ***
+======================================================================
+Reviewed 2026-07-30. The edge-orientation and offset arithmetic in here is
+correct (independently verified against the torch backend on an identical
+graph: byte-identical sampled edge sets). What is NOT done is the wiring, and
+each gap is a crash or a leak rather than a rough edge:
+
+  1. ``CuGraphSampler.sample(seed_global, seed_type)`` cannot accept the call
+     ``train.train_epoch`` makes -- ``sample(cards, times, extra_seeds=...)``.
+     No seed times, no extra_seeds. TypeError. And extra_seeds is not optional
+     polish: without it the positive and negative MERCHANTS are not guaranteed
+     into the batch, so ``to_local`` raises when the decoder scores them.
+     ``export_embeddings`` also reads ``sampler.graph.device``, and this class
+     has ``.fold``, not ``.graph``.
+  2. ``sample`` registers only vertices appearing in sampled rows, so a seed
+     with no admissible edges never enters the id map and ``to_local`` raises.
+     ``sampler.NeighborSampler`` registers seeds unconditionally.
+  3. ``run.py`` builds ONE graph at ``max(cutoffs)`` for every seed rather than
+     one per fold, which is the entire correctness basis below. A seed at
+     ``t < max(cutoffs)`` then finds its OWN TARGET EDGE in the message-passing
+     graph. That is the D3a/D3c leak, and it is silent.
+
+Fix 3 before 1 and 2: a per-fold loop is the design, and fixing the signature
+without it would produce a runnable backend that lies. Until then
+``tfgnn.stage2.sampler.NeighborSampler`` is the supported path and its
+guarantee is strictly stronger (per-seed exact, so it also avoids the
+within-fold coarsening documented below).
+
+======================================================================
 HOW cuGraph AND THE TEMPORAL GUARANTEE ARE RECONCILED
 ======================================================================
 cuGraph's ``uniform_neighbor_sample`` has no per-seed time constraint. It draws
@@ -176,8 +205,15 @@ def build_fold_graph(
             # filtered NOTHING is visible -- that would mean the cutoff is past
             # the end of the data and the guarantee is vacuous.
             pass
-        src_all.append(src[keep] + offsets[src_type][0])
-        dst_all.append(dst[keep] + offsets[dst_type][0])
+        # *** INSERTED REVERSED: (dst -> src). *** uniform_neighbor_sample
+        # walks OUT-edges of the frontier, but a conv layer aggregates
+        # messages INTO a node -- so the fold graph stores each edge pointing
+        # back toward whatever frontier will discover it, the same
+        # orientation sampler.NeighborSampler stores (see
+        # schema_spec.message_triple_of for the full argument). The sampled
+        # rows are swapped back in CuGraphSampler.sample.
+        src_all.append(dst[keep] + offsets[dst_type][0])
+        dst_all.append(src[keep] + offsets[src_type][0])
         etype_all.append(torch.full((int(keep.sum()),), code, dtype=torch.int32))
 
     src_cat = torch.cat(src_all)
@@ -277,10 +313,15 @@ class CuGraphSampler:
             src_type, _, dst_type = triple
             s_lo = self.fold.type_offsets[src_type][0]
             d_lo = self.fold.type_offsets[dst_type][0]
+            # The fold graph is stored REVERSED (see build_fold_graph), so a
+            # sampled row's `source` is the edge's destination-side vertex
+            # and its `destination` is the source-side one. Swap back so
+            # edge_index matches the triple's (src, dst) types, with messages
+            # flowing toward the frontier.
             edge_index[triple] = torch.stack(
                 [
-                    id_map.to_local(src_type, src[mask] - s_lo),
-                    id_map.to_local(dst_type, dst[mask] - d_lo),
+                    id_map.to_local(src_type, dst[mask] - s_lo),
+                    id_map.to_local(dst_type, src[mask] - d_lo),
                 ],
                 dim=0,
             )

@@ -68,7 +68,11 @@ def main() -> None:
     _ = parser.add_argument("--export-only", action="store_true")
     _ = parser.add_argument("--overwrite-export", action="store_true")
     _ = parser.add_argument("--relations", choices=["all", "pair"], default="all")
-    _ = parser.add_argument("--backend", choices=["cugraph", "torch"], default="cugraph")
+    # torch, not cugraph. The torch sampler is per-SEED exact, leak-asserted and
+    # tested; the cuGraph one is per-FOLD and is not wired to the training loop
+    # at all -- see the gate below, which explains and refuses rather than
+    # letting it TypeError several minutes into a run.
+    _ = parser.add_argument("--backend", choices=["cugraph", "torch"], default="torch")
     _ = parser.add_argument("--epochs", type=int, default=3)
     _ = parser.add_argument("--batch-size", type=int, default=1024)
     _ = parser.add_argument("--hidden", type=int, default=128)
@@ -106,6 +110,36 @@ def main() -> None:
         )
         args.backend = "torch"
 
+    if args.backend == "cugraph":
+        # Refuse HERE, before loading 200M edges, rather than letting the
+        # training loop TypeError minutes later. Three gaps, all confirmed by
+        # reading the call sites -- none is a cuGraph limitation, all are
+        # unfinished wiring in this repo:
+        raise SystemExit(
+            "--backend cugraph is not wired to the training loop and would "
+            "fail or silently leak. Three specific gaps:\n"
+            "  1. SIGNATURE. train_epoch calls "
+            "sample(cards, times, extra_seeds={'Merchant': ...}) but "
+            "CuGraphSampler.sample(seed_global, seed_type) accepts neither the "
+            "times nor extra_seeds -> TypeError. Without extra_seeds the "
+            "positive/negative merchants are not guaranteed into the batch, so "
+            "the decoder cannot score them.\n"
+            "  2. ISOLATED SEEDS. CuGraphSampler registers only vertices that "
+            "appear in sampled rows, so a card with no admissible edges is "
+            "absent from the id map and to_local raises. The torch sampler "
+            "registers seeds unconditionally.\n"
+            "  3. LEAK. run.py builds ONE fold graph at max(cutoffs) for ALL "
+            "seeds, not one graph per fold as cugraph_backend's docstring "
+            "specifies. A seed at t < max(cutoffs) then finds its own target "
+            "edge in the message-passing graph -- the D3a/D3c leak the "
+            "per-fold design exists to prevent, and it is SILENT.\n\n"
+            "Use --backend torch (the default). It is GPU-resident too, and "
+            "its guarantee is STRONGER: per-seed exact "
+            "(edge_event_seq < that seed's event_seq) rather than per-fold, so "
+            "it does not pay cugraph_backend's documented ~10-month "
+            "within-fold coarsening either."
+        )
+
     edges, node_counts = load_edges(args.graph_dir, device)
     print(f"  node counts: {node_counts}")
     print(f"  relations loaded: {len(edges)}")
@@ -114,40 +148,46 @@ def main() -> None:
     print(describe_fanout(fanout, seeds=args.batch_size))
 
     # ---- resident graph ----
-    if args.backend == "cugraph":
-        from tfgnn.stage2.cugraph_backend import (
-            CuGraphSampler,
-            build_fold_graph,
-            describe_coarsening,
+    # ONE path. The cuGraph branch that used to sit here was unreachable once
+    # the backend gate above started refusing it, and an unreachable branch
+    # constructing a sampler the training loop cannot call is worse than no
+    # branch: it reads as a supported option. cugraph_backend.py documents what
+    # has to be finished before it comes back.
+    relations_csr = {
+        triple: build_timed_csr(
+            triple, src, dst, time,
+            node_counts[triple[0]], node_counts[triple[2]], device,
         )
-
-        cutoffs = [cutoff for _, cutoff in builds]
-        print()
-        print(describe_coarsening([1, *cutoffs]))
-        fold = build_fold_graph(edges, node_counts, cutoff=max(cutoffs))
-        sampler = CuGraphSampler(fold=fold, fanout=fanout, device=device)
-        guarantee = "per-fold (edge_event_seq < fold cutoff)"
-    else:
-        relations_csr = {
-            triple: build_timed_csr(
-                triple, src, dst, time,
-                node_counts[triple[0]], node_counts[triple[2]], device,
-            )
-            for triple, (src, dst, time) in edges.items()
-        }
-        graph = ResidentGraph(
-            relations=relations_csr, node_counts=node_counts, device=device
-        )
-        graph.validate()
-        print()
-        print(graph.describe())
-        sampler = NeighborSampler(
-            graph=graph, fanout=fanout, strategy=Strategy.MOST_RECENT
-        )
-        guarantee = "per-seed (edge_event_seq < seed event_seq)"
+        for triple, (src, dst, time) in edges.items()
+    }
+    graph = ResidentGraph(
+        relations=relations_csr, node_counts=node_counts, device=device
+    )
+    graph.validate()
+    print()
+    print(graph.describe())
+    sampler = NeighborSampler(
+        graph=graph, fanout=fanout, strategy=Strategy.MOST_RECENT
+    )
+    guarantee = "per-seed (edge_event_seq < seed event_seq)"
 
     # ---- seeds: the target relation's edges ----
-    target = next(t for t in edges if t[1] == TARGET_RELATION)
+    # An explicit failure, because `next()` on an empty generator raised a bare
+    # StopIteration that named neither the relation nor either of its two real
+    # causes.
+    target = next((t for t in edges if t[1] == TARGET_RELATION), None)
+    if target is None:
+        raise SystemExit(
+            f"no {TARGET_RELATION} edges are loaded, so there are no seeds to "
+            "train on. Two causes, both actionable:\n"
+            "  * --relations pair EXCLUDES the target by design (it is the 33.7M "
+            "-edge relation pair mode exists to avoid). Pair mode proves the "
+            "export path; it cannot train, because the seeds ARE the target "
+            "relation's edges. Drop --pair-graph.\n"
+            f"  * {TARGET_RELATION} is empty in TigerGraph. It is BUILT, not "
+            "loaded: run `python -m tfgnn.tigergraph.target_edges` "
+            "(scripts/run_all.sh does this automatically before the export)."
+        )
     src, dst, time = edges[target]
     seeds = Seeds(card=src, merchant=dst, time=time)
     pairs = PairIndex.build(src, dst, node_counts["Merchant"])

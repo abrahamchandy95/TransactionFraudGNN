@@ -34,14 +34,16 @@
 # ---------------------------------------------------------------------------
 # STAGE 2 AND THE "DON'T DOWNLOAD THE WHOLE GRAPH" QUESTION
 # ---------------------------------------------------------------------------
-# cuGraph is GPU-RESIDENT: uniform_neighbor_sample walks a graph already in
-# device memory, so the edges must transfer once. There is no cuGraph design
-# where batches arrive per-request. What this script does is make it once EVER --
-# the export is cached to parquet and every later run skips TigerGraph.
+# The Stage 2 graph is GPU-RESIDENT: the sampler walks CSRs already in device
+# memory, so the edges must transfer once. What this script does is make it once
+# EVER -- the export is cached to parquet and every later run skips TigerGraph.
+# The backend is `torch` (per-seed exact); `--backend cugraph` is refused with an
+# explanation -- see stage2/cugraph_backend.py.
 #
-# --pair-graph transfers 382k edges instead of 81M (Has_Interaction_With_Merchant
-# + ownership + category). That is a complete, valid graph and it is the right
-# way to prove the pipeline before paying for the transaction path.
+# --pair-graph transfers ~400k edges instead of 81M (Has_Interaction_With_Merchant
+# + ownership + category + the derived co-use pairs). It proves the EXPORT path;
+# it CANNOT train, because it excludes Card_Merchant_Transaction and the seeds
+# are that relation's own edges.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -109,6 +111,16 @@ step "3/8  auth / schema / installed-query preflight"
 "${PYTHON}" -m tfgnn.tigergraph.preflight
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+  # INSTALL FIRST, and yes, that is still a dry run. The plan is resolved by
+  # CALLING derive_build_plan, and a query that is not installed has no REST
+  # endpoint -- so on a FRESH LOAD, which is exactly when this command is
+  # recommended, the listing used to die on a bare 404. Installing writes QUERY
+  # DEFINITIONS, never data: no reset_build, no build, nothing that touches a
+  # vertex or an edge. It is also idempotent, so paying for it here costs the
+  # real run nothing.
+  step "dry-run 1/2  CREATE + INSTALL (query definitions only; no data written)"
+  "${PYTHON}" -m tfgnn.tigergraph.install_gsql --include-optional --include-stage2
+
   # CONNECTED --list, not --list --offline. Preflight just proved the connection,
   # and offline mode prints config TOKENS rather than resolved ranks: it cannot
   # expand train_folds into its 6 builds, and it cannot surface a fold_source
@@ -116,9 +128,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   # for -- on regenerated data `fold_source: auto` may find real causal_folds
   # and refuse a count that disagrees with train_folds, and this is where that
   # should be discovered.
-  step "plan (read-only, resolved against the live graph)"
+  step "dry-run 2/2  plan (read-only, resolved against the live graph)"
   "${PYTHON}" -m tfgnn.tigergraph.pipeline --list
-  echo; echo "--dry-run: nothing was written to the graph."; exit 0
+  echo; echo "--dry-run: queries installed; NO data was written to the graph."
+  exit 0
 fi
 
 if [[ "${STAGE2_ONLY}" -eq 0 ]]; then
@@ -167,31 +180,46 @@ if [[ "${STAGE2_ONLY}" -eq 0 ]]; then
   step "8/8  Stage 1: three XGBoost arms"
   "${PYTHON}" -m baseline.train_xgboost --variant all
 
-  echo; echo "Stage 1 complete. Comparison:"
-  "${PYTHON}" - <<'PY'
-import json
-c = json.load(open("artifacts/stage1/stage1_comparison.json"))
-for lift in c["lifts"]:
-    interval = lift["paired_interval"]
-    print(
-        f"  {lift['baseline']:>20s} -> {lift['candidate']:<20s} "
-        f"{lift['absolute']:+.4f} "
-        f"[{interval['lower']:+.4f}, {interval['upper']:+.4f}] "
-        f"P={lift['probability_candidate_better']:.3f}"
-    )
-PY
+  # Charts, not a table of numbers. The lift plot is drawn on an axis centred
+  # on ZERO because that is the decision: an interval touching the line has not
+  # shown an effect, however large the point estimate reads. Pure stdlib, so it
+  # adds no dependency to the run.
+  echo; echo "Stage 1 complete."
+  "${PYTHON}" -m tfgnn.report
 fi
 
 if [[ "${STAGE1_ONLY}" -eq 1 ]]; then
   echo; echo "--stage1-only: stopping here."; exit 0
 fi
 
-step "STAGE 2  export the graph for cuGraph (cached after the first run)"
 RELATIONS_FLAG=""
 if [[ "${PAIR_GRAPH}" -eq 1 ]]; then
   RELATIONS_FLAG="--relations pair"
-  echo "  --pair-graph: 382k edges instead of 81M"
+  echo "  --pair-graph: ~400k edges (incl. derived co-use pairs) instead of 81M"
 fi
+
+# Card_Merchant_Transaction is Stage 2's link-prediction TARGET and it is BUILT,
+# not loaded: tf_gnn_loader_v2 declares the edge and deliberately skips the
+# loading job (2 x 33.7M edges nothing read until now). The query that
+# materialises it was installed by step 4 and, until 2026-07-30, called by
+# NOTHING -- so the target relation sat at 0 and Stage 2 could not train.
+#
+# It runs ONCE here rather than per build: it carries no build_id and no cutoff
+# (Stage 2 needs full history and filters at sample time), and reset_build does
+# not clear it, so rebuilding it per build would rewrite the same edges six
+# times. Count-gated and idempotent, so a completed build makes this a no-op
+# and a killed one resumes.
+if [[ "${PAIR_GRAPH}" -eq 0 ]]; then
+  step "STAGE 2  materialise Card_Merchant_Transaction (once; no-op if present)"
+  "${PYTHON}" -m tfgnn.tigergraph.target_edges
+else
+  echo
+  echo "  --pair-graph: skipping the target-edge build, because pair mode does"
+  echo "  not export Card_Merchant_Transaction. Pair mode proves the EXPORT"
+  echo "  path only -- training needs the target relation for its seeds."
+fi
+
+step "STAGE 2  export the graph for cuGraph (cached after the first run)"
 # shellcheck disable=SC2086
 "${PYTHON}" -m tfgnn.stage2.run --export-only --graph-dir data/stage2/graph ${RELATIONS_FLAG}
 
@@ -202,12 +230,26 @@ step "STAGE 2  train the R-GCN and export embeddings"
     --out-dir artifacts/stage2 \
     --epochs 3 ${RELATIONS_FLAG}
 
-step "STAGE 2  fourth arm: XGBoost on Stage 1 features + GNN embeddings"
-"${PYTHON}" -m baseline.train_xgboost --variant raw_plus_embeddings || \
+step "STAGE 2  fourth arm + THE GNN LIFT"
+# `--variant all`, NOT `--variant raw_plus_embeddings`, and the difference is
+# the whole point of the step. The single-variant path trains and saves that
+# arm and computes NO lift: run_variant returns, and only run_all builds the
+# comparison. The GNN lift is a PAIRED bootstrap of raw_plus_graph against
+# raw_plus_embeddings, so both arms' predictions must exist in ONE process on
+# identical rows -- which is also why all four are retrained rather than
+# reloaded. This shipped as the single-variant form, so a full `make` run
+# produced the embedding arm and never the number that justifies it.
+"${PYTHON}" -m baseline.train_xgboost --variant all || \
   echo "  NOTE the embedding arm needs the Stage 2 run to have produced tables"
+
+# The full picture: all four arms, every lift with its interval, and the R-GCN
+# loss curve. Re-run any time with `make report` -- it only reads artifacts.
+step "REPORT  charts for every arm, every lift, and Stage 2 training"
+"${PYTHON}" -m tfgnn.report
 
 echo
 echo "=================================================================="
 echo "run complete   $(date '+%H:%M:%S')"
 echo "log ${LOG}"
+echo "charts        artifacts/report.png"
 echo "=================================================================="

@@ -78,7 +78,7 @@ FOUR CHANGES IN THE DDL. EVERYTHING ELSE IS THE SAME MODEL.
    full reload. Nothing writes it yet.
 
 ======================================================================
-FOUR THINGS DELETED FOR GOOD
+FIVE THINGS DELETED FOR GOOD
 ======================================================================
 1. Tax_Id_Number + Party_Has_Tax_Id_Number. No tax id in the source.
 
@@ -89,6 +89,22 @@ FOUR THINGS DELETED FOR GOOD
    Two edges per transaction carrying no information, because merchant
    determines location. This also means exactly-one-Location is NOT an
    invariant and assert_cardinality does not check it.
+
+5. Card.max_travel_velocity_kmh and Card.impossible_travel_count. The
+   query that would write them was never written, and it should not be:
+   both are CARD-level aggregates while the label is PER-TRANSACTION, so
+   "this card had one suspicious hop at some point" cannot say WHICH row
+   is fraud. Worse, the generator's geographic mechanism is DISTANCE
+   FROM HOME (PhantomLedger's unauthorized typology draws merchants by
+   distance from the home area, card-present only), not velocity --
+   velocity between consecutive transactions is a noisy derived proxy
+   for a signal we can read directly.
+
+   THE USEFUL FORM ALREADY SHIPPED: pair_home_distance_km, exported by
+   export_pair_features off card_home_distance and joined onto the fact
+   table by card_number + merchant_id. That is row-level and matches the
+   data-generating process, which is exactly why it belongs on the fact
+   table rather than in two Card slots.
 
 4. IP.blocked_unix_time and Device.blocked_unix_time. A block flag with
    no timestamp is a DIRECT LABEL LEAK: blocklist entries are written
@@ -113,7 +129,8 @@ parties per city, so "same city" is nearly meaningless evidence of being
 the same person, and any type whose degree exceeds
 pii_low_connections_limit is excluded by the cap anyway, which would
 make the CASE branch dead code that looks configurable. The identity
-list stays at EIGHT entries.
+list stays at SIX entries (device/IP are out too -- co-use, not
+identity; they feed Stage 2 as Party_Shares_* instead).
 
 USEFUL CONSEQUENCE OF EXCLUDING THEM: outdegree(@@edge_type_set) on a
 City returns 0, so no City, Zipcode or State vertex can ever become a
@@ -127,7 +144,7 @@ EDGE-TYPE NAMES ARE MATCHED AS STRING LITERALS
 Five identity queries hold a copy of @@edge_type_set and their CASE
 branches key on the LITERAL edge-type name. A name that does not match
 an installed type NEVER FIRES: no error, no match, no score
-contribution. Reconcile the eight strings against the INSTALLED CATALOG
+contribution. Reconcile the six strings against the INSTALLED CATALOG
 (ls in gsql), not against this file or any other.
 
 Same class of hazard on the reverse edges: they are queryable edge types
@@ -255,18 +272,6 @@ CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
       avg_txn_amount DOUBLE DEFAULT -1,
       max_amount_in_interval DOUBLE DEFAULT -1,
       max_txn_count_in_interval INT DEFAULT -1,
-
-      /* ---- geographic velocity ----
-         Written by gsql/aggregates/card_travel_velocity.gsql, WHICH IS
-         STILL NOT WRITTEN. Declared because you are pre-load and a
-         later ALTER is not free.
-         It needs Merchant_Location.lat/lon and nothing else: cache the
-         merchant coordinates in a global MapAccum, then walk each
-         card's transactions in event_seq order. No per-transaction
-         coordinates required. If you never write that query, these two
-         export as NaN, which is honest. */
-      max_travel_velocity_kmh DOUBLE DEFAULT -1,
-      impossible_travel_count INT DEFAULT -1,
 
       /* ---- Stage 2 arm ---- */
       fastrp LIST<DOUBLE>,
@@ -821,17 +826,29 @@ CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
   Sparse, so expect resolved entities of size 1 to 3 rather than rings.
   Real structure nonetheless, and on that dataset the only kind.
 
-  THOSE EIGHT ARE THE WHOLE MATCH SURFACE, and they are exactly the eight
-  in @@edge_type_set. The earlier version carried twelve entries. Four had
-  to go:
+  SIX OF THOSE ARE THE MATCH SURFACE -- the @@edge_type_set in the five
+  identity queries. The earlier version carried twelve entries. Six had
+  to go, for three different reasons:
       Party_Has_Tax_Id_Number   deleted from the schema. No tax id data.
       Party_Has_Std_City        declared below, but GEOGRAPHY, not
       Party_Has_Std_Postcode    identity evidence. See the note on those
       Party_Has_Std_State       three edges for why.
-  Five identity queries still carried all four as string literals. One
-  named a type that does not exist and three named types that must not
-  participate, and every one of them failed silently: a literal that does
-  not match a firing branch produces no error and no match.
+      Party_Has_Device          declared below and POPULATED, but CO-USE,
+      Party_Has_IP              not identity: several people on one
+                                endpoint (a household, a fraud ring), not
+                                one person with two records. Scoring them
+                                merged ring members into one
+                                Resolved_Entity -- deleting the structure
+                                Stage 2 exists to detect. They feed the
+                                R-GCN instead, as the derived
+                                Party_Shares_Device / Party_Shares_IP
+                                relations in export_stage2_edges.
+  Five identity queries once carried the first four as string literals.
+  One named a type that does not exist and three named types that must
+  not participate, and every one of them failed silently: a literal that
+  does not match a firing branch produces no error and no match. The
+  device/IP pair had the opposite failure: they DID fire, and every
+  firing argued for a merge the data argues against.
 
   PII VERTICES ARE ONE PER VALUE, not one per Party. That is what makes
   shared PII a traversable path: two Parties with the same device are
@@ -853,7 +870,7 @@ CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
   measure_pii_degrees, not from the kit's 100 and 25000.
 
   edge_event_seq IS MANDATORY ON EVERY PII EDGE: when this PARTY was
-  first observed holding this VALUE. A match resting on a device first
+  first observed holding this VALUE. A match resting on a phone first
   observed in 2019 must be invisible to a 2017 build.
 
   DELIBERATELY NO Party.is_fraud. Rule 2.
@@ -1055,7 +1072,7 @@ CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
 
   resolved_at_event_seq is the highest event_seq among the pieces of
   evidence supporting the match, stamped by stamp_same_as_provenance
-  between match_parties and unify_parties. A match resting on a device
+  between match_parties and unify_parties. A match resting on a phone
   first seen at rank 90 and an address first seen at rank 140 is not
   knowable until 140, and filtering the individual PII edges is NOT
   enough because only the LATEST one determines when the match became

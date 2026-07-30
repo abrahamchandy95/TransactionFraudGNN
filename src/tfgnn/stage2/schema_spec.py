@@ -224,10 +224,45 @@ _SPECS: tuple[EdgeSpec, ...] = (
         undirected=False,
         time_attr="edge_event_seq",
     ),
+    # Merchant_Assigned carries NO edge attributes: a merchant is born with
+    # its category, so the export stamps the MERCHANT's first_seen_event_seq
+    # as the edge time -- the assignment is observable exactly when the
+    # merchant is. time_attr names that source, not an edge attribute.
     EdgeSpec(
         name="Merchant_Assigned",
         src=MERCHANT,
         dst=CATEGORY,
+        reverse_name=None,
+        undirected=True,
+        time_attr="first_seen_event_seq",
+    ),
+    # ---- derived co-use relations: ring structure, NOT database edge
+    # types. export_stage2_edges walks Party -(Party_Has_*)- endpoint
+    # -(Party_Has_*)- Party at export time, so the schema is unchanged.
+    # An edge exists only when two parties hold the same Device/IP, which
+    # is what makes it discriminative: rings share endpoints at p=0.70 /
+    # 0.60 against ~5% household noise. Time is the MAX of the two
+    # attachment stamps -- sharing becomes observable when the SECOND
+    # party attaches -- so the per-seed `< cutoff` rule applies cleanly.
+    # The Device/IP vertices themselves are deliberately NOT node types
+    # here: with featureless endpoints and mean aggregation, a bipartite
+    # Party->Device edge can only ever deliver a constant "has a device"
+    # bit; the party-to-party projection is what makes CO-USE readable
+    # within two hops. (Device/IP were also removed from the identity
+    # match surface for the same underlying reason: co-use is not
+    # identity. See gsql/identity/match_parties.gsql.)
+    EdgeSpec(
+        name="Party_Shares_Device",
+        src=PARTY,
+        dst=PARTY,
+        reverse_name=None,
+        undirected=True,
+        time_attr="edge_event_seq",
+    ),
+    EdgeSpec(
+        name="Party_Shares_IP",
+        src=PARTY,
+        dst=PARTY,
         reverse_name=None,
         undirected=True,
         time_attr="edge_event_seq",
@@ -334,6 +369,78 @@ def assert_time_filtered(filtered: set[str]) -> None:
             f"{TARGET_RELATION}, so an untimed sample hands the model the "
             "answer and the loss curve will look excellent (D3a, D3c)."
         )
+
+
+def spec_for_triple(triple: EdgeTriple) -> tuple[EdgeSpec, bool]:
+    """The spec that owns a metadata triple, and whether it is the FORWARD one.
+
+    ``pyg_metadata`` emits three kinds of triple and only one of them carries
+    the exported relation's own name:
+
+      forward            (src, name, dst)          name == spec.name
+      directed reverse   (dst, reverse_name, src)   name != spec.name
+      undirected mirror  (dst, name, src)           name == spec.name
+
+    A loader that keys on ``triple[1]`` alone therefore resolves the forward and
+    mirrored triples and SILENTLY SKIPS every directed reverse -- which is
+    exactly the bug this function exists to make unrepresentable. ``load_edges``
+    dropped Card_Belongs_To_Party, Transaction_From_Card,
+    Merchant_Transaction_From_Card, Merchant_Received_Transaction and
+    Merchant_Owned_By_Party that way: 11 of 16 triples reached the graph, and
+    both backends then refused to build one.
+
+    The bool is what the caller needs to know whether to swap the exported
+    (src, dst) columns, since only the forward direction is ever exported.
+    """
+    for item in message_passing_specs():
+        if item.triple == triple:
+            return item, True
+        if item.reverse_triple == triple:
+            return item, False
+        if item.undirected and (item.dst, item.name, item.src) == triple:
+            # A self-relation's mirror IS its forward triple, and its export
+            # already carries both ordered orientations, so it must not swap.
+            return item, item.src == item.dst
+    raise SchemaSpecError(
+        f"{triple} is not a metadata triple of any message-passing spec; "
+        f"known relations: {sorted(_BY_NAME)}"
+    )
+
+
+def message_triple_of() -> dict[EdgeTriple, EdgeTriple]:
+    """Map each SAMPLING triple to the triple its edges message under.
+
+    Expanding a frontier of type A over the triple (A, rel, B) walks A's
+    out-neighbours -- but a GNN layer aggregates messages INTO a node, so
+    the sampled edges must enter the batch pointing back at the frontier:
+    (b -> a) under the PAIRED triple. For a directed relation that pair is
+    the database reverse; for an undirected relation it is the mirrored
+    triple; for an undirected self-relation it is the triple itself with
+    the endpoints swapped at storage time.
+
+    Without this flip the batch's messages flow AWAY from the seeds:
+    everything discovered at hop 2 becomes dead weight whose
+    representation cannot reach a seed embedding, and the model's "two
+    layers matching the sampler's two hops" contract is silently false.
+    Both samplers apply it -- sampler.NeighborSampler when storing sampled
+    edges, cugraph_backend when building the fold graph reversed.
+    """
+    out: dict[EdgeTriple, EdgeTriple] = {}
+    for item in message_passing_specs():
+        forward = item.triple
+        reverse = item.reverse_triple
+        if reverse is not None:
+            out[forward] = reverse
+            out[reverse] = forward
+        elif item.undirected and item.src != item.dst:
+            mirror = (item.dst, item.name, item.src)
+            out[forward] = mirror
+            out[mirror] = forward
+        else:
+            # Undirected self-relation: one triple, one CSR holding both
+            # ordered orientations; the swap happens within the same key.
+            out[forward] = forward
+    return out
 
 
 def pyg_metadata() -> tuple[list[NodeType], list[EdgeTriple]]:

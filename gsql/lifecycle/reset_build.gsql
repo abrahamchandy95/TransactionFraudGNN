@@ -127,10 +127,6 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
          c.max_amount_in_interval = -1,
          c.max_txn_count_in_interval = -1,
 
-         /* geographic velocity. Nothing writes these yet. */
-         c.max_travel_velocity_kmh = -1,
-         c.impossible_travel_count = -1,
-
          /* Stage 2 arm */
          c.fastrp = @@empty_list,
          c.nbr_pagerank_mean = -1,

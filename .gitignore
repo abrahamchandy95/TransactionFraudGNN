@@ -4,3 +4,12 @@ __pycache__/
 data/
 *.parquet
 .venv/
+artifacts/
+logs/
+data/
+results/
+graphify-out/
+.claude/
+CLAUDE.md
+systemprompt.md
+.gitignore

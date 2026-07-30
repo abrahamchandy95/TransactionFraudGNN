@@ -115,8 +115,6 @@ class IdentityPlan(TypedDict):
     name_weight: float
     phone_weight: float
     identity_document_weight: float
-    device_weight: float
-    ip_weight: float
     num_of_source_batches: int
     max_member_count: int
     max_component_fraction: float
@@ -235,8 +233,6 @@ def _identity_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 "name_weight": identity["name_weight"],
                 "phone_weight": identity["phone_weight"],
                 "identity_document_weight": identity["identity_document_weight"],
-                "device_weight": identity["device_weight"],
-                "ip_weight": identity["ip_weight"],
                 "num_of_source_batches": identity["num_of_source_batches"],
                 "threshold": identity["threshold"],
                 "pii_low_connections_limit": identity["pii_low_connections_limit"],

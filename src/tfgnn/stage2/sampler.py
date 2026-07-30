@@ -52,6 +52,25 @@ existed. Propagating the seed cutoff outward is what enforces it.
 Getting this backwards -- letting each hop use its own node's time -- admits
 future edges two hops out, which is a genuine leak that no per-relation check
 would catch, because every individual edge passes its own local test.
+
+======================================================================
+EDGES ENTER THE BATCH POINTING AT THE FRONTIER, NOT AWAY FROM IT
+======================================================================
+The walk expands OUT of the frontier -- that is how neighbours are found --
+but a conv layer aggregates messages INTO a node. So every sampled edge is
+stored under its PAIRED triple (database reverse, mirror, or the same
+triple for a self-relation) with the endpoints swapped: hop 1 yields edges
+into the seeds, hop 2 yields edges into the hop-1 nodes, and h2(seed) is a
+function of the full two-hop neighbourhood. This is exactly PyG's
+NeighborLoader orientation, made explicit.
+
+Stored the other way (the original bug), messages flow seed -> fringe:
+nothing discovered at hop 2 can reach a seed embedding, and the model is a
+1-hop GNN wearing a 2-hop sampler -- the derived Party_Shares_* ring signal
+(card <- owner party <- co-user) would have been sampled and then silently
+discarded. The same fix stopped expanding the accumulated reached set each
+hop, which re-expanded the seeds at hop 2 and duplicated their edges; each
+hop now expands only the nodes the previous hop discovered.
 """
 
 from __future__ import annotations
@@ -65,7 +84,11 @@ from torch import Tensor
 from tfgnn.stage2.fanout import NeighborFanout
 from tfgnn.stage2.graph import ResidentGraph, TimedCSR
 from tfgnn.stage2.id_map import BatchIdMap
-from tfgnn.stage2.schema_spec import EdgeTriple, assert_time_filtered
+from tfgnn.stage2.schema_spec import (
+    EdgeTriple,
+    assert_time_filtered,
+    message_triple_of,
+)
 
 
 class SamplerError(RuntimeError):
@@ -226,7 +249,11 @@ class NeighborSampler:
         seed_time = seed_time.to(device, torch.int64)
 
         caps = self.fanout.as_pyg()
-        # Global ids reached per node type, and the cutoff each one inherits.
+        message_of = message_triple_of()
+        # `reached` accumulates every node in the batch (it feeds the id map);
+        # `frontier` is only what the CURRENT hop expands. They were one dict
+        # once, which re-expanded the seeds at hop 2 and duplicated their
+        # edges -- see the module docstring.
         reached: dict[str, Tensor] = {"Card": seed_global}
         cutoff: dict[str, Tensor] = {"Card": seed_time}
         for node_type, (ids, times) in (extra_seeds or {}).items():
@@ -242,6 +269,8 @@ class NeighborSampler:
             else:
                 reached[node_type] = ids
                 cutoff[node_type] = times
+        frontier: dict[str, Tensor] = dict(reached)
+        frontier_cut: dict[str, Tensor] = dict(cutoff)
         collected: dict[EdgeTriple, tuple[Tensor, Tensor, Tensor, Tensor]] = {}
         sampled = 0
         dropped = 0
@@ -252,16 +281,16 @@ class NeighborSampler:
 
             for triple, csr in self.graph.relations.items():
                 src_type, _, dst_type = triple
-                frontier = reached.get(src_type)
-                if frontier is None or frontier.numel() == 0:
+                nodes = frontier.get(src_type)
+                if nodes is None or nodes.numel() == 0:
                     continue
 
                 # THE SEED CUTOFF PROPAGATES OUTWARD. Hop 2 uses the seed's
                 # time, not the intermediate node's -- see the module docstring.
-                node_cut = cutoff[src_type]
+                node_cut = frontier_cut[src_type]
                 positions, owner, dropped_here = _slice_bounds(
                     csr,
-                    frontier,
+                    nodes,
                     node_cut,
                     caps[triple][hop],
                     self.strategy,
@@ -271,29 +300,39 @@ class NeighborSampler:
                 if positions.numel() == 0:
                     continue
 
-                src_global = frontier[owner]
-                dst_global = csr.dst[positions]
+                walk_from = nodes[owner]
+                walk_to = csr.dst[positions]
                 edge_t = csr.time[positions]
                 inherited = node_cut[owner]
                 sampled += int(positions.numel())
 
-                previous = collected.get(triple)
+                # *** STORE THE EDGE POINTING BACK AT THE FRONTIER. *** The
+                # walk went frontier -> neighbour along `triple`, but the conv
+                # aggregates INTO a node, so the batch stores the same physical
+                # edge as (neighbour -> frontier) under the paired triple. See
+                # the module docstring and schema_spec.message_triple_of.
+                target = message_of[triple]
+                previous = collected.get(target)
                 if previous is None:
-                    collected[triple] = (src_global, dst_global, edge_t, inherited)
+                    collected[target] = (walk_to, walk_from, edge_t, inherited)
                 else:
-                    collected[triple] = (
-                        torch.cat([previous[0], src_global]),
-                        torch.cat([previous[1], dst_global]),
+                    collected[target] = (
+                        torch.cat([previous[0], walk_to]),
+                        torch.cat([previous[1], walk_from]),
                         torch.cat([previous[2], edge_t]),
                         torch.cat([previous[3], inherited]),
                     )
 
-                discovered.setdefault(dst_type, []).append(dst_global)
-                discovered_cut.setdefault(dst_type, []).append(node_cut[owner])
+                discovered.setdefault(dst_type, []).append(walk_to)
+                discovered_cut.setdefault(dst_type, []).append(inherited)
 
+            next_frontier: dict[str, Tensor] = {}
+            next_cut: dict[str, Tensor] = {}
             for node_type, chunks in discovered.items():
                 merged = torch.cat(chunks)
                 merged_cut = torch.cat(discovered_cut[node_type])
+                next_frontier[node_type] = merged
+                next_cut[node_type] = merged_cut
                 existing = reached.get(node_type)
                 if existing is None:
                     reached[node_type] = merged
@@ -301,6 +340,8 @@ class NeighborSampler:
                 else:
                     reached[node_type] = torch.cat([existing, merged])
                     cutoff[node_type] = torch.cat([cutoff[node_type], merged_cut])
+            frontier = next_frontier
+            frontier_cut = next_cut
 
         # ---- number the batch, fresh, and rewrite the edge lists ----
         id_map = BatchIdMap(device=device)

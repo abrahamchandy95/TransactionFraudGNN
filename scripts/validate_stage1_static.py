@@ -39,6 +39,7 @@ because the corresponding bug was actually present in this repository:
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -749,10 +750,15 @@ def check_identity_advice() -> None:
     from tfgnn.tigergraph.pipeline import advise
 
     problems: list[str] = []
+    # The advisory is generic over names, but the fixtures use relations that
+    # can actually appear in match_parties' output. They used to name
+    # Party_Has_IP / Party_Has_Device, which are off the match surface now --
+    # co-use is not identity -- so a fixture naming them would quietly assert
+    # behaviour on names the query can no longer print.
     weights = {
         "Party_Has_Birthdate": 0.5,
-        "Party_Has_IP": 0.3,
-        "Party_Has_Device": 0.6,
+        "Party_Has_Phone_Hash": 0.5,
+        "Party_Has_Identity_Document": 0.6,
     }
 
     # Every weighted relation carried evidence: silent.
@@ -776,7 +782,10 @@ def check_identity_advice() -> None:
             "scored_relations": {"Party_Has_Birthdate": 18},
         },
     )
-    if not any("Party_Has_IP" in m and "Party_Has_Device" in m for m in loud):
+    if not any(
+        "Party_Has_Phone_Hash" in m and "Party_Has_Identity_Document" in m
+        for m in loud
+    ):
         problems.append(f"inert-weight advisory missed two dead weights: {loud}")
 
     # A weight deliberately set to 0 is DISABLED, not inert. config.yaml says
@@ -786,7 +795,7 @@ def check_identity_advice() -> None:
         "match_parties",
         {
             "parties_with_at_least_one_match": 46,
-            "weights_used": {"Party_Has_IP": 0.0},
+            "weights_used": {"Party_Has_Identity_Document": 0.0},
             "scored_relations": {},
         },
     ):
@@ -805,6 +814,253 @@ def check_identity_advice() -> None:
     )
 
 
+_MATCH_SURFACE_FILES = (
+    "identity/match_parties.gsql",
+    "identity/measure_pii_degrees.gsql",
+    "identity/stamp_same_as_provenance.gsql",
+    "identity/resolved_entity_stats.gsql",
+    "identity/assert_resolved_entity.gsql",
+)
+
+_MATCH_SURFACE_EXPECTED = (
+    "Party_Has_Birthdate",
+    "Party_Has_Street_Address",
+    "Party_Has_Identity_Document",
+    "Party_Has_Email_Address_Hash",
+    "Party_Has_Name_Hash",
+    "Party_Has_Phone_Hash",
+)
+
+
+def check_match_surface() -> None:
+    """The six-entry @@edge_type_set is byte-identical in all five files.
+
+    The five queries promise this in a comment, and divergence is only caught
+    at runtime (stamp_same_as_provenance's no-shared-pii gate) after a full
+    match pass. Device/IP must NOT reappear: co-use is not identity, and a
+    single file drifting back would quietly resume merging fraud rings into
+    single entities while the other four report nothing unusual.
+    """
+    pattern = re.compile(r"@@edge_type_set = \((.*?)\);", re.S)
+    problems: list[str] = []
+    sets: dict[str, tuple[str, ...]] = {}
+    for name in _MATCH_SURFACE_FILES:
+        text = (ROOT / "gsql" / name).read_text(encoding="utf-8")
+        found = pattern.search(text)
+        if not found:
+            problems.append(f"{name}: no @@edge_type_set literal found")
+            continue
+        entries = tuple(re.findall(r'"([^"]+)"', found.group(1)))
+        sets[name] = entries
+        if entries != _MATCH_SURFACE_EXPECTED:
+            problems.append(
+                f"{name}: match surface is {entries}, expected "
+                f"{_MATCH_SURFACE_EXPECTED}"
+            )
+    if len(set(sets.values())) > 1:
+        problems.append(f"match surfaces diverge across files: {sets}")
+
+    # Private on purpose: this check IS the sanctioned external reader.
+    from tfgnn.tigergraph.preflight import (
+        _MATCH_SURFACE,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    if tuple(_MATCH_SURFACE) != _MATCH_SURFACE_EXPECTED:
+        problems.append(
+            f"preflight._MATCH_SURFACE is {_MATCH_SURFACE}, expected "
+            f"{_MATCH_SURFACE_EXPECTED}"
+        )
+    if problems:
+        raise Failure("\n".join(problems))
+    print("  match surface: six entries, byte-identical in all five files")
+
+
+def check_stage2_wiring() -> None:
+    """Every Stage 2 relation is exportable, loadable, and capped.
+
+    The three registries -- schema_spec._SPECS, load.ALL_RELATIONS, and the
+    branch chain in export_stage2_edges.gsql -- name the same relations, or a
+    relation is silently absent from every batch (spec without export), or the
+    export dies at runtime (export without a GSQL branch). This is the same
+    failure class as the weight_histogram install-group regression: wiring
+    that drifts without any check firing.
+    """
+    from tfgnn.stage2.fanout import NeighborFanout
+    from tfgnn.stage2.load import ALL_RELATIONS, PAIR_ONLY
+    from tfgnn.stage2.schema_spec import (
+        message_passing_specs,
+        message_triple_of,
+        pyg_metadata,
+    )
+
+    problems: list[str] = []
+    passing = {item.name for item in message_passing_specs()}
+    exported = set(ALL_RELATIONS)
+    if exported != passing:
+        problems.append(
+            f"load.ALL_RELATIONS {sorted(exported)} != message-passing specs "
+            f"{sorted(passing)}: a spec without an export is silently absent "
+            "from every batch; an export without a spec cannot load"
+        )
+    if not set(PAIR_ONLY) <= exported:
+        problems.append(
+            f"PAIR_ONLY names relations outside ALL_RELATIONS: "
+            f"{sorted(set(PAIR_ONLY) - exported)}"
+        )
+
+    gsql = (ROOT / "gsql/export/export_stage2_edges.gsql").read_text(
+        encoding="utf-8"
+    )
+    unbranched = sorted(
+        name for name in exported if f'relation == "{name}"' not in gsql
+    )
+    if unbranched:
+        problems.append(
+            f"export_stage2_edges.gsql has no branch for {unbranched}; the "
+            "export aborts with unknown-relation at runtime"
+        )
+
+    # Every page-SOURCE type needs a vid-range branch: getvid does not start
+    # at zero (Party begins at ~69M), so a source type the range query cannot
+    # answer for would page over [0, 0) and export nothing, silently.
+    from tfgnn.stage2.schema_spec import spec as edge_spec
+
+    sources = {edge_spec(name).src for name in exported}
+    unranged = sorted(
+        t for t in sources if f'node_type == "{t}"' not in gsql
+    )
+    if unranged:
+        problems.append(
+            f"export_stage2_vid_range has no branch for page-source types "
+            f"{unranged}; their relations would export zero rows"
+        )
+
+    # NeighborFanout() validates that every metadata triple has caps; building
+    # it here turns a missing entry into a static failure instead of a
+    # sampler-construction crash on the GPU box.
+    try:
+        NeighborFanout()
+    except Exception as exc:  # noqa: BLE001 -- any construction failure counts
+        problems.append(f"NeighborFanout() no longer constructs: {exc}")
+
+    # EVERY metadata triple must resolve to an exported relation. load_edges
+    # keyed on triple[1] once, which is the exported name for forward and
+    # mirrored triples but NOT for a directed reverse -- so all five reverses
+    # were silently skipped, 11 of 16 triples reached the graph, and both
+    # backends refused to build one. Resolution is by triple now; this asserts
+    # it stays that way.
+    from tfgnn.stage2.schema_spec import spec_for_triple
+
+    _, triples = pyg_metadata()
+    unresolved: list[str] = []
+    for triple in triples:
+        try:
+            item, _ = spec_for_triple(triple)
+        except Exception as exc:  # noqa: BLE001 -- any resolution failure counts
+            unresolved.append(f"{triple}: {exc}")
+            continue
+        if item.name not in exported:
+            unresolved.append(
+                f"{triple} resolves to {item.name}, which ALL_RELATIONS does "
+                "not export"
+            )
+    if unresolved:
+        problems.append(
+            "metadata triples that would be dropped by load_edges: "
+            + "; ".join(unresolved)
+        )
+
+    # The message-orientation map must cover every triple and be an
+    # involution, or the sampler drops/misfiles sampled edges.
+    mapping = message_triple_of()
+    uncovered = sorted(set(triples) - set(mapping))
+    if uncovered:
+        problems.append(f"message_triple_of misses triples: {uncovered}")
+    broken = sorted(
+        str(t) for t in mapping if mapping.get(mapping[t]) != t
+    )
+    if broken:
+        problems.append(f"message_triple_of is not an involution at: {broken}")
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        "  stage 2 wiring: specs, export branches, fanout caps and "
+        "orientation map agree"
+    )
+
+
+#: Registered queries that NOTHING calls, on purpose, each with the reason.
+#: A query absent from both the pipeline and this map is an ORPHAN: installed
+#: on every run, compiled, and invoked by nothing.
+#:
+#: build_card_merchant_transaction_edges was exactly that until 2026-07-30 --
+#: and it materialises Stage 2's link-prediction TARGET, so the whole GNN arm
+#: had no positives to train on. The failure surfaced 40 minutes into a run,
+#: as an export that returned zero edges.
+_INTENTIONALLY_UNCALLED: dict[str, str] = {
+    "wcc_card_hierarchical": (
+        "manual alternative to wcc_card for investigating a collapsed "
+        "projection; not part of any automated build"
+    ),
+    "wcc_merchant_hierarchical": "as wcc_card_hierarchical",
+    "fastrp_card": (
+        "deliberately excluded from Stage 2 node features: computed on "
+        "Card_Card, which is measured degenerate (schema_spec docstring)"
+    ),
+    "fastrp_merchant": "as fastrp_card",
+    "neighbourhood_aggregates_card": (
+        "alternative hand-rolled embedding path, superseded by the R-GCN"
+    ),
+    "neighbourhood_aggregates_merchant": "as neighbourhood_aggregates_card",
+    "export_embedding_features": (
+        "exports the fastrp/neighbourhood block, which Stage 2 does not consume"
+    ),
+}
+
+
+def check_no_orphan_queries(catalogue: dict[str, Query]) -> None:
+    """Every installed query is called by something, or listed as deliberate.
+
+    Installing a query proves it COMPILES, not that anything runs it. This is
+    the check that was missing when the Stage 2 target relation stayed empty.
+    """
+    from tfgnn.tigergraph import gsql_paths
+
+    registered = {q for item in gsql_paths.all_specs() for q in item.queries}
+    problems: list[str] = []
+    for name in sorted(registered):
+        hits = subprocess.run(
+            ["grep", "-rln", "--include=*.py", "--include=*.sh", name, "src", "scripts"],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        ).stdout.split()
+        # gsql_paths only REGISTERS a query; the validator itself only names it.
+        real = [
+            h
+            for h in hits
+            if "gsql_paths" not in h and "validate_stage1_static" not in h
+        ]
+        if not real and name not in _INTENTIONALLY_UNCALLED:
+            problems.append(
+                f"{name} is installed but called by nothing. Either wire it up "
+                "or add it to _INTENTIONALLY_UNCALLED with a reason."
+            )
+        if real and name in _INTENTIONALLY_UNCALLED:
+            problems.append(
+                f"{name} is listed as intentionally uncalled but is referenced "
+                f"by {real}. Remove it from _INTENTIONALLY_UNCALLED."
+            )
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        f"  no orphan queries: {len(registered)} registered, "
+        f"{len(_INTENTIONALLY_UNCALLED)} deliberately uncalled"
+    )
+
+
 def main() -> None:
     print("static Stage-1 validation")
     catalogue = check_registry()
@@ -816,6 +1072,9 @@ def main() -> None:
     check_fold_boundaries()
     check_tuning_provenance()
     check_identity_advice()
+    check_match_surface()
+    check_stage2_wiring()
+    check_no_orphan_queries(catalogue)
     check_contract()
     print("all static checks passed")
 

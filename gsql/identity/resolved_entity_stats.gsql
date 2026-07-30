@@ -5,7 +5,8 @@ resolved_entity_stats — FULL FILE
 STEP 7. Runs AFTER assert_resolved_entity has passed. Writes the five
 Resolved_Entity attributes.
 
-WHAT CHANGED: the twelve-entry @@edge_type_set became eight.
+WHAT CHANGED: the twelve-entry @@edge_type_set became eight, then six.
+Device and IP are CO-USE, not identity -- see the block in the code.
 
 ======================================================================
 connected_card_count IS THE FRAUD SIGNAL AND IT LEAKS HARDEST
@@ -66,7 +67,7 @@ CREATE OR REPLACE QUERY resolved_entity_stats(
   SetAccum<STRING> @@edge_type_set;
 
   /* ==================================================================
-     THE MATCH SURFACE. EIGHT ENTRIES. MUST BE BYTE-IDENTICAL IN ALL FIVE
+     THE MATCH SURFACE. SIX ENTRIES. MUST BE BYTE-IDENTICAL IN ALL FIVE
      FILES THAT CARRY IT: match_parties, measure_pii_degrees,
      stamp_same_as_provenance, resolved_entity_stats,
      assert_resolved_entity.
@@ -76,7 +77,7 @@ CREATE OR REPLACE QUERY resolved_entity_stats(
      score contribution. Reconcile against `ls` in gsql, not against any
      file.
 
-     WHAT WAS REMOVED FROM THE OLD TWELVE, AND WHY THE TWO REASONS DIFFER:
+     WHAT WAS REMOVED FROM THE OLD TWELVE, AND WHY THE REASONS DIFFER:
 
        Party_Has_Tax_Id_Number   DELETED FROM THE SCHEMA. No tax id data.
                                  A phantom type.
@@ -86,26 +87,43 @@ CREATE OR REPLACE QUERY resolved_entity_stats(
        Party_Has_Std_State       evidence, and they are excluded on
                                  purpose.
 
-     The second reason is the dangerous one. Those three used to name
+       Party_Has_Device          THESE TWO EXIST AND ARE POPULATED. They
+       Party_Has_IP              are CO-USE, not identity: several PEOPLE
+                                 on one endpoint -- a household, an
+                                 office, a fraud ring -- not one person
+                                 with two records. The generator gives
+                                 every ring one shared device (members
+                                 join with p=0.70) and one shared IP
+                                 (p=0.60) against ~5% household noise, so
+                                 scoring a shared endpoint as same-person
+                                 evidence merged ring members into one
+                                 Resolved_Entity -- deleting the very
+                                 structure Stage 2 exists to detect. The
+                                 R-GCN reads that sharing instead, as the
+                                 derived Party_Shares_Device /
+                                 Party_Shares_IP relations in
+                                 export_stage2_edges.
+
+     The geography reason is the dangerous kind. Those three used to name
      types that did not exist. They exist now, so leaving them in this
      list means the query INSTALLS AND RUNS and quietly treats "same
      city" as evidence that two records are the same person, at roughly a
      hundred parties per city. Any type whose degree exceeds
      pii_low_connections_limit is excluded by the cap anyway, so the
      branch would be dead code carrying a weight that looks tunable.
+     Device and IP were that failure WITHOUT the saving cap: they DID
+     fire, and each firing argued FOR a merge the data argues AGAINST.
 
-     PAYOFF FOR EXCLUDING THEM: outdegree(@@edge_type_set) on a City
-     returns 0, so no City, Zipcode or State vertex can ever become a
-     match candidate. The kit's untyped-outdegree bug, where merchant
-     locations were counted as if they were Parties, is UNREACHABLE here
-     rather than merely avoided.
+     PAYOFF FOR EXCLUDING THE GEOGRAPHY TYPES:
+     outdegree(@@edge_type_set) on a City returns 0, so no City, Zipcode
+     or State vertex can ever become a match candidate. The kit's
+     untyped-outdegree bug, where merchant locations were counted as if
+     they were Parties, is UNREACHABLE here rather than merely avoided.
      ================================================================== */
   @@edge_type_set = (
     "Party_Has_Birthdate",
     "Party_Has_Street_Address",
     "Party_Has_Identity_Document",
-    "Party_Has_Device",
-    "Party_Has_IP",
     "Party_Has_Email_Address_Hash",
     "Party_Has_Name_Hash",
     "Party_Has_Phone_Hash"

@@ -317,7 +317,11 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     ScriptSpec(
         "export_stage2_edges",
         "export/export_stage2_edges.gsql",
-        ("export_stage2_edges", "export_stage2_vertex_map"),
+        (
+            "export_stage2_edges",
+            "export_stage2_vertex_map",
+            "export_stage2_vid_range",
+        ),
         STAGE2,
     ),
     ScriptSpec("fastrp_card", "embedding/fastrp_card.gsql", ("fastrp_card",), STAGE2),
