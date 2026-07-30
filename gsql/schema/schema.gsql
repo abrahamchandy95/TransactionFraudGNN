@@ -1,0 +1,1276 @@
+/*
+======================================================================
+gsql/schema/schema.gsql
+TF_GNN — FINAL SCHEMA
+Target: TigerGraph Savanna 4.2.x
+======================================================================
+
+ONE FILE, ONE JOB. ALTER VERTEX ADD ATTRIBUTE fails if the attribute
+exists and CREATE SCHEMA_CHANGE JOB fails if the job name exists, so a
+chain of migrations means every fresh environment has to replay them in
+order. Drop-and-recreate is the only reset path.
+
+Shape of the source: ~8,000 parties over a 20-year span.
+
+======================================================================
+FOUR CHANGES IN THE DDL. EVERYTHING ELSE IS THE SAME MODEL.
+======================================================================
+
+1. Payment_Transaction GAINS card_number AND merchant_id.
+   THIS IS THE CHANGE THAT UNBLOCKS STAGE 1. Every export is a
+   dimension table keyed on card_number / merchant id / mer_cat, and the
+   previous fact table carried NONE of them, so the five dimension
+   tables had nothing to join to and the whole export design was
+   unreachable. The old comment claimed the transaction already carried
+   these keys; the vertex declaration did not.
+
+   They are DENORMALISED COPIES and that is deliberate. The normalised
+   path still exists (Card_Send_Transaction, Transaction_To_Merchant)
+   and is what build_interaction_edges traverses. These two columns make
+   the FEATURE JOIN a column join in pandas instead of a 27M-row edge
+   export. The old objection to copies onto the fact table was written
+   about COORDINATES, which are derivable from the merchant. A join key
+   is derivable from nothing, so it does not transfer.
+   assert_cardinality checks both are non-empty.
+
+2. split_id BECOMES INT DEFAULT -1, was UINT.
+   A UINT has an implicit default of 0, and 0 means TRAIN. A row whose
+   split_id the loader missed was silently a training row, with no
+   sentinel to detect it and no way to tell it from a deliberate 0.
+   Signed with a -1 default makes the omission detectable, and
+   assert_cardinality checks split_id < 0. Also consistent with
+   causal_fold, already signed, and with derive_build_plan's
+   MapAccum<INT, ...> keys. Changed on Card_Merchant_Transaction too.
+
+3. Card AND Merchant GAIN cc_degree INT DEFAULT -1.
+   Degree in Card_Card / Merchant_Merchant, under min_weight. It
+   disambiguates the two meanings of c_size == 1.
+
+   The old wcc_card excluded seen == FALSE, correctly, then wrote
+   c_size = 1 for every card that was seen but ISOLATED in Card_Card.
+   Its own header called that a bug and did it anyway. The population is
+   not random: card_card_with_weights skips every merchant above
+   max_merchant_degree, so a card whose merchants are all hubs gets zero
+   Card_Card edges and a systematic c_size = 1.
+
+   With cc_degree, wcc_* writes c_id and c_size ONLY where
+   cc_degree > 0:
+       cc_degree = -1    this build did not compute it (unseen)
+       cc_degree =  0    computed, and it is zero. Isolated.
+       cc_degree >  0    real projection degree
+       c_size    = -1    unseen OR isolated
+       c_size    =  1    IMPOSSIBLE. If you see one it is a bug.
+   0 is correct for a seen-but-isolated card because it is a true and
+   knowable fact, which is what separates a measurement from a sentinel.
+
+   cc_degree is not a duplicate of distinct_merchant_count. One is
+   degree in the card-card projection, the other is degree against
+   merchants. They diverge exactly where the hub cap bites, which is the
+   population you most want to see.
+
+4. Merchant GAINS distinct_location_count INT DEFAULT -1.
+   Location lives on Merchant and on Party, never on the transaction.
+   Transaction_At_Location and Location_Has_Transaction are DELETED: a
+   transaction's location is its merchant's location, reachable through
+   Transaction_To_Merchant. This attribute is what makes a
+   multiple-location merchant representable as a FEATURE rather than as
+   an edge-type migration, which on a 27M-row fact table would mean a
+   full reload. Nothing writes it yet.
+
+======================================================================
+FOUR THINGS DELETED FOR GOOD
+======================================================================
+1. Tax_Id_Number + Party_Has_Tax_Id_Number. No tax id in the source.
+
+2. Is_SubCategory + reverse_Is_SubCategory. Merchant subcategories are
+   not used.
+
+3. Transaction_At_Location + Location_Has_Transaction. See change 4.
+   Two edges per transaction carrying no information, because merchant
+   determines location. This also means exactly-one-Location is NOT an
+   invariant and assert_cardinality does not check it.
+
+4. IP.blocked_unix_time and Device.blocked_unix_time. A block flag with
+   no timestamp is a DIRECT LABEL LEAK: blocklist entries are written
+   AFTER fraud is confirmed, so the flag is a function of the label, and
+   it will look like your best feature. If a real block timestamp ever
+   arrives, adding one attribute to IP and Device is a cheap ALTER on
+   two low-cardinality vertex types, and every read must then be gated
+   on blocked_unix_time > 0 AND blocked_unix_time < seed.unix_time.
+
+======================================================================
+THREE THINGS RESTORED
+======================================================================
+Party_Has_Std_City, Party_Has_Std_Postcode and Party_Has_Std_State are
+LIVE. They are populated, and they are how Street_Address.lat / lon is
+derived. They point at City / Zipcode / State, which are shared with
+merchant geography, because a cardholder's city and a merchant's city
+are the same real-world thing.
+
+THEY ARE GEOGRAPHY, NOT IDENTITY EVIDENCE, AND THEY STAY OUT OF THE
+IDENTITY @@edge_type_set. 8,000 parties across ~67 cities is ~119
+parties per city, so "same city" is nearly meaningless evidence of being
+the same person, and any type whose degree exceeds
+pii_low_connections_limit is excluded by the cap anyway, which would
+make the CASE branch dead code that looks configurable. The identity
+list stays at EIGHT entries.
+
+USEFUL CONSEQUENCE OF EXCLUDING THEM: outdegree(@@edge_type_set) on a
+City returns 0, so no City, Zipcode or State vertex can ever become a
+match candidate. The untyped-outdegree trap that made the kit silently
+drop city matching is structurally unreachable here rather than merely
+avoided.
+
+======================================================================
+EDGE-TYPE NAMES ARE MATCHED AS STRING LITERALS
+======================================================================
+Five identity queries hold a copy of @@edge_type_set and their CASE
+branches key on the LITERAL edge-type name. A name that does not match
+an installed type NEVER FIRES: no error, no match, no score
+contribution. Reconcile the eight strings against the INSTALLED CATALOG
+(ls in gsql), not against this file or any other.
+
+Same class of hazard on the reverse edges: they are queryable edge types
+and they are exactly the relations nobody thinks to declare, which makes
+them exactly the ones that leak in Stage 2. Enumerate reverses from the
+catalog when writing the relation allowlist.
+
+NOTE THE SPELLING: Merchant_ReceiveD_Transaction. Nine upstream kit
+files write Merchant_Receive_Transaction and fail at install. Every
+query in the current repo spells it correctly, so any comment telling
+you to grep for the misspelling is stale.
+
+======================================================================
+THE FOUR RULES
+======================================================================
+Leakage is a feature value that could not have been computed at the
+moment the prediction would have been made.
+
+ 1. FUTURE INTO FEATURE  event_seq < cutoff_event_seq, strict, on every
+    fitted quantity. Inflates the metric. SILENT.
+ 2. LABEL INTO FEATURE   structurally impossible here: no build query
+    reads is_fraud, and there is no Party.is_fraud or Card.is_fraud. An
+    entity-level fraud flag tells every transaction on that card whether
+    the card was EVER fraudulent, including afterwards.
+ 3. EVALUATION SET INTO FITTING  nothing fitted over a population
+    containing the scored rows. Cutoff plus build_id. SILENT.
+ 4. SELECTION CONTAMINATION  tune on validation only. Inflates your
+    ESTIMATE, not the model.
+
+Not leakage, constantly mistaken for it: TRAIN/SERVE MISMATCH, a feature
+computed one way in training and another at serving. It DEPRESSES the
+score and scrambles importances.
+
+ORDERING: unix_time is authoritative. event_seq is a dense deterministic
+rank over Payment_Transaction from 1, ordered by (unix_time, id). 0 is
+the unknown sentinel. YOUR LOADER OWNS event_seq, split_id and
+causal_fold; GSQL has no window function.
+
+MISSINGNESS: every build-scoped numeric defaults to -1, meaning "this
+build did not compute it", exporting as NaN. NEVER a bare 0, and never a
+bare 1: an unseen entity's zero-or-one is a calendar proxy, because
+"unseen" correlates with "later in time". For fastrp the sentinel is an
+EMPTY LIST, because a zero vector is a real position at the origin. The
+one deliberate exception is cc_degree = 0, which is a measurement.
+
+NO BUILD QUERY WRITES Payment_Transaction. It is read-only after load,
+so a build cannot corrupt the fact table and reset_build does not touch
+it.
+
+A 20-YEAR SPAN MEANS THE CUTOFF BITES HARD ON EARLY FOLDS.
+parties_excluded_by_cutoff, cards_unseen and merchants_unseen will all
+be LARGE on early builds, because most entities do not exist yet at a
+low event_seq. That is the cutoff working. Zero unseen on a non-final
+cutoff is the actual failure, and it means the cutoff did not bind.
+======================================================================
+*/
+
+
+CREATE GRAPH TF_GNN()
+
+USE GRAPH TF_GNN
+
+
+CREATE SCHEMA_CHANGE JOB tf_gnn_init FOR GRAPH TF_GNN {
+
+  /*
+  ==================================================================
+  CARD                                    14,501 in the OLD load
+  ==================================================================
+  STATS="OUTDEGREE_BY_EDGETYPE" IS LOAD-BEARING, not decoration:
+  card_card_with_weights and merchant_merchant_with_weights call
+  outdegree("Has_Interaction_With_Merchant") for the hub degree cap.
+  Remove it and the projection builders lose their only lever against a
+  hub, which is the thing that decides whether they return at all.
+
+  c_id, louvain_id and re_id ARE JOIN KEYS, NEVER FEATURES. All three
+  derive from getvid propagated to a group minimum, so the same group
+  carries a different number after any reload. c_size, louvain_size and
+  the Resolved_Entity attributes are the features. Drop the three id
+  columns before the model sees the matrix.
+
+  louvain_id is SEPARATE from c_id on purpose. Louvain and WCC produce
+  different partitions and sharing a column would mean whichever ran
+  last silently wins. Run both: WCC gives you the component, Louvain
+  gives you structure inside it, and the pair tells you whether c_size
+  was degenerate.
+
+  THE AGGREGATE BLOCK IS NOT GRAPH FEATURES. txn_count through
+  max_txn_count_in_interval need no traversal past one hop. They are
+  group-bys computed in GSQL for toolchain reasons, and they must be
+  shared BYTE FOR BYTE with the no-graph Stage 1 arm. Only pagerank,
+  c_size, cc_degree, louvain_size, core_number and the Community
+  aggregates can be claimed as graph lift.
+
+  THE nbr_* AND fastrp BLOCKS ARE THE STAGE 2 ARM, NOT STAGE 1. A 1-hop
+  mean is one GNN layer with weights fixed at 1/degree, and fastrp is a
+  graph embedding. Put either in the baseline and Stage 2's lift stops
+  meaning "the GNN helped".
+  */
+  ADD VERTEX Card(
+      PRIMARY_ID card_number STRING,
+
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT,
+
+      /* ---- build output: topology ---- */
+      build_id STRING DEFAULT "",
+      seen BOOL DEFAULT "false",
+      pagerank FLOAT DEFAULT -1,
+      c_id INT DEFAULT -1,
+      c_size INT DEFAULT -1,
+      cc_degree INT DEFAULT -1,          /* NEW in r3. See change 3. */
+      louvain_id INT DEFAULT -1,
+      louvain_size INT DEFAULT -1,
+      core_number INT DEFAULT -1,
+      distinct_merchant_count INT DEFAULT -1,
+      repeated_merchant_count INT DEFAULT -1,
+      re_id INT DEFAULT -1,
+
+      /* ---- non-graph aggregates. shared with every arm. ---- */
+      txn_count INT DEFAULT -1,
+      total_amount DOUBLE DEFAULT -1,
+      max_txn_amount DOUBLE DEFAULT -1,
+      min_txn_amount DOUBLE DEFAULT -1,
+      avg_txn_amount DOUBLE DEFAULT -1,
+      max_amount_in_interval DOUBLE DEFAULT -1,
+      max_txn_count_in_interval INT DEFAULT -1,
+
+      /* ---- geographic velocity ----
+         Written by gsql/aggregates/card_travel_velocity.gsql, WHICH IS
+         STILL NOT WRITTEN. Declared because you are pre-load and a
+         later ALTER is not free.
+         It needs Merchant_Location.lat/lon and nothing else: cache the
+         merchant coordinates in a global MapAccum, then walk each
+         card's transactions in event_seq order. No per-transaction
+         coordinates required. If you never write that query, these two
+         export as NaN, which is honest. */
+      max_travel_velocity_kmh DOUBLE DEFAULT -1,
+      impossible_travel_count INT DEFAULT -1,
+
+      /* ---- Stage 2 arm ---- */
+      fastrp LIST<DOUBLE>,
+      nbr_pagerank_mean DOUBLE DEFAULT -1,
+      nbr_pagerank_max DOUBLE DEFAULT -1,
+      nbr_c_size_mean DOUBLE DEFAULT -1,
+      nbr_c_size_max DOUBLE DEFAULT -1,
+      nbr_txn_count_mean DOUBLE DEFAULT -1,
+      nbr_txn_count_max DOUBLE DEFAULT -1
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  ==================================================================
+  MERCHANT                                     640 in the OLD load
+  ==================================================================
+  Location is NOT an attribute here. It is a vertex, reached through
+  Merchant_Has_Location. A merchant id appearing in several cities cannot
+  say where a given transaction happened, which is why the transaction
+  has no location edge and no coordinates.
+
+  distinct_location_count is the footprint feature, and it is the reason
+  a multiple-location merchant needs no schema migration. Nothing writes
+  it yet; the query is one traversal of Merchant_Has_Location.
+
+  repeated_card_count counts incident interaction edges with
+  txn_count >= 2, read straight off that edge. Do NOT rebuild a
+  merchant-to-card-string-to-count map; that was the kit's memory
+  problem and card_merchant_degree_stats replaces it with one predicate.
+
+  ON A SMALL MERCHANT SET THE MERCHANT-SIDE STRUCTURAL FAMILY GOES
+  CONSTANT. A few hundred nodes will not yield meaningful community
+  structure at any threshold, so c_size, louvain_size and core_number go
+  near-constant and cc_degree approaches the merchant count. The
+  attributes stay declared because the queries write them and a constant
+  column is cheaper to drop at the model than to migrate back in.
+  projection_density_check's merchant_merchant_saturation_hint is the
+  number that tells you. Near 1 means the family is degenerate on this
+  data: record that and drop the columns, rather than hunting for a
+  threshold that rescues them.
+
+  NO fraud_proximity HERE, and it does not come back. Proximity is
+  SEED-DEPENDENT: a merchant-level aggregate cannot exclude the
+  contribution of the specific transaction reading it, so a fraud row
+  would read a proximity its own label helped create. Leak rule 2.
+  */
+  ADD VERTEX Merchant(
+      PRIMARY_ID id STRING,
+
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT,
+
+      build_id STRING DEFAULT "",
+      seen BOOL DEFAULT "false",
+      pagerank FLOAT DEFAULT -1,
+      c_id INT DEFAULT -1,
+      c_size INT DEFAULT -1,
+      cc_degree INT DEFAULT -1,          /* NEW in r3. See change 3. */
+      louvain_id INT DEFAULT -1,
+      louvain_size INT DEFAULT -1,
+      core_number INT DEFAULT -1,
+      distinct_card_count INT DEFAULT -1,
+      repeated_card_count INT DEFAULT -1,
+      distinct_location_count INT DEFAULT -1,
+      re_id INT DEFAULT -1,
+
+      txn_count INT DEFAULT -1,
+      total_amount DOUBLE DEFAULT -1,
+      max_txn_amount DOUBLE DEFAULT -1,
+      min_txn_amount DOUBLE DEFAULT -1,
+      avg_txn_amount DOUBLE DEFAULT -1,
+
+      fastrp LIST<DOUBLE>,
+      nbr_pagerank_mean DOUBLE DEFAULT -1,
+      nbr_pagerank_max DOUBLE DEFAULT -1,
+      nbr_c_size_mean DOUBLE DEFAULT -1,
+      nbr_c_size_max DOUBLE DEFAULT -1,
+      nbr_txn_count_mean DOUBLE DEFAULT -1,
+      nbr_txn_count_max DOUBLE DEFAULT -1
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  ==================================================================
+  PAYMENT TRANSACTION      27,019,580 in the OLD load. READ-ONLY.
+  ==================================================================
+  No graph features. No windowed features. No build output. Graph
+  features live on Card, Merchant, Community, Merchant_Category and
+  Resolved_Entity, and reach a transaction row through a key it carries:
+  card_number, merchant_id, mer_cat, and after the build Card.c_id /
+  Card.louvain_id / Card.re_id.
+
+  card_number AND merchant_id ARE NEW IN r3 AND THEY ARE WHY THE ABOVE
+  SENTENCE IS TRUE. In r2 it was not: the claim was in the comment and
+  the columns were not in the vertex, so every dimension table had
+  nothing to join to and the whole export design was unreachable. Two
+  strings on the fact table is the cheapest possible fix and your loader
+  already has both values.
+
+  They are DENORMALISED COPIES and that is deliberate. The normalised
+  path exists (Card_Send_Transaction, Transaction_To_Merchant) and is
+  what build_interaction_edges traverses. These two columns exist so the
+  FEATURE JOIN is a column join in pandas instead of a 27M-row edge
+  export. assert_cardinality checks both are non-empty.
+
+  NO COORDINATES ON THIS VERTEX, AND NO LOCATION EDGE. A transaction's
+  location is its merchant's location, reachable through
+  Transaction_To_Merchant, and at a few hundred merchants that whole
+  mapping fits in a global MapAccum. Copying two doubles onto 27M rows to
+  save a map lookup is the kit's mistake in a different costume. That
+  argument holds for coordinates and does NOT hold for a join key, which
+  is derivable from nothing. Cardholder location lives on
+  Street_Address, reached through Party.
+
+  causal_fold
+      -2  warm-up: contributes topology, NEVER scored
+      -1  validation and test
+      >=0 scored training folds, in time order
+  FORWARD-CHAINING, not out-of-fold. Fold k reads a snapshot built
+  strictly before fold k begins. Classic OOF is symmetric, so fold 1's
+  encoding could use fold 5's labels, which on a temporal problem is
+  anti-causal.
+
+  split_id IS SIGNED IN r3. 0 train, 1 val, 2 test, -1 unset.
+  It was UINT, whose implicit default is 0, which means TRAIN. A row the
+  loader forgot was silently a training row with no way to detect it.
+  assert_cardinality now checks split_id < 0.
+  split_id is the ONLY split attribute. The is_train/is_val/is_test
+  triplet is gone: it existed so kit queries could run unmodified, and
+  no kit query runs unmodified.
+
+  use_chip, error, is_online AND amount ARE FACT-TABLE FEATURES, not
+  dead columns. No GSQL query reads them, and that is correct: they need
+  no traversal, so they go straight from the fact table into XGBoost
+  alongside whatever time features you derive from unix_time. They must
+  be shared byte for byte across all four stages.
+
+  THE LABEL BLOCK IS DORMANT. Nothing reads these two. They survive
+  because the concern is real: a transaction with no chargeback yet is
+  NOT a known negative, and treating unresolved rows as clean is
+  right-censoring that biases optimistic.
+      DO NOT DEFAULT label_available_unix_time TO unix_time. That
+      asserts fraud was known the instant it happened. 0 means unknown.
+  */
+  ADD VERTEX Payment_Transaction(
+      PRIMARY_ID id STRING,
+
+      /* ---- NEW in r3: the flat join keys ---- */
+      card_number STRING DEFAULT "",
+      merchant_id STRING DEFAULT "",
+
+      transaction_time DATETIME,
+      unix_time UINT,
+      event_seq UINT,
+
+      split_id INT DEFAULT -1,           /* CHANGED in r3 from UINT */
+      causal_fold INT DEFAULT -1,
+
+      amount DOUBLE,
+      is_fraud INT,
+
+      /* dormant. read by nothing. see the warning above. */
+      label_resolution_status STRING DEFAULT "unresolved",
+      label_available_unix_time UINT DEFAULT 0,
+
+      mer_cat STRING,
+      use_chip STRING,
+      error STRING,
+      is_online BOOL DEFAULT "false"
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  ==================================================================
+  MERCHANT CATEGORY                             10 in the OLD load
+  ==================================================================
+  Ten categories over 27M transactions means each aggregate below is an
+  average over ~2.7M rows, so these are close to global constants and
+  will carry very little signal. They stay because
+  merchant_category_stats writes them and the cost is one row per
+  category. Subcategories are not modelled: Is_SubCategory is deleted, so
+  the category dimension is flat.
+
+  The category attaches to the MERCHANT via Merchant_Assigned AND
+  appears as the per-transaction mer_cat string. Deliberate: the edge
+  serves metapaths and the aggregate traversal, the string serves the
+  export join.
+
+  ONE CHECK, printed by merchant_category_stats: merchants whose
+  transactions carry more than one distinct mer_cat. If any do, the
+  merchant-level edge silently picks one and every metapath through it
+  is wrong for the rest. That is the number to read from that query.
+  */
+  ADD VERTEX Merchant_Category(
+      PRIMARY_ID category STRING,
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT,
+
+      build_id STRING DEFAULT "",
+      distinct_merchant_count INT DEFAULT -1,
+      txn_count INT DEFAULT -1,
+      total_amount DOUBLE DEFAULT -1,
+      max_txn_amount DOUBLE DEFAULT -1,
+      min_txn_amount DOUBLE DEFAULT -1,
+      avg_txn_amount DOUBLE DEFAULT -1
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  ==================================================================
+  COMMUNITY — co-transaction structure, output of WCC
+  ==================================================================
+  Where ten Payment_Transaction attributes went. Five aggregates on one
+  row per community instead of ten copies on every member's every
+  transaction.
+
+  cid is getvid propagated to the component minimum. getvid is globally
+  unique across vertex types, so card and merchant components cannot
+  collide, and community_stats asserts that by requiring zero
+  communities with entity_family "MIXED". NOT stable across reloads:
+  join key only.
+
+  cid IS UINT WHILE Card.c_id IS INT, and that is not an oversight.
+  c_id needs -1 as its "not computed" sentinel so it must be signed; a
+  Community vertex with id -1 never exists, so cid does not.
+
+  CLEARED PER BUILD: reset_build deletes the VERTICES, not just the
+  Has_Community edges. Deleting only edges orphans the vertices, and the
+  next build then inserts into a set that still holds the previous
+  build's ids, so member_count describes a mixture of two builds.
+
+  build_id IS STAMPED AT INSERT in r3, by wcc_card and wcc_merchant,
+  using the named vertex-insert form unify_parties already uses for
+  Resolved_Entity. In r2 those two inserted PRIMARY_ID only and left
+  community_stats to stamp it afterwards, so between the two queries
+  every Community carried "".
+
+  distinct_card_count IS NOT A COPY OF member_count in r3. It counts the
+  member cards that actually transacted under the cutoff, which is a
+  different and more useful number: the gap between the two is the share
+  of the component that is structurally present but commercially dormant
+  in this window. In r2 both held the same value and the export handed
+  XGBoost two perfectly correlated columns.
+
+  ABORT CONDITION: if one component holds most of the cards, the
+  projection saturated, c_size is a constant, and the whole family is a
+  global mean on every row. wcc_card prints largest_component_size for
+  exactly this, and louvain_card is the answer when it fires.
+
+  Louvain does NOT create Community vertices. It writes louvain_id and
+  louvain_size on Card and Merchant only, so the two partitions never
+  contend for this vertex type.
+  */
+  ADD VERTEX Community(
+      PRIMARY_ID cid UINT,
+      entity_family STRING DEFAULT "",
+      member_count INT DEFAULT -1,
+      build_id STRING DEFAULT "",
+
+      txn_count INT DEFAULT -1,
+      total_amount DOUBLE DEFAULT -1,
+      max_amount DOUBLE DEFAULT -1,
+      min_amount DOUBLE DEFAULT -1,
+      avg_amount DOUBLE DEFAULT -1,
+      distinct_card_count INT DEFAULT -1,
+      distinct_merchant_count INT DEFAULT -1
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  ==================================================================
+  RAW TRANSACTION EDGES              2 x 27,019,580 = 54,039,160
+  ==================================================================
+  Directed with explicit reverses so R-GCN sees distinct relation types
+  rather than symmetric ones.
+
+  Every Payment_Transaction must have exactly ONE Card and exactly ONE
+  Merchant. The schema cannot enforce that; assert_cardinality must, and
+  community_stats and merchant_category_stats DEPEND on it: both drop
+  the kit's per-transaction dedupe map on the grounds that a community
+  reaches each transaction exactly once. If the invariant fails, both
+  over-count and the map they removed was load-bearing.
+
+  Transaction_At_Location AND Location_Has_Transaction ARE GONE. Merchant
+  determines location, so those two edges per transaction carried no
+  information. Consequence to remember: exactly-one-Location is NOT an
+  invariant and assert_cardinality does not check it.
+
+  edge_event_seq is the tg-gnn time_attr. COUNT THE REVERSES when
+  writing the Stage 2 relation allowlist, and enumerate from the
+  INSTALLED CATALOG rather than from this file: reverse edges are
+  queryable edge types, they are exactly the relations nobody thinks to
+  declare, and exactly the ones that leak. A relation exported without a
+  declared time attribute is sampled with NO temporal constraint.
+
+  NOTE THE SPELLING: Merchant_ReceiveD_Transaction. Nine upstream kit
+  feature files write Merchant_Receive_Transaction and fail at install.
+  Every query in the current repo spells it correctly, so if you are
+  reading a warning telling you to grep for the misspelling, that
+  warning is stale.
+  */
+  ADD DIRECTED EDGE Card_Send_Transaction(
+      FROM Card, TO Payment_Transaction,
+      edge_unix_time UINT, edge_event_seq UINT
+  ) WITH REVERSE_EDGE="Transaction_From_Card";
+
+  ADD DIRECTED EDGE Transaction_To_Merchant(
+      FROM Payment_Transaction, TO Merchant,
+      edge_unix_time UINT, edge_event_seq UINT
+  ) WITH REVERSE_EDGE="Merchant_Received_Transaction";
+
+
+  /*
+  ==================================================================
+  TRANSACTION AS EDGE — STAGE 2 ONLY. LOADER SKIPS IT FOR NOW.
+  ==================================================================
+  The reference recipe made a transaction an EDGE between card and
+  merchant and trained an R-GCN by LINK PREDICTION, joining the
+  resulting card and merchant embeddings onto each transaction row for
+  XGBoost.
+
+  THAT LINK PREDICTION IS SELF-SUPERVISED, so is_fraud is deliberately
+  absent from this edge. A supervised variant is a different experiment
+  and must not be reported as the same result.
+
+  COST: 2 x 27,019,580 = 54,039,160 edges, and nothing before Stage 2
+  reads it. Declared so Stage 2 needs no migration; omit it from the
+  initial load.
+
+  It is also what made the kit's degrees.gsql wrong: an untyped
+  Card-to-Merchant traversal walks this AND Has_Interaction_With_Merchant,
+  so its "degree" was distinct-pair count plus transaction count.
+  card_merchant_degree_stats pins the edge type.
+
+  EXCLUDING THIS RELATION AND ITS REVERSE DOES NOT PREVENT THE TARGET
+  BEING RECONSTRUCTED. At least three other paths do it:
+      Card -> Payment_Transaction -> Merchant
+      Card -> Has_Interaction_With_Merchant -> Merchant
+      Card -> Card_Card -> Card -> ... -> Merchant
+  Exclude by equivalence group: every relation representing the same
+  event goes together, and every exclusion is a (type, reverse_type)
+  pair, because excluding a target edge without its reverse leaks the
+  edge back in.
+
+  DISCRIMINATOR(transaction_id) makes this a genuine multi-edge so many
+  transactions can share one card-merchant pair.
+  */
+  ADD DIRECTED EDGE Card_Merchant_Transaction(
+      FROM Card, TO Merchant,
+      DISCRIMINATOR(transaction_id STRING),
+      edge_unix_time UINT,
+      edge_event_seq UINT,
+      amount DOUBLE,
+      split_id INT DEFAULT -1,           /* CHANGED in r3 from UINT */
+      is_online BOOL DEFAULT "false",
+      use_chip STRING DEFAULT "",
+      error STRING DEFAULT ""
+  ) WITH REVERSE_EDGE="Merchant_Transaction_From_Card";
+
+
+  /*
+  ==================================================================
+  DERIVED EDGES — cleared per build
+  ==================================================================
+  Exactly one topology build exists in the graph at a time. That single
+  fact is why this schema has no control plane. See the note at the
+  bottom on Ctl_Build if you intend to run more than a handful.
+
+  Has_Interaction_With_Merchant IS THE CUTOFF GUARD. Card_Card and
+  Merchant_Merchant derive entirely from it, so filtering it once makes
+  both projections cutoff-correct by construction. A builder reading raw
+  transaction edges can reach a post-cutoff row; one reading this edge
+  cannot. Direct traversal of Card_Send_Transaction inside a projection
+  builder is prohibited by review, not by the schema.
+
+  last_event_seq IS the pair's latest contributing transaction. r2's
+  build_interaction_edges tried to insert a separate
+  max_contributing_event_seq column holding the identical value, which
+  is not declared here and never was, so that query did not install.
+  The field was redundant before it was wrong. If you ever need a
+  genuinely different per-pair rank, declare it here first.
+
+  home_distance_km is written by gsql/aggregates/card_home_distance.gsql,
+  WHICH IS STILL NOT WRITTEN. It belongs on this edge rather than on the
+  transaction because Merchant_Location is 1:1 with Merchant and each
+  card maps to one Party with one address, so distance is fully
+  determined by the (card, merchant) pair. It needs no cutoff, because
+  geography does not move.
+
+  BEFORE BUILDING EITHER PROJECTION, run projection_density_check, which
+  means AFTER build_interaction_edges, because that is what creates the
+  edge it reads. Any comment telling you to run it "before anything
+  else" is wrong: it would report 0 for everything, including the
+  saturation hint that can cancel the whole community stage.
+
+  KIT-EXACT ATTRIBUTE LISTS on both projections, because the builders
+  insert positionally: INSERT INTO Card_Card VALUES (c, cd, w). A fourth
+  attribute breaks it.
+
+  I CONSIDERED ADDING build_id TO BOTH PROJECTIONS AND DECIDED AGAINST.
+  It would catch a partial reset, which is real. But the readers
+  (wcc_*, pagerank_*, louvain_*, kcore_*, fastrp_*) would all need an
+  extra predicate to benefit, so the change touches ten queries, and
+  reset_build plus projection_density_check's edge count already cover
+  the failure: a mixture of two builds shows up as an absurd edge count
+  before it shows up as a wrong feature. Note that the kit-parity
+  argument for keeping these lists frozen is already spent, because
+  Merchant_Merchant.weight is INT here and FLOAT in the kit.
+
+  Merchant_Merchant.weight is INT, not the kit's FLOAT. It counts shared
+  cards, and kit-parity lives on a separate graph. Two query headers in
+  the repo claim FLOAT; they are wrong, not this.
+  */
+  ADD UNDIRECTED EDGE Has_Interaction_With_Merchant(
+      FROM Card, TO Merchant,
+      txn_count INT DEFAULT 0,
+      total_amount DOUBLE DEFAULT 0,
+      first_unix_time UINT DEFAULT 0,
+      first_event_seq UINT DEFAULT 0,
+      last_unix_time UINT DEFAULT 0,
+      last_event_seq UINT DEFAULT 0,
+      home_distance_km DOUBLE DEFAULT -1,
+      build_id STRING DEFAULT ""
+  );
+
+  /* weight = number of shared Merchants */
+  ADD UNDIRECTED EDGE Card_Card(
+      FROM Card, TO Card,
+      weight INT
+  );
+
+  /* weight = number of shared Cards */
+  ADD UNDIRECTED EDGE Merchant_Merchant(
+      FROM Merchant, TO Merchant,
+      weight INT
+  );
+
+  /* Two FROM/TO pairs, so an INSERT into this type may need explicit
+     vertex-type annotations on both endpoints depending on your GSQL
+     version. wcc_card and wcc_merchant both insert here. If the plain
+     form is rejected, the annotated form is
+         INSERT INTO Has_Community (FROM, TO)
+           VALUES (c Card, c.@min_cc_id Community)
+     Verify on the smoke set. It is the one construct in the build path
+     I would test before a full run. */
+  ADD UNDIRECTED EDGE Has_Community(
+      FROM Card, TO Community
+      | FROM Merchant, TO Community
+  );
+
+
+  /*
+  ==================================================================
+  CATEGORY AND GEOGRAPHY
+  ==================================================================
+  Merchant_Location is one distinct place a merchant transacts at,
+  reachable from Merchant. It is NOT reachable from Payment_Transaction,
+  and the transaction carries no coordinates of its own. Multiple
+  locations per merchant land here, and
+  Merchant.distinct_location_count is the feature that reads them.
+
+  is_online covers card-not-present. Under is_online the coordinates are
+  meaningless and has_coordinates MUST be false. The gap between the
+  Merchant count and the Location_In_City count should be exactly your
+  online merchants; if it is not, there is a loader gap that breaks
+  distance for the difference.
+
+  CITY, STATE AND ZIPCODE ARE SHARED between merchant geography and
+  cardholder geography, through the three Party_Has_Std_* edges below.
+  That sharing is deliberate: a cardholder's city and a merchant's city
+  are the same real-world thing. It is also why the identity queries must
+  use TYPED outdegree, and why those three edges are kept out of the
+  identity edge-type set.
+
+  Is_SubCategory is deleted. The category dimension is flat.
+  */
+  ADD VERTEX Merchant_Location(
+      PRIMARY_ID location_id STRING,
+      is_online BOOL DEFAULT "false",
+      city STRING DEFAULT "",
+      state STRING DEFAULT "",
+      zipcode STRING DEFAULT "",
+      lat DOUBLE DEFAULT 0,
+      lon DOUBLE DEFAULT 0,
+      has_coordinates BOOL DEFAULT "false",
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD VERTEX City(
+      PRIMARY_ID id STRING,
+      city STRING,
+      population INT DEFAULT -1,
+      lat DOUBLE DEFAULT 0,
+      lon DOUBLE DEFAULT 0,
+      has_coordinates BOOL DEFAULT "false",
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD VERTEX State(
+      PRIMARY_ID id STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD VERTEX Zipcode(
+      PRIMARY_ID id STRING,
+      lat DOUBLE DEFAULT 0, lon DOUBLE DEFAULT 0,
+      has_coordinates BOOL DEFAULT "false",
+      first_seen_unix_time UINT, first_seen_event_seq UINT
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD UNDIRECTED EDGE Merchant_Assigned(
+      FROM Merchant, TO Merchant_Category
+  );
+
+  ADD UNDIRECTED EDGE Merchant_Has_Location(
+      FROM Merchant, TO Merchant_Location,
+      edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Location_In_City(
+      FROM Merchant_Location, TO City,
+      edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Location_In_Zip(
+      FROM Merchant_Location, TO Zipcode,
+      edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Zip_Assigned_To_City(
+      FROM Zipcode, TO City,
+      edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE City_Located_In_State(
+      FROM City, TO State,
+      edge_unix_time UINT, edge_event_seq UINT);
+
+
+  /*
+  ==================================================================
+  IDENTITY — and on the OLD numbers this is where the real structure is
+  ==================================================================
+  99.7% of the OLD loaded edges were transaction edges. The projection
+  may be saturated and the merchant side has only 640 nodes, so the
+  identity subgraph was the only part of that graph with non-degenerate
+  structure. Roughly 3,440 PII sharing events across 8,000 parties:
+
+      Party_Has_Birthdate          ~1,233 sharing events, avg degree 1.18
+      Party_Has_Street_Address       ~885                          1.12
+      Party_Has_Device               ~516                          1.008
+      Party_Has_Name_Hash            ~390                          1.05
+      Party_Has_IP                   ~365                          1.0008
+      Party_Has_Identity_Document     ~35                          1.004
+      Party_Has_Email_Address          ~10                          1.001
+      Party_Has_Phone                   ~6                          1.001
+
+  Sparse, so expect resolved entities of size 1 to 3 rather than rings.
+  Real structure nonetheless, and on that dataset the only kind.
+
+  THOSE EIGHT ARE THE WHOLE MATCH SURFACE, and they are exactly the eight
+  in @@edge_type_set. The earlier version carried twelve entries. Four had
+  to go:
+      Party_Has_Tax_Id_Number   deleted from the schema. No tax id data.
+      Party_Has_Std_City        declared below, but GEOGRAPHY, not
+      Party_Has_Std_Postcode    identity evidence. See the note on those
+      Party_Has_Std_State       three edges for why.
+  Five identity queries still carried all four as string literals. One
+  named a type that does not exist and three named types that must not
+  participate, and every one of them failed silently: a literal that does
+  not match a firing branch produces no error and no match.
+
+  PII VERTICES ARE ONE PER VALUE, not one per Party. That is what makes
+  shared PII a traversable path: two Parties with the same device are
+  two hops apart through the Device vertex.
+
+  HASH VARIANTS exist because matching is exact on most PII and FUZZY on
+  email, name and phone. For those three the exact vertex holds the raw
+  value for jaroWinklerDistance and the _Hash vertex is the BLOCKING
+  KEY.
+  LOADER GAP TO FIX BEFORE YOU TUNE ANY WEIGHT: the OLD load had 8,000
+  Party_Has_Name but only 7,917 Party_Has_Name_Hash, and 7,527 hash
+  vertices against 8,000 name vertices. A Party holding a name with no
+  hash can NEVER become a name-match candidate, because the hash is the
+  blocking key. Calibrating threshold against a candidate set that is
+  missing rows for loader reasons is wasted work.
+
+  DEGREE CAPS, NOT EXCLUSION, for hubs. Set
+  pii_low_connections_limit and pii_high_connections_limit from
+  measure_pii_degrees, not from the kit's 100 and 25000.
+
+  edge_event_seq IS MANDATORY ON EVERY PII EDGE: when this PARTY was
+  first observed holding this VALUE. A match resting on a device first
+  observed in 2019 must be invisible to a 2017 build.
+
+  DELIBERATELY NO Party.is_fraud. Rule 2.
+
+  NO dob ATTRIBUTE HERE. Birthdate is the only home for a date of birth
+  in this schema, and it exists solely as an ER blocking key.
+  Cardholder age at transaction is NOT a graph feature: it is
+  transaction_time minus dob, needs no traversal, and therefore must be
+  shared byte for byte with the no-graph arm. It belongs in the loader's
+  transaction table, computed in SQL from the DOB column the source
+  already has.
+
+  FOUR COLUMNS ON Party THAT NO QUERY READS: party_type, gender,
+  created_at and created_unix_time. created_at was "REQUIRED by
+  match_parties' incremental mode", and the revised match_parties drops
+  that mode, so it is now unused too. At 8,000 rows the cost is nothing
+  and gender is plausibly a future feature, so they stay. Just do not
+  read the comment as evidence that something needs them.
+
+  name is the one deliberate duplicate, marked display only: Full_Name
+  is what matches. A display copy is not a computational copy.
+  */
+  ADD VERTEX Party(
+      PRIMARY_ID id STRING,
+      party_type STRING,
+      gender STRING,
+      name STRING,                 /* display only. Full_Name matches. */
+      created_at DATETIME,         /* no longer read by anything */
+      created_unix_time UINT,
+      first_seen_unix_time UINT,
+      first_seen_event_seq UINT,
+      re_id INT DEFAULT -1
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+
+  /*
+  Resolved_Entity is IDENTITY: Party records that are the same real
+  person. Community is co-transaction structure. Naming both after the
+  connected-components algorithm that produced them would make them
+  indistinguishable in every query written afterwards.
+
+  A Party with no Same_As still gets its own Resolved_Entity of size 1,
+  because unify_parties seeds every Party with its own getvid.
+  member_count == 1 means "resolved to itself", not "unresolved".
+
+  THAT IS NOT INCONSISTENT WITH wcc_card EXCLUDING ISOLATED CARDS. The
+  two cases differ: a Party with member_count 1 HAS data and the data
+  says this person appears once, which is a real fact. A card isolated
+  in Card_Card has no projection edges, so c_size would be describing
+  nothing. The parallel to the isolated card is the CUTOFF exclusion
+  here, not the singleton.
+
+  connected_card_count IS THE FRAUD SIGNAL and the value that leaks
+  hardest: one identity on six cards is the pattern the whole graph
+  exists to find, and computed without a cutoff it reads "this person
+  will later hold six cards".
+
+  ABORT CONDITION: assert_resolved_entity fails if any entity exceeds
+  max_member_count. For ER the ABSOLUTE bar matters more than a
+  fraction: 50 records is a chain, not a person, and 50 out of 8,000
+  passes any sane fraction test. Run it BEFORE resolved_entity_stats,
+  which builds a SetAccum per entity and feels a collapsed component as
+  an out-of-memory rather than as a diagnosis.
+  */
+  ADD VERTEX Resolved_Entity(
+      PRIMARY_ID reid UINT,
+      member_count INT DEFAULT -1,
+      distinct_pii_count INT DEFAULT -1,
+      max_pair_score DOUBLE DEFAULT -1,
+      connected_card_count INT DEFAULT -1,
+      connected_merchant_count INT DEFAULT -1,
+      build_id STRING DEFAULT ""
+  ) WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD VERTEX Birthdate(PRIMARY_ID dob STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Email_Address(PRIMARY_ID email STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Email_Address_Hash(PRIMARY_ID hash STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Full_Name(PRIMARY_ID name STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Full_Name_Hash(PRIMARY_ID hash STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Phone(PRIMARY_ID phone_number STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Phone_Hash(PRIMARY_ID hash STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  /* lat/lon here are the CARDHOLDER endpoint of distance-from-home.
+     Verify with a coordinate assertion: 7,115 rows at 0,0 look
+     identical to 7,115 geocoded ones in the stats view, which is what
+     has_coordinates exists to disambiguate. */
+  ADD VERTEX Street_Address(PRIMARY_ID address STRING,
+      lat DOUBLE DEFAULT 0, lon DOUBLE DEFAULT 0,
+      has_coordinates BOOL DEFAULT "false",
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD VERTEX Identity_Document(PRIMARY_ID id STRING, id_type STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX IP(PRIMARY_ID id STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+  ADD VERTEX Device(PRIMARY_ID id STRING,
+      first_seen_unix_time UINT, first_seen_event_seq UINT)
+      WITH STATS="OUTDEGREE_BY_EDGETYPE", PRIMARY_ID_AS_ATTRIBUTE="true";
+
+  ADD DIRECTED EDGE Party_Has_Card(
+      FROM Party, TO Card,
+      edge_unix_time UINT, edge_event_seq UINT
+  ) WITH REVERSE_EDGE="Card_Belongs_To_Party";
+
+  ADD DIRECTED EDGE Party_Is_Merchant(
+      FROM Party, TO Merchant,
+      edge_unix_time UINT, edge_event_seq UINT
+  ) WITH REVERSE_EDGE="Merchant_Owned_By_Party";
+
+  /*
+  PII EDGES ARE UNDIRECTED because match_parties traverses the set in
+  BOTH directions with the same type name: Party -> PII to find shared
+  attributes, then PII -> Party to find candidates. It also calls
+  outdegree() on the PII vertex, which only counts Party connections if
+  the edge is traversable from that side. Leave the kit's arrows in and
+  the candidate set is empty.
+
+  THE SILENT TRAP WHEN EDITING match_parties: its CASE branches key on
+  the LITERAL edge-type string. A name that does not match the installed
+  type never fires, with no error and no match. Five files carry a copy
+  of that list; stamp_same_as_provenance's
+  same_as_edges_with_no_shared_pii_MUST_BE_ZERO is the only divergence
+  detector.
+  */
+  ADD UNDIRECTED EDGE Party_Has_Birthdate(
+      FROM Party, TO Birthdate, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Email_Address(
+      FROM Party, TO Email_Address, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Email_Address_Hash(
+      FROM Party, TO Email_Address_Hash, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Name(
+      FROM Party, TO Full_Name, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Name_Hash(
+      FROM Party, TO Full_Name_Hash, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Phone(
+      FROM Party, TO Phone, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Phone_Hash(
+      FROM Party, TO Phone_Hash, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Street_Address(
+      FROM Party, TO Street_Address, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Identity_Document(
+      FROM Party, TO Identity_Document, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_IP(
+      FROM Party, TO IP, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Device(
+      FROM Party, TO Device, edge_unix_time UINT, edge_event_seq UINT);
+
+  /*
+  STANDARDISED CARDHOLDER GEOGRAPHY. Populated, and this is where
+  Street_Address.lat / lon is derived from.
+
+  THESE THREE ARE NOT IN THE IDENTITY @@edge_type_set AND MUST NOT BE
+  ADDED TO IT. ~8,000 parties across a few dozen cities is roughly a
+  hundred parties per city, so "same city" is nearly meaningless evidence
+  that two records are the same person. Worse, a type whose degree exceeds
+  pii_low_connections_limit is excluded by the cap anyway, so the CASE
+  branch would be dead code carrying a weight parameter that looks
+  tunable and can never fire. That exact pattern is what was removed from
+  match_parties.
+
+  THE PAYOFF FOR EXCLUDING THEM: outdegree(@@edge_type_set) on a City
+  returns 0, so no City, Zipcode or State vertex can ever become a match
+  candidate. The kit's untyped-outdegree bug, where merchant locations
+  were counted as if they were Parties and city matching silently
+  vanished, is UNREACHABLE here rather than merely avoided.
+
+  They point at the same City / Zipcode / State vertices merchant
+  geography uses. Two Parties in one city are two hops apart through that
+  City vertex, which is a real path and a useful one for anything except
+  identity.
+  */
+  ADD UNDIRECTED EDGE Party_Has_Std_City(
+      FROM Party, TO City, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Std_Postcode(
+      FROM Party, TO Zipcode, edge_unix_time UINT, edge_event_seq UINT);
+  ADD UNDIRECTED EDGE Party_Has_Std_State(
+      FROM Party, TO State, edge_unix_time UINT, edge_event_seq UINT);
+
+  /*
+  Same_As is match_parties' output. score is the weighted total that
+  cleared `threshold`.
+
+  resolved_at_event_seq is the highest event_seq among the pieces of
+  evidence supporting the match, stamped by stamp_same_as_provenance
+  between match_parties and unify_parties. A match resting on a device
+  first seen at rank 90 and an address first seen at rank 140 is not
+  knowable until 140, and filtering the individual PII edges is NOT
+  enough because only the LATEST one determines when the match became
+  discoverable.
+
+  THE QUIET FAILURE MODE: it defaults to 0, and unify_parties excludes
+  any edge at 0. Skip stamp_same_as_provenance and unify_parties returns
+  a full set of plausible-looking singletons with no error.
+  same_as_edges_unstamped_MUST_BE_ZERO is the only thing that tells you.
+
+  Same_As IS BUILD-SPECIFIC and cannot be carried between builds,
+  because the stamp is computed against that build's cutoff.
+  reset_identity must delete them.
+
+  THE INSERT MUST BE NAMED, not positional:
+      INSERT INTO Same_As VALUES (t, k, full_score)              breaks
+      INSERT INTO Same_As (FROM, TO, score) VALUES (t, k, ...)   works
+  Three attributes; the positional form expects exactly one.
+  */
+  ADD UNDIRECTED EDGE Same_As(
+      FROM Party, TO Party,
+      score FLOAT,
+      resolved_at_event_seq UINT DEFAULT 0,
+      resolved_at_unix_time UINT DEFAULT 0
+  );
+
+  ADD UNDIRECTED EDGE Party_Resolved_As(
+      FROM Party, TO Resolved_Entity
+  );
+
+
+}
+
+
+RUN SCHEMA_CHANGE JOB tf_gnn_init
+
+
+/*
+======================================================================
+WHAT YOUR LOADER MUST SUPPLY
+======================================================================
+FIVE COLUMNS NOTHING IN GSQL CAN DERIVE:
+
+  event_seq    Dense rank from 1 over Payment_Transaction ordered by
+               (unix_time, id).  ROW_NUMBER() OVER (ORDER BY txn_time,
+               txn_id). 0 is the unknown sentinel; assert_cardinality
+               requires zero of them and checks min == 1,
+               max == transaction_count, sum == n(n+1)/2.
+               EVERY CUTOFF IN THE PIPELINE IS READ OFF THIS. Get it
+               wrong and every cutoff is computed over a subset,
+               silently.
+
+  split_id     0 train, 1 val, 2 test, from unix_time against the two
+               boundaries. -1 means unset and assert_cardinality flags
+               it.
+
+  causal_fold  -2 warm-up, -1 val and test, >=0 training folds in time
+               order.
+
+  card_number  The same value used to create Card_Send_Transaction.
+               Denormalised on purpose: it is the feature join key.
+
+  merchant_id  Same, for Transaction_To_Merchant.
+
+ON EVERY EDGE IT CREATES: edge_event_seq and edge_unix_time. Not just the
+transaction edges. The PII and geography edges need them for the ER
+cutoff, and in Stage 2 any relation exported without a declared time
+attribute is sampled with NO temporal constraint, which turns a two-hop
+path into a time-blind bridge across the cutoff.
+
+GEOGRAPHY, in priority order:
+  1. Merchant coordinates onto Merchant_Location.lat / lon, ONE POINT PER
+     LOCATION. has_coordinates FALSE and 0,0 when is_online.
+     THIS IS THE ONE THAT MATTERS: with event_seq it gives
+     impossible-travel velocity, which needs no cardholder geography at
+     all, and a few hundred points fit in a global accumulator.
+  2. Cardholder coordinates onto Street_Address.lat / lon, derived from
+     the standardised city / postcode / state. Buys distance-from-home, a
+     per-(card, merchant) constant that belongs on
+     Has_Interaction_With_Merchant.
+  DO NOT attempt "cardholder position at time of purchase". For a
+  card-present transaction the merchant's location IS where the card was,
+  an issuer has no field for the holder's body, and in GENERATED data such
+  a coordinate is almost certainly drawn conditional on the fraud flag,
+  which is label leakage through a covariate. That risk is higher on a
+  dataset you generate than on one you download, because you control the
+  generator.
+
+has_coordinates IS NOT DECORATION. A row at 0,0 and a genuinely geocoded
+row look identical in a stats view. Set it, and filter on it.
+
+FILL THE HASH GAP: every Party with a name, email or phone needs the
+matching _Hash edge, because the hash is the BLOCKING KEY and a party
+without it can never become a match candidate. An earlier load had 8,000
+Party_Has_Name against 7,917 Party_Has_Name_Hash and 7,527 distinct hash
+vertices. Calibrating threshold against a candidate set that is missing
+rows for loader reasons is wasted work.
+
+CARDINALITY THE SCHEMA CANNOT ENFORCE, that assert_cardinality must:
+every Payment_Transaction has exactly one Card_Send_Transaction and
+exactly one Transaction_To_Merchant. community_stats and
+merchant_category_stats both depend on the exactly-one-Merchant half,
+because both drop the kit's per-transaction dedupe map on the grounds
+that a community reaches each transaction exactly once. If that fails,
+both over-count and the map they removed was load-bearing.
+
+Exactly-one-Location is NOT an invariant. There is no location edge on
+the transaction.
+
+is_fraud MUST BE 0 OR 1. assert_cardinality checks the domain, because a
+stray value silently corrupts every AUCPR and every fraud count
+derive_build_plan prints, since that query sums is_fraud directly.
+
+SKIP Card_Merchant_Transaction until Stage 2. 54M edges nothing reads yet.
+
+======================================================================
+MAINTENANCE RULE FOR reset_build
+======================================================================
+EVERY BUILD-SCOPED ATTRIBUTE ADDED TO THIS FILE MUST BE ADDED TO
+reset_build IN THE SAME COMMIT.
+
+Otherwise reset_build's claim to clear all derived state is false, and a
+vertex the new build does not happen to touch exports the PREVIOUS
+build's value. That is cross-build contamination, it is silent, and it is
+the exact failure the -1 convention exists to make visible. The earlier
+reset_build cleared 8 of 25 attributes on Card and shipped a comment
+listing the ones it missed instead of clearing them.
+
+The build-scoped set, for checking against:
+  Card               26 attributes, build_id through nbr_txn_count_max
+  Merchant           25, the same minus the two travel attributes, plus
+                     distinct_location_count
+  Merchant_Category  7
+  Community          vertices are DELETED, not reset
+  Card.re_id / Merchant.re_id  cleared by reset_build AND by
+                     reset_identity, deliberately: reset_build must clear
+                     all derived state, and reset_identity must clear
+                     them so ER can be re-run alone when you retune
+                     threshold without rebuilding the projection.
+
+Payment_Transaction is read-only. reset_build must not touch it.
+
+======================================================================
+THE RUN MANIFEST IS A TEXT FILE, NOT A VERTEX
+======================================================================
+There is no control-plane vertex here. Exactly one topology build exists
+in the graph at a time, which is what lets the schema have none. The cost
+is that every parameter which changes the graph is a query parameter, so
+the values behind a given metric live only in whatever invoked them:
+min_weight, min_edge_weight, min_interaction_txn_count,
+max_merchant_degree, max_card_degree, embedding_dimension, random_seed,
+er threshold, and the two PII degree limits.
+
+Keep one text file per build recording all of them plus every
+MUST_BE_ZERO counter. If you later want this in the graph, a
+low-cardinality control vertex is a cheap ALTER, unlike anything that
+touches the fact table.
+
+======================================================================
+SIX NUMBERS TO READ, IN THIS ORDER
+======================================================================
+The schema shapes the data. It does not verify the queries. These are the
+outputs that decide whether the rest of the work is worth doing.
+
+1. assert_cardinality — every *_MUST_BE_ZERO. Stop on any non-zero. Run
+   it before build_interaction_edges, not after.
+
+2. build_interaction_edges — transactions_under_cutoff must be STRICTLY
+   BELOW derive_build_plan's total_transactions on any build whose cutoff
+   is not the end of the data. Equality means the cutoff did not bind and
+   every downstream feature is fitted on the evaluation set.
+
+3. card_merchant_degree_stats — cards_unseen and merchants_unseen. Large
+   on early folds is correct over a 20-year span. ZERO on a non-final
+   cutoff is the failure.
+   RUN THIS QUERY IMMEDIATELY AFTER build_interaction_edges. It is the
+   only thing that sets Card.seen and Merchant.seen, and fourteen queries
+   open with WHERE seen == TRUE. Run any of them first and they complete,
+   print zeros, leave every attribute at -1, and report success.
+
+4. projection_density_check — card_card_saturation_hint. Approaching 1
+   means the projection is near-complete, c_size is a constant, and the
+   whole community family is a global mean on every row. It over-counts,
+   so treat above 0.3 as "measure the real edge count before committing".
+   If it fires, min_edge_weight is not the lever; min_interaction_txn_count
+   is. Run it AFTER build_interaction_edges and BEFORE the two projection
+   builders whose degree caps you set from its output.
+
+5. wcc_card — largest_component_size against cards_in_components, and
+   component_size_histogram, which must contain no key 1. A constant
+   feature is not a weak feature. It is a column of noise that absorbs
+   regularisation budget.
+
+6. match_parties — parties_with_at_least_one_match. Zero means there is
+   nothing in this data to match on, every Party becomes a singleton, and
+   every identity feature is a constant. That is a real answer and the
+   cheapest question in the project.
+
+Then permutation_control, once a baseline exists: degree-stratified
+reshuffle of the graph features, degree-conditional marginals preserved,
+entity-specific structure destroyed. If AUCPR holds up, the graph
+features were activity-volume proxies the tabular baseline already had.
+It matters more once fastrp lands, because you cannot read
+structure-versus-degree off an uninterpretable embedding dimension.
+
+And report AUCPR with a bootstrap confidence interval. At roughly 0.1%
+positives a single-point difference between arms is not interpretable,
+and every stage comparison is a single-point difference. Build the
+interval into the metrics module, not afterwards.
+
+One consequence of a 20-year span worth stating plainly: the pre-2018 /
+2018 / post-2018 split boundaries inherited from the NVIDIA benchmark
+have no justification on this dataset, and neither do 0.79 and 0.90 as
+reference numbers. Set the boundaries from serving staleness and fraud
+count per fold, and state in the report what Stage 1 is being compared
+against.
+======================================================================
+*/

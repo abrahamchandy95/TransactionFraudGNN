@@ -1,0 +1,318 @@
+/*
+======================================================================
+card_home_distance — fills Has_Interaction_With_Merchant.home_distance_km
+======================================================================
+The attribute has been declared and unwritten since r3. schema.gsql:652
+names this file by path and says it does not exist yet. It does now.
+
+WHY IT IS WORTH WRITING, MEASURED RATHER THAN ASSUMED
+----------------------------------------------------
+Stage 1 measured per-merchant fraud rate in the train window against the
+test window, split by merchant footprint:
+
+    purely PHYSICAL merchants (420)   rate 0.00096   r(train,test) = 0.914
+    purely ONLINE   merchants ( 81)   rate 0.00650   r(train,test) = 0.080
+
+Physical-merchant fraud rate is PERSISTENT, and not weakly:
+
+    top-20%    of physical merchants by train rate -> test rate 0.00456
+    bottom-20%                                     -> test rate 0.00060
+                                                      7.6x, and it TRANSFERS
+    physical merchants carry 20,846,396 train rows = 85.6% of the corpus
+
+And PhantomLedger says exactly why. Card-present fraud picks its merchant
+with weight
+
+    popularity * exp(-miles / cardPresentDecayScaleMiles(home))
+
+(src/transfers/fraud/typologies/unauthorized.cpp:191-213). A physical
+merchant's fraud exposure is therefore a stable function of where it sits
+relative to where cardholders live. The generator's own comment warns
+that a flat national draw "would have made distance from home the new
+giveaway" -- it is not a giveaway, it is the mechanism, and the feature
+set had no way to express it.
+
+Before this query the 58-feature contract contained NO GEOGRAPHY AT ALL,
+so the only route to that signal was memorising which merchant a row sat
+on. Part of the entity fingerprinting measured in Stage 1 was the model
+routing around this missing feature.
+
+======================================================================
+WHY THIS EDGE AND NOT THE TRANSACTION
+======================================================================
+schema.gsql:653 -- "It belongs on this edge rather than on the
+transaction because Merchant_Location is 1:1 with Merchant and each card
+maps to one Party with one address, so distance is fully determined by
+the (card, merchant) pair."
+
+So the per-pair value IS the per-transaction value, at 358,661 rows
+instead of 27,019,580. It also sidesteps r3's rule that build queries
+must not write Payment_Transaction.
+
+======================================================================
+*** "GEOGRAPHY DOES NOT MOVE" IS DEAD. CARDHOLDERS RELOCATE. ***
+======================================================================
+This header used to say a cardholder's address is a static property and
+that no cutoff was needed. `relocation-2026-07` in the generator ended
+that: PhantomLedger now models household moves off CPS mover rates
+(15.9% annually in 1998-99 declining to 8.4% in 2021), which over a
+20-year corpus is MOST OF THE ROSTER MOVING AT LEAST ONCE. The exporter
+emits ONE ROW PER OCCUPIED TENURE, each carrying `since_unix_time`.
+
+DO NOT READ Street_Address.lat/lon FOR THIS. tf_gnn_loader_v2 collapses
+the tenure history into one point per party and its own comment says
+which one and why not to use it:
+
+    "Street_Address carries ONE lat/lon per party, so a mover forces a
+     choice ... the choice is now the CURRENT home: the tenure with the
+     greatest since_unix_time ... A point-in-time-correct distance
+     feature must come from the timestamped Party_Has_Std_* EDGES, not
+     from this single-point vertex attribute."
+
+Reading that attribute measured every pre-move transaction against a
+home the cardholder had not moved to yet -- a FUTURE address used for a
+PAST transaction, so leak rule 2 as well as plain wrongness. The
+generator predicted the failure exactly: "wrong for every mover, and
+wrong in the direction that looks right -- the join succeeds and returns
+a plausible number." pair_home_distance_km is the strongest feature in
+Stage 1, so that is the most expensive silent error available here.
+
+SO THIS QUERY NOW TAKES A CUTOFF, and geography is filtered by it like
+every other fitted quantity. The home is the tenure with the greatest
+`edge_event_seq` STRICTLY BELOW the cutoff: the address of record as at
+the end of this build's window.
+
+WHY event_seq AND NOT unix_time. Every cutoff in this pipeline is read
+off event_seq -- schema.gsql is explicit -- and the loader now stamps
+`edge_event_seq = greatest(event_seq_after(since_unix_time), first_seen)`
+on the three Party_Has_Std_* edges. It used to stamp the party's
+FIRST-SEEN rank on every tenure, which made them all tie and put the
+history out of reach of an event_seq cutoff. That loader fix and this
+query are one change in two repos.
+
+A MERCHANT still has one location, so the merchant side takes no cutoff.
+Verified in PhantomLedger: `merchant.location` is a single GeoAreaId, and
+merchant churn creates a NEW record inheriting a location
+(`lifecycle.hpp`: `born.location = donor.location`) rather than giving an
+existing merchant a second one.
+
+The CUTOFF ALSO STILL BINDS THROUGH THE EDGE SET, as before: this query
+only writes edges that build_interaction_edges created, and that query is
+the cutoff guard. RUN THIS AFTER build_interaction_edges.
+
+BUILD-SCOPED, because its host edge is. reset_build deletes
+Has_Interaction_With_Merchant, so the distance goes with it and each
+build recomputes. That is correct, not wasteful: the edge SET differs
+per build even though the geography does not.
+
+======================================================================
+MULTIPLE TENURES PER PARTY IS NOW THE NORMAL CASE
+======================================================================
+This block used to read: "Party_Has_Street_Address averages 1.12
+addresses per party, so a minority hold more than one", and it picked the
+lexicographic max address string. Under relocation that is doubly wrong --
+a minority becomes most of the roster, and lexicographic order over an
+address string has NOTHING to do with which home was current.
+
+"the" home is not ambiguous any more, it is a function of TIME, and
+cards_with_multiple_tenures is now a description of the population rather
+than a warning. What would be a warning is that number being ZERO on a
+regenerated load: it would mean the tenure rows did not arrive and every
+distance is being measured against a single home again.
+
+Coordinates come from Zipcode via Party_Has_Std_Postcode, not from
+Street_Address. That is a ZIP centroid rather than a street address, so it
+is coarser -- a few km inside a metro. The trade is deliberate: the
+timestamped edge is the only representation that can answer "where did
+this cardholder live THEN", and a coarse right answer beats a precise
+wrong one. schema.gsql already notes one hop of Zipcode.lat/lon gives both
+endpoints of a haversine.
+
+======================================================================
+MISSING COORDINATES ARE LEFT AT -1, NOT ZERO
+======================================================================
+158 of 640 Merchant_Location and 762 of 7,115 Street_Address rows have no
+coordinates, so expect roughly a fifth to a quarter of pairs to keep the
+-1 default and export as NaN. lat=0,lon=0 is a real place in the Gulf of
+Guinea; treating it as a location would put every unknown address 5,000km
+from everywhere and that error would look like signal. Both vertices
+carry has_coordinates for exactly this reason and it is the guard used
+here.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
+    STRING build_id,
+    UINT   cutoff_event_seq
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  /* THE TENURE PICK. Three passes, for the same reason the merchant side
+     needs two: a single pass with independent MaxAccums on lat and lon
+     picks max(lat) and max(lon) SEPARATELY, which is a point where nobody
+     lives.
+
+     @home_seq's DEFAULT OF 0 IS LOAD-BEARING as the "no tenure" sentinel,
+     and it is safe because the loader's edge_event_seq cannot be 0:
+     `event_seq_after` is `coalesce(..., 0) + 1`, so every stamp is >= 1.
+     A card with no tenure below the cutoff therefore matches no edge in
+     passes 1b/1c and correctly keeps @has_home false. */
+  MaxAccum<UINT>   @home_seq;
+  MaxAccum<STRING> @home_zip;
+  SumAccum<INT>    @tenure_count;
+  MaxAccum<DOUBLE> @home_lat;
+  MaxAccum<DOUBLE> @home_lon;
+  OrAccum          @has_home;
+
+  /* *** THE MERCHANT SIDE PICKS ONE LOCATION, IT DOES NOT AVERAGE. ***
+     Measured 2026-07-30: 640 merchants, 0 with more than one location,
+     max_locations_per_merchant = 1. On that data the merchant fully
+     determines its coordinates and any reading rule agrees with any
+     other.
+
+     This used to read lat and lon with two INDEPENDENT MaxAccums, which
+     is exact only at 1:1. Above 1:1 it picks max(lat) and max(lon)
+     SEPARATELY -- a point where no store stands. A merchant in New York
+     and Los Angeles would report Kansas, and a genuinely local
+     transaction would read as 1,500 km from home, so the feature would
+     degrade to NOISE rather than degrade gracefully, silently.
+
+     It now uses the same two-pass shape as the card side above: pick one
+     location deterministically (lexicographic max location_id), then
+     read THAT location's coordinates back. The pair is therefore always
+     a real place. THE KEY MUST MATCH export_card_and_merchant_features'
+     -- it picks the same location by the same rule, and assemble's
+     _pair_home_distance docstring requires the two copies of this
+     quantity to agree.
+
+     THIS IS A NO-OP ON THE CURRENT DATA and deliberately so: with one
+     location per merchant the max IS the only location, so every
+     reported distance is byte-identical to before.
+
+     Determinism is not correctness, though, and the gate below is still
+     the real answer. Under multi-location "the merchant's location" is
+     the wrong question however it is resolved: which STORE a transaction
+     happened at is not in the graph. So this stays a MUST_BE_ZERO gate,
+     and the fix when it fires is to restore Transaction_At_Location and
+     read the transaction's OWN location. Picking one real store is a
+     graceful failure, not a substitute. */
+  SumAccum<INT> @@merchants_with_multiple_locations;
+  SumAccum<INT> @loc_count;
+  MaxAccum<STRING> @loc_key;
+  MaxAccum<DOUBLE> @loc_lat;
+  MaxAccum<DOUBLE> @loc_lon;
+  OrAccum          @has_loc;
+
+  SumAccum<INT>    @@cards_with_home;
+  SumAccum<INT>    @@cards_with_multiple_tenures;
+  SumAccum<INT>    @@merchants_with_location;
+  SumAccum<INT>    @@edges_written;
+  SumAccum<INT>    @@edges_missing_geography;
+  SumAccum<DOUBLE> @@distance_sum;
+  MaxAccum<DOUBLE> @@distance_max;
+
+  DOUBLE rad = 3.141592653589793 / 180.0;
+  DOUBLE earth_km = 6371.0088;
+
+  /* ---- 1a. the latest tenure that had already begun at the cutoff ----
+     STRICT inequality, matching every other cutoff in the repo. */
+  tenured = SELECT c
+      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+                  -(Party_Has_Std_Postcode:e2)- Zipcode:z
+      WHERE z.has_coordinates == TRUE
+        AND e2.edge_event_seq < cutoff_event_seq
+      ACCUM c.@home_seq += e2.edge_event_seq, c.@tenure_count += 1;
+
+  /* ---- 1b. deterministic tie-break at that rank ----
+     Two moves inside the gap between consecutive transactions land on the
+     same event_seq. Rare, but it is the phantom-point bug again if left
+     unresolved, so pick the greatest zipcode id among the tied tenures.
+
+     The rank test is in ACCUM, not WHERE. Comparing an EDGE attribute to a
+     vertex ACCUMULATOR in the WHERE of a multi-hop V2 pattern is rejected --
+     "SEM-523: An undefined variable e2 in current scope" -- because the
+     predicate is evaluated in a phase where the second hop's alias is not
+     bound. 1a gets away with it only because it compares against a query
+     PARAMETER. In ACCUM the alias is always in scope. */
+  keyed = SELECT c
+      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+                  -(Party_Has_Std_Postcode:e2)- Zipcode:z
+      WHERE z.has_coordinates == TRUE
+      ACCUM
+        IF e2.edge_event_seq == c.@home_seq THEN
+            c.@home_zip += z.id
+        END;
+
+  /* ---- 1c. read THAT tenure's coordinates ----
+     One zipcode matches, so the MaxAccums are unambiguous and the pair is
+     a place that exists.
+
+     Same ACCUM-not-WHERE reason as 1b. The POST-ACCUM counters are guarded on
+     @has_home because the result set is now every card with a geocoded tenure,
+     not only the cards that matched: a card whose every tenure starts at or
+     after the cutoff reaches this block with no home, and counting it would
+     overstate cards_with_home_coordinates. */
+  homed = SELECT c
+      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+                  -(Party_Has_Std_Postcode:e2)- Zipcode:z
+      WHERE z.has_coordinates == TRUE
+      ACCUM
+        IF e2.edge_event_seq == c.@home_seq AND z.id == c.@home_zip THEN
+            c.@home_lat += z.lat, c.@home_lon += z.lon, c.@has_home += TRUE
+        END
+      POST-ACCUM
+        IF c.@has_home THEN
+            @@cards_with_home += 1,
+            IF c.@tenure_count > 1 THEN
+                @@cards_with_multiple_tenures += 1
+            END
+        END;
+
+  /* ---- 3. pick one location per merchant, deterministically ---- */
+  located = SELECT m
+      FROM Merchant:m -(Merchant_Has_Location:e)- Merchant_Location:l
+      WHERE l.has_coordinates == TRUE
+      ACCUM m.@loc_key += l.location_id, m.@loc_count += 1
+      POST-ACCUM
+        @@merchants_with_location += 1,
+        CASE WHEN m.@loc_count > 1 THEN @@merchants_with_multiple_locations += 1 END;
+
+  /* ---- 3b. read THAT location's coordinates back ----
+     One location matches, so the MaxAccums are unambiguous and the
+     (lat, lon) pair is a place that exists. */
+  sited = SELECT m
+      FROM Merchant:m -(Merchant_Has_Location:e)- Merchant_Location:l
+      WHERE l.has_coordinates == TRUE AND l.location_id == m.@loc_key
+      ACCUM m.@loc_lat += l.lat, m.@loc_lon += l.lon, m.@has_loc += TRUE;
+
+  /* ---- 4. haversine onto every interaction edge of THIS build ---- */
+  written = SELECT c
+      FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+      WHERE e.build_id == build_id
+      ACCUM
+        CASE WHEN c.@has_home AND m.@has_loc THEN
+            DOUBLE dlat = (m.@loc_lat - c.@home_lat) * rad,
+            DOUBLE dlon = (m.@loc_lon - c.@home_lon) * rad,
+            DOUBLE h = sin(dlat / 2) * sin(dlat / 2)
+                     + cos(c.@home_lat * rad) * cos(m.@loc_lat * rad)
+                       * sin(dlon / 2) * sin(dlon / 2),
+            DOUBLE km = 2 * earth_km * asin(sqrt(h)),
+            e.home_distance_km = km,
+            @@edges_written += 1,
+            @@distance_sum += km,
+            @@distance_max += km
+          ELSE
+            @@edges_missing_geography += 1
+        END;
+
+  PRINT @@merchants_with_multiple_locations AS merchants_with_multiple_locations_MUST_BE_ZERO,
+        @@edges_written                 AS edges_written,
+        @@edges_missing_geography       AS edges_missing_geography,
+        @@cards_with_home               AS cards_with_home_coordinates,
+        @@cards_with_multiple_tenures   AS cards_with_multiple_tenures,
+        @@merchants_with_location       AS merchants_with_location,
+        @@distance_max                  AS max_distance_km,
+        @@distance_sum                  AS distance_sum_km,
+        build_id                        AS build_id;
+}

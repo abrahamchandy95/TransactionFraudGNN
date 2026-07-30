@@ -1,0 +1,138 @@
+/*
+======================================================================
+build_interaction_edges — FIXED. The old one does not install.
+======================================================================
+THE ONLY FUNCTIONAL CHANGE
+
+The old INSERT named ten columns:
+
+    (FROM, TO, txn_count, total_amount,
+     first_unix_time, first_event_seq,
+     last_unix_time,  last_event_seq,
+     max_contributing_event_seq, build_id)      <-- not an attribute
+
+Has_Interaction_With_Merchant declares txn_count, total_amount,
+first_unix_time, first_event_seq, last_unix_time, last_event_seq,
+home_distance_km, build_id. There is no max_contributing_event_seq.
+
+The value being inserted for it was c.@last_seq.get(m), which is the
+same expression already going into last_event_seq on the line above, so
+the field was redundant before it was wrong. The old header even says so
+at line 6317: "max_contributing_event_seq = last_event_seq for this
+pair." One column name and one value expression deleted; nothing else
+about the query changes.
+
+If you ever do want a separate per-pair "latest contributing
+transaction" field distinct from last_event_seq, declare it in the
+schema first. Right now last_event_seq IS that field.
+
+======================================================================
+WHY THIS QUERY MATTERS MORE THAN ANY OTHER ONE
+======================================================================
+Has_Interaction_With_Merchant is the cutoff guard. Card_Card and
+Merchant_Merchant derive entirely from it, so filtering once here makes
+both projections cutoff-correct by construction. A builder reading raw
+transaction edges can reach a post-cutoff row; one reading this edge
+cannot.
+
+That guarantee is worth exactly as much as the predicate below:
+
+    t.event_seq > 0                  excludes the unknown sentinel
+    t.event_seq < cutoff_event_seq   STRICT. The cutoff is defined as
+                                     the first rank NOT included.
+
+======================================================================
+SET num_of_source_batches ON A LARGE LOAD
+======================================================================
+The six MapAccums below are keyed by merchant and live on the Card. At
+one batch, every card in the graph holds its full merchant map
+simultaneously. Batching by getvid bounds that to 1/N of the cards at a
+time and releases the state between iterations. It does NOT bound a hub
+merchant and it does NOT reduce the storage the resulting edges need.
+
+Start at num_of_source_batches = 10 on a full load. It costs N passes
+over the transaction edges, which is the trade you want.
+
+======================================================================
+READ transactions_under_cutoff BEFORE MOVING ON
+======================================================================
+It must be STRICTLY BELOW derive_build_plan's total_transactions on any
+build whose cutoff is not the end of the dataset. Equality means the
+cutoff did not bind, and every downstream projection, community and
+PageRank score is fitted on the evaluation set. Silent, and it improves
+the metric.
+======================================================================
+*/
+
+/*
+======================================================================
+`batch` IS A RESERVED WORD IN GSQL
+======================================================================
+This query used `batch` as its vertex-set variable and would not parse:
+`sample` is reserved too. Renamed to `card_batch`. Nothing else changed.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY build_interaction_edges(
+    STRING build_id,
+    UINT   cutoff_event_seq,
+    INT    num_of_source_batches = 1
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  /* Nested SumAccum/MinAccum/MaxAccum rather than a bare INT value
+     type. MapAccum's combine rule for primitive values is not something
+     to bet a feature on; a declared accumulator has one meaning. */
+  MapAccum<VERTEX<Merchant>, SumAccum<INT>>    @cnt;
+  MapAccum<VERTEX<Merchant>, SumAccum<DOUBLE>> @amt;
+  MapAccum<VERTEX<Merchant>, MinAccum<INT>>    @first_seq;
+  MapAccum<VERTEX<Merchant>, MaxAccum<INT>>    @last_seq;
+  MapAccum<VERTEX<Merchant>, MinAccum<INT>>    @first_ut;
+  MapAccum<VERTEX<Merchant>, MaxAccum<INT>>    @last_ut;
+
+  SumAccum<INT> @@edges_inserted;
+  SumAccum<INT> @@txns_contributing;
+
+  FOREACH i IN RANGE[0, num_of_source_batches-1] DO
+
+      card_batch = SELECT c FROM Card:c
+              WHERE getvid(c) % num_of_source_batches == i;
+
+      pairs = SELECT c
+              FROM card_batch:c -(Card_Send_Transaction>:e1)- Payment_Transaction:t
+                           -(Transaction_To_Merchant>:e2)- Merchant:m
+              WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+              ACCUM c.@cnt       += (m -> 1),
+                    c.@amt       += (m -> t.amount),
+                    c.@first_seq += (m -> t.event_seq),
+                    c.@last_seq  += (m -> t.event_seq),
+                    c.@first_ut  += (m -> t.unix_time),
+                    c.@last_ut   += (m -> t.unix_time),
+                    @@txns_contributing += 1;
+
+      ins = SELECT c FROM card_batch:c
+            POST-ACCUM
+              FOREACH (m, k) IN c.@cnt DO
+                INSERT INTO Has_Interaction_With_Merchant
+                  (FROM, TO, txn_count, total_amount,
+                   first_unix_time, first_event_seq,
+                   last_unix_time,  last_event_seq,
+                   build_id)
+                  VALUES (c, m, k, c.@amt.get(m),
+                          c.@first_ut.get(m), c.@first_seq.get(m),
+                          c.@last_ut.get(m),  c.@last_seq.get(m),
+                          build_id),
+                @@edges_inserted += 1
+              END,
+              c.@cnt.clear(), c.@amt.clear(),
+              c.@first_seq.clear(), c.@last_seq.clear(),
+              c.@first_ut.clear(),  c.@last_ut.clear();
+  END;
+
+  PRINT @@edges_inserted    AS interaction_edges_inserted,
+        @@txns_contributing AS transactions_under_cutoff_MUST_BE_BELOW_TOTAL,
+        cutoff_event_seq    AS cutoff_used,
+        num_of_source_batches AS batches_used,
+        build_id            AS build_id;
+}

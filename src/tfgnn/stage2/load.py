@@ -1,0 +1,375 @@
+"""Page the GSQL edge export into parquet, then into per-fold cuGraph graphs.
+
+======================================================================
+"SAMPLE, DON'T DOWNLOAD THE WHOLE THING" -- WHAT IS ACTUALLY POSSIBLE
+======================================================================
+cuGraph is GPU-RESIDENT by definition: `uniform_neighbor_sample` walks a graph
+that is already in device memory. So the edges must be transferred ONCE. There
+is no cuGraph design where batches arrive over REST -- that would be
+tfgnn.stage2.sampler with a GSQL backend, which is a different (and also
+implemented) thing.
+
+What this module does instead is make the transfer happen ONCE EVER:
+
+  1. page the export into ``data/stage2/graph/<relation>.parquet``
+  2. every later run reads the parquet and skips TigerGraph entirely
+  3. batch sampling then never touches the network
+
+Sizes, so the one-time cost is known rather than feared:
+
+    Card_Merchant_Transaction   27,019,580 edges  ~650 MB over REST, ~320 MB parquet
+    Card_Send_Transaction       27,019,580
+    Transaction_To_Merchant     27,019,580
+    Has_Interaction_With_Merchant   358,661        <-- 75x smaller than the above
+    Party_Has_Card / Party_Is_Merchant / Merchant_Assigned   ~23,000 total
+
+``--relations pair`` loads only the last two groups: 382k edges instead of 81M,
+which is a complete graph for a first end-to-end run and transfers in seconds.
+Use it to prove the pipeline before paying for the transaction path.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from torch import Tensor
+
+from tfgnn.stage2.schema_spec import EdgeTriple, pyg_metadata, spec
+from tfgnn.tigergraph.client import Client
+from tfgnn.tigergraph.settings import Settings
+
+
+class LoadError(RuntimeError):
+    pass
+
+
+#: Relations exported in one direction; the reverse is the same edges swapped.
+#: Exporting both would double the transfer and let the two copies disagree.
+_FORWARD: tuple[str, ...] = (
+    "Card_Merchant_Transaction",
+    "Card_Send_Transaction",
+    "Transaction_To_Merchant",
+    "Has_Interaction_With_Merchant",
+    "Party_Has_Card",
+    "Party_Is_Merchant",
+    "Merchant_Assigned",
+)
+
+#: The cheap subset: a complete graph with no 27M-edge relation in it.
+PAIR_ONLY: tuple[str, ...] = (
+    "Has_Interaction_With_Merchant",
+    "Party_Has_Card",
+    "Party_Is_Merchant",
+    "Merchant_Assigned",
+)
+
+#: Public alias, so callers do not reach for the underscore name.
+ALL_RELATIONS: tuple[str, ...] = _FORWARD
+
+_PAGE = 2_000_000
+
+
+def _rows(result: list[object], key: str) -> list[dict[str, Any]]:
+    for block in result:
+        if isinstance(block, dict) and key in block:
+            payload = cast(dict[str, Any], block)[key]
+            if isinstance(payload, list):
+                return cast(list[dict[str, Any]], payload)
+    return []
+
+
+def _scalar(result: list[object], key: str) -> int:
+    for block in result:
+        if isinstance(block, dict) and key in block:
+            return int(cast(dict[str, Any], block)[key])
+    return 0
+
+
+def export_relation(
+    client: Client,
+    relation: str,
+    build_id: str,
+    directory: Path,
+    timeout_s: float,
+    overwrite: bool = False,
+) -> Path:
+    """Page one relation to parquet. Skips the transfer if the file exists."""
+    import pandas as pd
+
+    path = directory / f"{relation}.parquet"
+    if path.is_file() and not overwrite:
+        print(f"    {relation:<32s} cached -> {path.name}")
+        return path
+
+    frames: list[Any] = []
+    page = 0
+    total = 0
+    while True:
+        result = client.run_installed_with_timeout(
+            "export_stage2_edges",
+            {
+                "relation": relation,
+                "build_id": build_id,
+                "page_start": page,
+                "page_size": _PAGE,
+            },
+            timeout_s=timeout_s,
+        )
+        skipped = _scalar(result, "skipped_unknown_event_seq_MUST_BE_ZERO")
+        if skipped:
+            raise LoadError(
+                f"{relation}: {skipped} edges have event_seq 0. An edge with no "
+                "time is admitted by EVERY cutoff, so it would leak into every "
+                "fold. Fix the loader stamp before continuing."
+            )
+        rows = _rows(result, "edges")
+        if rows:
+            frames.append(pd.DataFrame(rows))
+            total += len(rows)
+        page += _PAGE
+        # Vertex-id space is bounded by the largest type; stop once a page beyond
+        # every vertex returns nothing AND we have made at least one pass.
+        if not rows and page > _PAGE:
+            break
+        if page > 60_000_000:
+            break
+
+    if not frames:
+        raise LoadError(
+            f"{relation}: exported zero edges. Either the relation is empty (run "
+            "the pipeline first) or build_id does not match the resident build."
+        )
+    frame = pd.concat(frames, ignore_index=True)
+    frame.to_parquet(path, index=False)
+    print(f"    {relation:<32s} {total:>12,} edges -> {path.name}")
+    return path
+
+
+def export_vertex_maps(
+    client: Client, directory: Path, timeout_s: float, overwrite: bool = False
+) -> dict[str, Path]:
+    """(getvid, primary_id) for Card and Merchant. Needed for the embedding join."""
+    import pandas as pd
+
+    out: dict[str, Path] = {}
+    for node_type in ("Card", "Merchant"):
+        path = directory / f"vertexmap_{node_type}.parquet"
+        if not path.is_file() or overwrite:
+            result = client.run_installed_with_timeout(
+                "export_stage2_vertex_map", {"node_type": node_type},
+                timeout_s=timeout_s,
+            )
+            rows = _rows(result, "vertices")
+            if not rows:
+                raise LoadError(f"vertex map for {node_type} came back empty")
+            pd.DataFrame(rows).to_parquet(path, index=False)
+            print(f"    vertexmap {node_type:<22s} {len(rows):>12,} rows")
+        out[node_type] = path
+    return out
+
+
+def export_graph(
+    directory: Path,
+    build_id: str,
+    relations: tuple[str, ...] = _FORWARD,
+    overwrite: bool = False,
+) -> Path:
+    """Export every needed relation plus the vertex maps."""
+    directory.mkdir(parents=True, exist_ok=True)
+    settings = Settings()
+    client = Client(settings)
+    print(f"  exporting Stage 2 graph to {directory}")
+    for relation in relations:
+        export_relation(
+            client, relation, build_id, directory,
+            timeout_s=settings.query_timeout_s, overwrite=overwrite,
+        )
+    export_vertex_maps(
+        client, directory, timeout_s=settings.query_timeout_s, overwrite=overwrite
+    )
+    manifest = {"build_id": build_id, "relations": list(relations)}
+    (directory / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return directory
+
+
+def load_edges(
+    directory: Path, device: torch.device
+) -> tuple[dict[EdgeTriple, tuple[Tensor, Tensor, Tensor]], dict[str, int]]:
+    """Parquet -> per-triple tensors, with getvid DENSIFIED per node type.
+
+    Densification is the step that lets the export use getvid at all: getvid is
+    dense per segment but not globally, so the ids are remapped to [0, N) per
+    type here, with one torch.unique -- no host-side dict, and the 27M
+    transaction ids never become Python objects.
+
+    Reverses are generated by swapping src/dst rather than exported, so the two
+    directions cannot disagree.
+    """
+    import pandas as pd
+
+    manifest_path = directory / "manifest.json"
+    if not manifest_path.is_file():
+        raise LoadError(
+            f"no manifest at {manifest_path}. Run the exporter first "
+            "(scripts/run_all.sh does this)."
+        )
+    present = set(
+        cast(dict[str, Any], json.loads(manifest_path.read_text()))["relations"]
+    )
+
+    raw: dict[str, tuple[Tensor, Tensor, Tensor]] = {}
+    observed: dict[str, list[Tensor]] = {}
+    for relation in sorted(present):
+        frame = pd.read_parquet(directory / f"{relation}.parquet")
+        item = spec(relation)
+        src = torch.as_tensor(frame["src"].to_numpy(), dtype=torch.int64)
+        dst = torch.as_tensor(frame["dst"].to_numpy(), dtype=torch.int64)
+        time = torch.as_tensor(frame["time"].to_numpy(), dtype=torch.int64)
+        raw[relation] = (src, dst, time)
+        observed.setdefault(item.src, []).append(src)
+        observed.setdefault(item.dst, []).append(dst)
+
+    # One dense id space per node type, from every getvid that appears in it.
+    tables: dict[str, Tensor] = {
+        node_type: torch.unique(torch.cat(chunks), sorted=True)
+        for node_type, chunks in observed.items()
+    }
+    node_counts = {t: int(v.numel()) for t, v in tables.items()}
+
+    def densify(node_type: str, ids: Tensor) -> Tensor:
+        table = tables[node_type]
+        return torch.searchsorted(table, ids).to(device)
+
+    edges: dict[EdgeTriple, tuple[Tensor, Tensor, Tensor]] = {}
+    _, expected = pyg_metadata()
+    for triple in expected:
+        src_type, relation, dst_type = triple
+        if relation not in raw:
+            continue
+        src, dst, time = raw[relation]
+        item = spec(relation)
+        forward = (item.src, item.dst) == (src_type, dst_type)
+        a, b = (src, dst) if forward else (dst, src)
+        a_type, b_type = (item.src, item.dst) if forward else (item.dst, item.src)
+        edges[triple] = (
+            densify(a_type, a),
+            densify(b_type, b),
+            time.to(device),
+        )
+
+    missing = sorted({t[1] for t in expected} - present)
+    if missing:
+        print(
+            f"  NOTE relations not exported and therefore absent from the graph: "
+            f"{missing}"
+        )
+    return edges, node_counts
+
+
+def load_vertex_maps(directory: Path) -> dict[str, Any]:
+    """Card/Merchant primary ids in DENSE id order, for the embedding join."""
+    import pandas as pd
+
+    out: dict[str, Any] = {}
+    for node_type in ("Card", "Merchant"):
+        path = directory / f"vertexmap_{node_type}.parquet"
+        if not path.is_file():
+            raise LoadError(f"missing vertex map {path}")
+        frame = pd.read_parquet(path).sort_values("vid").reset_index(drop=True)
+        out[node_type] = frame["key"].astype("string")
+    return out
+
+
+def load_node_features(
+    stage1_export: Path,
+    graph_dir: Path,
+    build_id: str,
+    node_counts: dict[str, int],
+    device: "torch.device",
+) -> tuple[dict[str, Tensor], dict[str, int]]:
+    """Stage 1's dimension features, aligned to DENSE Stage 2 node ids.
+
+    Returns (features, raw_dims) ready for RGCN. Empty for a node type whose
+    dimension table is absent, which the model handles with a type-level vector.
+
+    *** THE SAME COLUMNS STAGE 1 USED, BY CONSTRUCTION. *** The lists come from
+    features_meta rather than being retyped here. D5 wants the GNN's node inputs
+    shared with Stage 1 so the comparison isolates the GNN; a divergence would
+    make `raw_plus_graph -> raw_plus_embeddings` meaningless because the two arms
+    would differ in two ways at once.
+
+    ALIGNMENT IS THE WHOLE JOB. The dimension tables are keyed by card_number /
+    merchant id; the graph is keyed by dense integers derived from getvid. The
+    vertex map is what connects them, and a row order mismatch here would give
+    every node ANOTHER node's features -- which trains and scores without any
+    error, producing a quietly meaningless model. Hence the reindex against the
+    map rather than a positional assumption.
+
+    Missing entities become NaN, and the model's missingness indicator carries
+    that through. NOT zero: an entity the build never saw has no history, and
+    zero would assert its pagerank is zero.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from tfgnn.features_meta import (
+        CARD_DIM_COLUMNS,
+        MERCHANT_DIM_COLUMNS,
+    )
+
+    dimensions = stage1_export / "dimensions" / build_id
+    maps = load_vertex_maps(graph_dir)
+
+    # Columns to use: the numeric feature columns of each dimension table, minus
+    # join keys and the geography inputs assemble consumes and drops.
+    # The four coordinate names are gone from the dimension exports -- the
+    # distance is a pair-table column now -- so they are no longer listed here.
+    # Stage 2 reads home_distance_km off Has_Interaction_With_Merchant directly,
+    # which is where card_home_distance writes it.
+    skip = {
+        "card_number", "id", "build_id", "c_id", "louvain_id", "re_id",
+    }
+    spec_map = {
+        "Card": ("export_card_features", CARD_DIM_COLUMNS, "card_number"),
+        "Merchant": ("export_merchant_features", MERCHANT_DIM_COLUMNS, "id"),
+    }
+
+    features: dict[str, Tensor] = {}
+    raw_dims: dict[str, int] = {}
+    for node_type, (query, columns, key) in spec_map.items():
+        path = dimensions / f"{query}.parquet"
+        if not path.is_file():
+            print(f"    NOTE no {query}.parquet for {build_id}; {node_type} "
+                  "falls back to a type-level vector")
+            continue
+        frame = pd.read_parquet(path)
+        use = [c for c in columns if c not in skip and c in frame.columns]
+        frame[key] = frame[key].astype("string")
+        frame = frame.set_index(key)
+
+        # Reindex onto the DENSE id order the graph uses. Absent -> NaN.
+        ordered = frame.reindex(maps[node_type].to_numpy())[use]
+        matrix = ordered.to_numpy(dtype="float32")
+        # -1 is Stage 1's "not computed" sentinel; it must not reach a linear
+        # layer as a number, for the same reason it must not reach a tree.
+        matrix = np.where(matrix <= -1, np.nan, matrix)
+
+        count = node_counts.get(node_type, matrix.shape[0])
+        if matrix.shape[0] < count:
+            pad = np.full((count - matrix.shape[0], matrix.shape[1]), np.nan,
+                          dtype="float32")
+            matrix = np.concatenate([matrix, pad])
+        matrix = matrix[:count]
+
+        features[node_type] = torch.as_tensor(matrix, device=device)
+        raw_dims[node_type] = int(matrix.shape[1])
+        missing = float(np.isnan(matrix).mean())
+        print(f"    {node_type:<10s} {matrix.shape[0]:>8,} x {matrix.shape[1]} "
+              f"features ({missing:.1%} NaN)")
+
+    return features, raw_dims

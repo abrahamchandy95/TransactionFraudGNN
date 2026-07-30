@@ -1,0 +1,49 @@
+# Stage 2 (GNN) only. DELIBERATELY SEPARATE from requirements.txt.
+#
+# Stage 1 runs on this Mac and must keep running on it: nothing here is
+# installable on macOS, because cuGraph and the RAPIDS stack are Linux + CUDA
+# only. Putting these in requirements.txt would break `scripts/run_stage1.sh`
+# on the development machine.
+#
+# INSTALL ON THE NVIDIA BOX, not here:
+#     pip install -r requirements.txt -r requirements-stage2.txt
+#
+# ------------------------------------------------------------------
+# Versions
+# ------------------------------------------------------------------
+# torch and torch-geometric match MulePatternLearner's `model` extra, so the
+# two projects share one known-good pair rather than diverging.
+torch>=2.9
+torch-geometric>=2.7
+
+# RAPIDS. cugraph-pyg is the piece that matters: it provides the GPU-resident
+# graph store and the sampler that PyG's loaders call into. Install from the
+# NVIDIA index, pinned to the CUDA version on the box:
+#
+#     pip install --extra-index-url=https://pypi.nvidia.com \
+#         cugraph-cu12 cugraph-pyg-cu12 cudf-cu12
+#
+# The bare names below are for `pip check` / dependency review; the cu12 suffix
+# is what actually resolves. Adjust to cu11 if the box is on CUDA 11.
+#
+# cugraph-pyg
+# cugraph
+# cudf
+#
+# Left commented deliberately: an uncommented `cugraph` resolves to nothing on
+# PyPI proper and makes the file look installable when it is not.
+
+# ------------------------------------------------------------------
+# 24 GB BUDGET -- the numbers this stack has to fit inside
+# ------------------------------------------------------------------
+#   Card_Merchant_Transaction + reverse   54,039,160 edges
+#   int64 COO edge_index                  ~1.7 GB (2 x 8 bytes x 54M / 2)
+#   all relations + reverses              ~3-6 GB total
+#   -> 12-25% of a 24 GB card resident, leaving room for activations,
+#      optimiser state and the sampler's own working set.
+#
+# Per-batch transient allocation is bounded by the fan-out caps in
+# tfgnn/stage2/fanout.py, NOT by this file. Those caps are a correctness
+# requirement on this dataset: one merchant reaches 49% of all cards, so an
+# uncapped 2-hop batch is most of the graph and no amount of freeing memory
+# afterwards helps.

@@ -1,0 +1,8 @@
+=== entity_rank_bins=32. Same export as retune-minweight10-louvain. ===
+ONLY the per-entity rank+bin transform changed. Compare against
+artifacts/stage1/retune-minweight10-louvain-20260729-163222/ :
+  graph test AUCPR 0.1745, ROC train 0.9870 test 0.8316, gap +0.1555
+Wed Jul 29 16:38:05 IST 2026
+
+--- [1/2] re-assemble with rank+bin ---
+/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/.venv/bin/python: Error while finding module specification for 'tfgnn.tigergraph.assemble' (ModuleNotFoundError: No module named 'tfgnn')

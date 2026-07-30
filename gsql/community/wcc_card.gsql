@@ -1,0 +1,222 @@
+/*
+======================================================================
+wcc_card — REVISED. Connected components over Card_Card.
+======================================================================
+Writes Card.c_id, Card.c_size, Card.cc_degree, Card.build_id, and
+creates the Community vertices with Has_Community edges.
+
+======================================================================
+THE BUG THIS FIXES, AND IT IS THE ONE YOUR OWN HEADER ARGUES AGAINST
+======================================================================
+The old version excluded seen == FALSE, which is right, and then wrote
+c_size = 1 for every card that was seen but ISOLATED in Card_Card. Its
+header spends a paragraph explaining why that is wrong:
+
+    "NEVER a bare 0: a zero-filled unseen entity is a calendar proxy,
+     because 'unseen' correlates with 'later in time', and the model
+     will learn it. A bare 1 is the same bug wearing a different
+     number."
+
+Then it writes the bare 1 anyway. And the population that gets it is not
+random: card_card_with_weights skips every merchant above
+max_merchant_degree, so a card whose merchants are all hubs receives
+ZERO Card_Card edges and a systematic c_size = 1. min_interaction_txn_count
+does the same thing. Both are graph-shaping parameters, so the size of
+that population is a knob you are turning without meaning to.
+
+THE FIX IS TO SEPARATE THE TWO FACTS INSTEAD OF COLLAPSING THEM
+
+    cc_degree   the card's Card_Card degree under min_weight.
+                -1  this build did not compute it (unseen)
+                 0  computed, and it is zero. Isolated in the projection.
+                     A TRUE and KNOWABLE fact about a seen card, which is
+                     why 0 is correct here and not a sentinel.
+                >0  real projection degree
+
+    c_id, c_size   written ONLY for cards with cc_degree > 0. An isolated
+                   card keeps -1 on both and exports as NaN.
+
+So c_size == 1 now means one thing only: a genuine two-or-more-card
+component that happens to have one member, which cannot happen, so
+c_size == 1 is now impossible and any occurrence is a bug. That is the
+point. The ambiguity is gone rather than documented.
+
+cc_degree is also a real feature in its own right, and not a duplicate
+of distinct_merchant_count: one is degree in the card-card projection,
+the other is degree against merchants. They diverge exactly where the
+hub cap bites.
+
+REQUIRES the cc_degree schema delta. See 00_SCHEMA_DELTA.gsql.
+
+======================================================================
+FOUR SMALLER CHANGES
+======================================================================
+1. MinAccum<INT> @min_cc_id has NO initialiser now. The old one
+   defaulted to 0, and 0 is a valid getvid, so a vertex that entered the
+   propagation without being assigned would contribute 0, win every
+   minimum, and silently merge components. With no initialiser the
+   identity is INT max, which loses every comparison instead. Fail
+   inert, not fail loud-and-wrong.
+
+2. RETRACTED. This bullet used to claim the propagation targets the
+   Active set directly rather than `Card:t WHERE t.seen == TRUE`, calling
+   it "one fewer predicate evaluated per edge". A vertex-set variable as a
+   traversal target is V2 syntax and this query is V1, so that change is
+   what stopped it installing. The predicate form is back. See the V1 note
+   below.
+
+3. build_id is written here. The old version took the parameter, printed
+   it, and never wrote it, relying on card_merchant_degree_stats having
+   run first. It has, in the correct order, but a query that stamps its
+   own build is a query you can debug.
+
+4. build_id is stamped on the Community vertex at INSERT, using the
+   named form unify_parties already uses for Resolved_Entity. The old
+   version inserted PRIMARY_ID only and left community_stats to stamp it
+   afterwards, so between the two queries every Community carried "".
+   unify_parties' header (line 4475) recommends exactly this change.
+
+Community.member_count, entity_family and the aggregates are still set
+by community_stats, not here: vertices INSERTed inside a query are not
+reliably visible to a later SELECT in the same query.
+
+SYNTAX V1 is deliberate. The propagation loop uses the prime operator
+(t.@min_cc_id') for the previous-iteration value.
+======================================================================
+V1 CANNOT TAKE A VERTEX-SET VARIABLE AS A TRAVERSAL TARGET
+======================================================================
+This query declares SYNTAX V1 because the propagation loop needs the prime
+operator, and it then wrote
+
+    FROM Seen:s -(Card_Card:e)- Seen:t          <-- V2 only
+
+which TigerGraph rejects with "The query specifies V1 syntax but uses V2
+here." In V1 the right-hand side of an edge pattern must be a vertex TYPE.
+
+Every such target is now the vertex type, with the set membership restated
+as a WHERE predicate. That is exactly equivalent, not an approximation: the
+old header claimed targeting the set directly was an improvement because it
+made the exclusion "structural rather than a filter someone can forget".
+The predicate is back, and it is what makes the query install.
+======================================================================
+
+
+min_weight MUST EQUAL the value passed to pagerank_card, and to
+louvain_card / kcore_card / fastrp_card if you run them. Different edge
+sets mean c_size and pagerank describe different graphs and no reader
+can tell. Note that four queries in the repo declare min_weight as FLOAT
+and ten declare it as INT; make them agree before you rely on this.
+
+======================================================================
+READ largest_component_size BEFORE YOU RUN community_stats
+======================================================================
+If one component holds most of cards_in_components, the projection
+saturated, c_size is a constant, and the whole community feature family
+is a global mean on every row. Raise min_weight or
+min_interaction_txn_count and rebuild. A constant feature is not a weak
+feature, it is a column of noise that absorbs regularisation budget.
+
+projection_density_check's card_card_saturation_hint predicts this
+before you spend the pass. Read that first.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY wcc_card(
+    STRING build_id,
+    FLOAT  min_weight = 0,
+    BOOL   print_results = FALSE,
+    INT    print_limit = 100
+) SYNTAX V1 {
+
+  MinAccum<INT>                @min_cc_id;
+  SumAccum<INT>                @cc_deg;
+  MapAccum<INT, SumAccum<INT>> @@comp_sizes;
+  MapAccum<INT, SumAccum<INT>> @@size_histogram;
+  MaxAccum<INT>                @@largest_component;
+  SumAccum<INT>                @@components, @@cards_in_components;
+  SumAccum<INT>                @@cards_isolated, @@cards_unseen;
+
+  Seen = SELECT c FROM Card:c WHERE c.seen == TRUE;
+
+  /* ---- filtered projection degree ----
+     Counted with an accumulator rather than read from
+     outdegree("Card_Card"), because outdegree ignores min_weight and
+     would report edges this query is not traversing. */
+  dg = SELECT s FROM Seen:s -(Card_Card:e)- Card:t
+       WHERE t.seen == TRUE AND e.weight >= min_weight
+       ACCUM s.@cc_deg += 1;
+
+  /* ---- split seen cards into connected and isolated ---- */
+  Active = SELECT c FROM Seen:c WHERE c.@cc_deg > 0
+           POST-ACCUM
+             c.build_id = build_id,
+             c.cc_degree = c.@cc_deg,
+             c.@min_cc_id = getvid(c);
+
+  iso = SELECT c FROM Seen:c WHERE c.@cc_deg == 0
+        POST-ACCUM
+          c.build_id = build_id,
+          c.cc_degree = 0,          /* true and knowable. not a sentinel. */
+          @@cards_isolated += 1;    /* c_id and c_size stay at -1 */
+
+  /* ---- min-label propagation to convergence ---- */
+  S = Active;
+  WHILE (S.size() > 0) DO
+      /* `Active:t` would be V2. t.seen AND t.@cc_deg > 0 is precisely
+         the definition of Active above, so this is the same vertex set
+         reached through a predicate the V1 parser accepts. */
+      S = SELECT t
+          FROM S:s -(Card_Card:e)- Card:t
+          WHERE t.seen == TRUE AND t.@cc_deg > 0
+            AND e.weight >= min_weight
+          ACCUM t.@min_cc_id += s.@min_cc_id
+          HAVING t.@min_cc_id != t.@min_cc_id';
+  END;
+
+  sizes = SELECT c FROM Active:c
+          POST-ACCUM @@comp_sizes += (c.@min_cc_id -> 1);
+
+  write = SELECT c FROM Active:c
+          POST-ACCUM
+            INT sz = @@comp_sizes.get(c.@min_cc_id),
+            c.c_id = c.@min_cc_id,
+            c.c_size = sz,
+            @@largest_component += sz,
+            @@cards_in_components += 1,
+            INSERT INTO Community (PRIMARY_ID, build_id)
+              VALUES (c.@min_cc_id, build_id),
+            INSERT INTO Has_Community VALUES (c, c.@min_cc_id);
+
+  unseen = SELECT c FROM Card:c WHERE c.seen == FALSE
+           POST-ACCUM @@cards_unseen += 1;
+
+  FOREACH (cid, sz) IN @@comp_sizes DO
+      @@components += 1;
+      @@size_histogram += (sz -> 1);
+  END;
+
+  /* cards_isolated_in_projection is the number the old version hid
+     inside c_size == 1. Non-zero is expected and fine; it is LARGE that
+     tells you max_merchant_degree or min_interaction_txn_count is
+     cutting deeper than you intended.
+
+     component_size_histogram must contain NO key 1. A component of size
+     1 is now impossible by construction, so a 1 there is a bug in this
+     query, not a property of your data. */
+  PRINT @@components          AS component_count,
+        @@cards_in_components AS cards_in_components,
+        @@cards_isolated      AS cards_isolated_in_projection,
+        @@cards_unseen        AS cards_unseen_excluded,
+        @@largest_component   AS largest_component_size,
+        min_weight            AS min_weight_used,
+        build_id              AS build_id;
+
+  PRINT @@size_histogram AS component_size_histogram_MUST_HAVE_NO_KEY_1;
+
+  IF print_results THEN
+      Top = SELECT c FROM Active:c LIMIT print_limit;
+      PRINT Top[Top.c_id, Top.c_size, Top.cc_degree];
+  END;
+}

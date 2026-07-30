@@ -1,0 +1,698 @@
+"""Stage 1: XGBoost over the assembled TigerGraph matrix, three arms.
+
+THREE ARMS, NOT TWO
+-------------------
+    raw                  fact-table attributes only
+    raw_plus_aggregates  + one-hop entity group-bys
+    raw_plus_graph       + centrality, community and identity structure
+
+The middle arm exists because schema.gsql draws the line and the previous
+two-arm setup crossed it::
+
+    THE AGGREGATE BLOCK IS NOT GRAPH FEATURES. txn_count through
+    max_txn_count_in_interval need no traversal past one hop. ... Only
+    pagerank, c_size, cc_degree, louvain_size, core_number and the Community
+    aggregates can be claimed as graph lift.
+
+A card's transaction count is a ``GROUP BY card_number`` that happens to be
+computed in GSQL. Reporting it inside the graph arm attributes a SQL
+aggregation to the graph, which is the easiest way to overstate this result.
+The reported graph lift is therefore
+``raw_plus_graph - raw_plus_aggregates``, and the aggregate lift is reported
+separately rather than folded in.
+
+EVERY DIFFERENCE CARRIES A PAIRED INTERVAL
+------------------------------------------
+At ~0.1% positives a single-point AUCPR difference is not interpretable. Both
+arms are resampled with the same row weights on each draw, so the interval is
+on the DIFFERENCE rather than on each arm separately -- two overlapping
+one-arm intervals are entirely compatible with a difference that is positive on
+every resample.
+
+THE THRESHOLD IS CHOSEN ON VALIDATION
+-------------------------------------
+F1 and the confusion matrix need a threshold. It is the F1-maximising
+threshold on the validation partition, applied unchanged to test. Choosing it
+on test is selection contamination: it inflates the estimate, not the model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import time
+from pathlib import Path
+from typing import (
+    Literal,
+    NotRequired,
+    Protocol,
+    SupportsFloat,
+    SupportsInt,
+    TypedDict,
+    cast,
+    final,
+)
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+import xgboost as xgb
+from pydantic import TypeAdapter
+
+from baseline import dataset, features, metrics, split
+from baseline.types import PARTS, VARIANTS, Part, Partitions, Variant
+from common.config import Config, load_raw_config, project_root
+from tfgnn.features_meta import (
+    AGGREGATE_FEATURES,
+    FACT_ID,
+    GRAPH_FEATURES,
+    LABEL,
+)
+
+
+type ParameterValue = str | int | float | bool
+type PredictionArray = npt.NDArray[np.float32]
+
+
+class _Params(TypedDict):
+    n_estimators: int
+    max_depth: int
+    learning_rate: float
+    tree_method: str
+    eval_metric: str
+    early_stopping_rounds: int
+    min_child_weight: NotRequired[float]
+    subsample: NotRequired[float]
+    colsample_bytree: NotRequired[float]
+    objective: NotRequired[str]
+    nthread: NotRequired[int]
+    max_bin: NotRequired[int]
+
+
+class _Model(TypedDict):
+    name: Literal["xgboost"]
+    params: _Params
+
+
+class _Evaluation(TypedDict):
+    bootstrap_resamples: int
+    bootstrap_level: float
+
+
+class _Stage1(TypedDict):
+    output_dir: str
+    evaluation: _Evaluation
+
+
+class _Scores(TypedDict):
+    train: float
+    val: float
+    test: float
+
+
+class _Counts(TypedDict):
+    train: int
+    val: int
+    test: int
+
+
+class _Result(TypedDict):
+    variant: Variant
+    aucpr: _Scores
+    roc_auc: _Scores
+    test_report: metrics.Report
+    val_report: metrics.Report
+    threshold_from_validation: float
+    best_iteration: int
+    n_features: int
+    feature_names: list[str]
+    dropped_columns: dict[str, list[str]]
+    rows: _Counts
+    positives: _Counts
+    prevalence: _Scores
+    model_path: str
+    test_predictions_path: str
+    feature_manifest_path: str
+    model_roundtrip_max_abs_diff: float
+    evaluation_model: Literal["reloaded_saved_json"]
+    inference_rows_per_second: float
+
+
+class _Lift(TypedDict):
+    baseline: str
+    candidate: str
+    baseline_test_aucpr: float
+    candidate_test_aucpr: float
+    absolute: float
+    relative: float | None
+    paired_interval: metrics.Interval | None
+    probability_candidate_better: float | None
+    claim: str
+
+
+class _Comparison(TypedDict):
+    results: dict[str, _Result]
+    lifts: list[_Lift]
+    notes: list[str]
+
+
+class _BoosterIO(Protocol):
+    def load_model(self, fname: str) -> None: ...
+    def save_model(self, fname: str) -> None: ...
+
+
+_DATA_ADAPTER = TypeAdapter(dataset.DataSource)
+_SPLIT_ADAPTER = TypeAdapter(split.SplitPlan)
+_FEATURE_ADAPTER = TypeAdapter(features.FeaturePlan)
+_MODEL_ADAPTER = TypeAdapter(_Model)
+_STAGE1_ADAPTER = TypeAdapter(_Stage1)
+_SEED_ADAPTER = TypeAdapter(int)
+
+_CLI_VARIANTS: tuple[str, ...] = (
+    "all",
+    "raw",
+    "raw_plus_aggregates",
+    "raw_plus_graph",
+    "raw_plus_embeddings",
+)
+
+
+def _config_value(config: Config, key: str) -> object:
+    typed = cast(dict[str, object], config)
+    if key not in typed:
+        raise KeyError(f"configuration section {key!r} is missing")
+    return typed[key]
+
+
+def _int(series: pd.Series) -> int:
+    return int(cast(SupportsInt, series.sum()))
+
+
+def _float(value: object) -> float:
+    return float(cast(SupportsFloat, value))
+
+
+@final
+class XGBoostTrainer:
+    _params: dict[str, ParameterValue]
+    _num_boost_round: int
+    _early_stopping_rounds: int
+    _booster: xgb.Booster | None
+    _best_iteration: int | None
+
+    def __init__(self, model: _Model, seed: int) -> None:
+        configured = model["params"]
+        params: dict[str, ParameterValue] = {
+            "max_depth": configured["max_depth"],
+            "learning_rate": configured["learning_rate"],
+            "tree_method": configured["tree_method"],
+            "eval_metric": configured["eval_metric"],
+            "seed": seed,
+            "objective": configured.get("objective", "binary:logistic"),
+        }
+        # Written out rather than looped, so a key that is not in _Params is a
+        # type error here instead of a parameter XGBoost silently ignores.
+        if "min_child_weight" in configured:
+            params["min_child_weight"] = configured["min_child_weight"]
+        if "subsample" in configured:
+            params["subsample"] = configured["subsample"]
+        if "colsample_bytree" in configured:
+            params["colsample_bytree"] = configured["colsample_bytree"]
+        if "nthread" in configured:
+            params["nthread"] = configured["nthread"]
+        if "max_bin" in configured:
+            params["max_bin"] = configured["max_bin"]
+
+        self._params = params
+        self._num_boost_round = configured["n_estimators"]
+        self._early_stopping_rounds = configured["early_stopping_rounds"]
+        self._booster = None
+        self._best_iteration = None
+
+    @property
+    def best_iteration(self) -> int:
+        if self._best_iteration is None:
+            raise RuntimeError("model has not been fitted or loaded")
+        return self._best_iteration
+
+    def fit(self, data: features.FeatureDataset) -> None:
+        positives = _int(data.y.train)
+        negatives = len(data.y.train) - positives
+        if positives == 0 or negatives == 0:
+            raise ValueError("training partition must contain both classes")
+
+        params = self._params.copy()
+        params["scale_pos_weight"] = negatives / positives
+
+        # missing=NaN is the default, and it is the point: an entity this build
+        # did not see reaches the tree as NaN and the tree learns a default
+        # direction from the training data.
+        train_matrix = xgb.DMatrix(
+            data.X.train, label=data.y.train, feature_names=data.feature_names
+        )
+        val_matrix = xgb.DMatrix(
+            data.X.val, label=data.y.val, feature_names=data.feature_names
+        )
+        booster = xgb.train(
+            params=params,
+            dtrain=train_matrix,
+            num_boost_round=self._num_boost_round,
+            evals=[(train_matrix, "train"), (val_matrix, "val")],
+            early_stopping_rounds=self._early_stopping_rounds,
+            verbose_eval=False,
+        )
+        self._booster = booster
+        self._best_iteration = int(cast(SupportsInt, booster.best_iteration))
+        if self._best_iteration + 1 >= self._num_boost_round:
+            print(
+                f"  ! early stopping never fired: best_iteration="
+                f"{self._best_iteration} of n_estimators={self._num_boost_round}. "
+                "The model may still be improving; raise n_estimators."
+            )
+
+    def load(self, path: Path) -> None:
+        booster = xgb.Booster()
+        cast(_BoosterIO, booster).load_model(str(path))
+        best = booster.attr("best_iteration")
+        if best is None:
+            raise RuntimeError(f"saved model has no best_iteration: {path}")
+        self._booster = booster
+        self._best_iteration = int(best)
+
+    def predict(self, frame: pd.DataFrame, names: list[str]) -> PredictionArray:
+        if self._booster is None:
+            raise RuntimeError("model has not been fitted or loaded")
+        matrix = xgb.DMatrix(frame, feature_names=names)
+        return cast(
+            PredictionArray,
+            self._booster.predict(
+                matrix, iteration_range=(0, self.best_iteration + 1)
+            ),
+        )
+
+    def save(self, path: Path) -> None:
+        if self._booster is None:
+            raise RuntimeError("model has not been fitted")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cast(_BoosterIO, self._booster).save_model(str(path))
+
+
+def _output_dir(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else project_root() / path
+
+
+def load_partitions(config: Config) -> Partitions[pd.DataFrame]:
+    source = _DATA_ADAPTER.validate_python(_config_value(config, "data"))
+    plan = _SPLIT_ADAPTER.validate_python(_config_value(config, "split"))
+    return split.split(dataset.load(source), plan)
+
+
+def run_variant(
+    config: Config,
+    variant: Variant,
+    partitions: Partitions[pd.DataFrame],
+) -> tuple[_Result, PredictionArray]:
+    plan = _FEATURE_ADAPTER.validate_python(_config_value(config, "features"))
+    model = _MODEL_ADAPTER.validate_python(_config_value(config, "model"))
+    stage1 = _STAGE1_ADAPTER.validate_python(_config_value(config, "stage1"))
+    seed = _SEED_ADAPTER.validate_python(_config_value(config, "seed"))
+    evaluation = stage1["evaluation"]
+
+    print(f"\n=== {variant} ===")
+    data = features.build_features(partitions, plan, variant, seed)
+
+    output = _output_dir(stage1["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    model_path = output / f"xgboost_{variant}.json"
+    predictions_path = output / f"test_predictions_{variant}.parquet"
+    manifest_path = output / f"feature_manifest_{variant}.json"
+
+    trainer = XGBoostTrainer(model, seed)
+    trainer.fit(data)
+    before = trainer.predict(data.X.test, data.feature_names)
+    trainer.save(model_path)
+
+    # Metrics come from the reloaded artefact, so the number reported is the
+    # number the saved model produces.
+    reloaded = XGBoostTrainer(model, seed)
+    reloaded.load(model_path)
+
+    started = time.perf_counter()
+    after = reloaded.predict(data.X.test, data.feature_names)
+    elapsed = time.perf_counter() - started
+    rows_per_second = len(after) / elapsed if elapsed > 0 else float("inf")
+
+    difference = np.abs(before - after)
+    max_abs_diff = _float(difference.max()) if difference.size else 0.0
+    if max_abs_diff > 1.0e-12:
+        raise RuntimeError(
+            f"saved-model round trip changed predictions for {variant}: "
+            f"max_abs_diff={max_abs_diff}"
+        )
+
+    train_prediction = reloaded.predict(data.X.train, data.feature_names)
+    val_prediction = reloaded.predict(data.X.val, data.feature_names)
+
+    labels: dict[Part, npt.NDArray[np.float64]] = {
+        part: data.y[part].to_numpy(dtype="float64") for part in PARTS
+    }
+    scores: dict[Part, npt.NDArray[np.float64]] = {
+        "train": train_prediction.astype("float64"),
+        "val": val_prediction.astype("float64"),
+        "test": after.astype("float64"),
+    }
+
+    # Tuned on validation, applied unchanged to test.
+    threshold = metrics.best_f1_threshold(labels["val"], scores["val"])
+    val_report = metrics.report(
+        labels["val"],
+        scores["val"],
+        threshold=threshold,
+        bootstrap_resamples=evaluation["bootstrap_resamples"],
+        bootstrap_level=evaluation["bootstrap_level"],
+        seed=seed,
+    )
+    test_report = metrics.report(
+        labels["test"],
+        scores["test"],
+        threshold=threshold,
+        bootstrap_resamples=evaluation["bootstrap_resamples"],
+        bootstrap_level=evaluation["bootstrap_level"],
+        seed=seed,
+    )
+
+    aucpr: _Scores = {
+        "train": metrics.aucpr(labels["train"], scores["train"]),
+        "val": val_report["aucpr"],
+        "test": test_report["aucpr"],
+    }
+    roc_auc: _Scores = {
+        "train": _float(
+            metrics.roc_auc_score(labels["train"], scores["train"])
+        ),
+        "val": val_report["roc_auc"],
+        "test": test_report["roc_auc"],
+    }
+
+    prediction_frame = pd.DataFrame(
+        {
+            FACT_ID: partitions.test[FACT_ID].reset_index(drop=True).astype("string"),
+            LABEL: data.y.test.to_numpy(dtype="int8"),
+            "prediction": after,
+        }
+    )
+    prediction_frame.to_parquet(predictions_path, index=False)
+
+    _ = manifest_path.write_text(
+        json.dumps(
+            {
+                "variant": variant,
+                "feature_names": data.feature_names,
+                "dropped_columns": data.dropped_columns,
+                "feature_plan": plan,
+                "threshold_from_validation": threshold,
+                "model_path": str(model_path),
+                "test_predictions_path": str(predictions_path),
+                "note": (
+                    "The XGBoost JSON contains the Booster only. Feature "
+                    "construction is defined by this repository, config.yaml "
+                    "and the GSQL build that produced the matrix; the JSON "
+                    "alone is not a standalone preprocessing pipeline."
+                ),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result: _Result = {
+        "variant": variant,
+        "aucpr": aucpr,
+        "roc_auc": roc_auc,
+        "test_report": test_report,
+        "val_report": val_report,
+        "threshold_from_validation": threshold,
+        "best_iteration": reloaded.best_iteration,
+        "n_features": len(data.feature_names),
+        "feature_names": data.feature_names,
+        "dropped_columns": data.dropped_columns,
+        "rows": {part: len(data.y[part]) for part in PARTS},  # type: ignore[typeddict-item]
+        "positives": {part: _int(data.y[part]) for part in PARTS},  # type: ignore[typeddict-item]
+        "prevalence": {  # type: ignore[typeddict-item]
+            part: _float(data.y[part].mean()) for part in PARTS
+        },
+        "model_path": str(model_path),
+        "test_predictions_path": str(predictions_path),
+        "feature_manifest_path": str(manifest_path),
+        "model_roundtrip_max_abs_diff": max_abs_diff,
+        "evaluation_model": "reloaded_saved_json",
+        "inference_rows_per_second": rows_per_second,
+    }
+
+    _ = (output / f"metrics_{variant}.json").write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    interval = test_report["aucpr_interval"]
+    band = (
+        f" [{interval['lower']:.6f}, {interval['upper']:.6f}]"
+        if interval is not None
+        else ""
+    )
+    print(
+        f"[{variant}] features={len(data.feature_names)} "
+        f"best_iteration={reloaded.best_iteration}"
+    )
+    print(
+        f"  AUCPR train={aucpr['train']:.6f} val={aucpr['val']:.6f} "
+        f"test={aucpr['test']:.6f}{band}"
+    )
+    print(
+        f"  test ROC-AUC={roc_auc['test']:.6f} "
+        f"F1@{threshold:.4f}={test_report['at_threshold']['f1']:.6f} "
+        f"({rows_per_second:,.0f} rows/s)"
+    )
+    gap = aucpr["val"] - aucpr["test"]
+    if abs(gap) > 0.05:
+        print(
+            f"  ! val-test AUCPR gap is {gap:+.4f}. A large gap between "
+            "validation and a strictly later test window is a conventional "
+            "leakage indicator (DECISIONS_LEAK_CONTROL D7.4). At this "
+            "prevalence, read it against the bootstrap interval before "
+            "concluding anything."
+        )
+    return result, after
+
+
+def _lift(
+    labels: npt.NDArray[np.float64],
+    baseline: tuple[str, PredictionArray],
+    candidate: tuple[str, PredictionArray],
+    claim: str,
+    *,
+    resamples: int,
+    level: float,
+    seed: int,
+) -> _Lift:
+    comparison = metrics.paired_bootstrap(
+        labels,
+        baseline[1].astype("float64"),
+        candidate[1].astype("float64"),
+        resamples=resamples,
+        level=level,
+        seed=seed,
+    )
+    relative = (
+        comparison.difference / comparison.baseline_aucpr
+        if comparison.baseline_aucpr
+        else None
+    )
+    return {
+        "baseline": baseline[0],
+        "candidate": candidate[0],
+        "baseline_test_aucpr": comparison.baseline_aucpr,
+        "candidate_test_aucpr": comparison.candidate_aucpr,
+        "absolute": comparison.difference,
+        "relative": relative,
+        "paired_interval": comparison.interval,
+        "probability_candidate_better": comparison.probability_candidate_better,
+        "claim": claim,
+    }
+
+
+def run_all(
+    config: Config, partitions: Partitions[pd.DataFrame] | None = None
+) -> _Comparison:
+    shared = partitions if partitions is not None else load_partitions(config)
+    stage1 = _STAGE1_ADAPTER.validate_python(_config_value(config, "stage1"))
+    seed = _SEED_ADAPTER.validate_python(_config_value(config, "seed"))
+    evaluation = stage1["evaluation"]
+
+    results: dict[str, _Result] = {}
+    predictions: dict[str, PredictionArray] = {}
+    # "all" means all AVAILABLE arms. raw_plus_embeddings needs Stage 2 to have
+    # run, and Stage 1 must keep working before it ever has -- so the arm is
+    # skipped rather than fatal when there are no embedding columns. Skipping is
+    # announced: a silently absent arm reads as "Stage 2 added nothing".
+    from tfgnn.features_meta import EMBEDDING_FEATURES
+
+    planned = [
+        variant
+        for variant in VARIANTS
+        if variant != "raw_plus_embeddings" or EMBEDDING_FEATURES
+    ]
+    if "raw_plus_embeddings" not in planned:
+        print(
+            "\nNOTE skipping raw_plus_embeddings: no Stage 2 embeddings found in "
+            "artifacts/stage2/embeddings. Run `python -m tfgnn.stage2.run` and "
+            "re-run this trainer to add the GNN arm."
+        )
+    for variant in planned:
+        results[variant], predictions[variant] = run_variant(config, variant, shared)
+        _ = gc.collect()
+
+    labels = shared.test[LABEL].to_numpy(dtype="float64")
+    lifts = [
+        _lift(
+            labels,
+            ("raw", predictions["raw"]),
+            ("raw_plus_aggregates", predictions["raw_plus_aggregates"]),
+            "One-hop entity group-bys over the fact table. NOT graph lift: "
+            "these need no traversal past one hop and must be shared byte for "
+            "byte with any no-graph arm.",
+            resamples=evaluation["bootstrap_resamples"],
+            level=evaluation["bootstrap_level"],
+            seed=seed,
+        ),
+        _lift(
+            labels,
+            ("raw_plus_aggregates", predictions["raw_plus_aggregates"]),
+            ("raw_plus_graph", predictions["raw_plus_graph"]),
+            "THE GRAPH LIFT. Centrality, community structure and resolved "
+            "identity, on top of the same rows and the same group-bys.",
+            resamples=evaluation["bootstrap_resamples"],
+            level=evaluation["bootstrap_level"],
+            seed=seed,
+        ),
+        _lift(
+            labels,
+            ("raw", predictions["raw"]),
+            ("raw_plus_graph", predictions["raw_plus_graph"]),
+            "Everything TigerGraph contributed. Reported for completeness; it "
+            "is NOT the graph's contribution, because it includes the "
+            "group-bys.",
+            resamples=evaluation["bootstrap_resamples"],
+            level=evaluation["bootstrap_level"],
+            seed=seed,
+        ),
+    ]
+
+    # THE GNN LIFT, and only when Stage 2 actually ran. Its base is
+    # raw_plus_graph, NOT raw: the GNN's credit is what it adds ON TOP OF the
+    # hand-specified graph features, and basing it on raw would fold the entire
+    # +0.0286 graph lift into the GNN's number.
+    if "raw_plus_embeddings" in predictions:
+        lifts.append(
+            _lift(
+                labels,
+                ("raw_plus_graph", predictions["raw_plus_graph"]),
+                ("raw_plus_embeddings", predictions["raw_plus_embeddings"]),
+                "THE GNN LIFT. R-GCN embeddings on top of the same rows, the "
+                "same group-bys AND the same graph features. This is what "
+                "Stage 2 adds; comparing against raw instead would claim the "
+                "graph features' contribution for the GNN.",
+                resamples=evaluation["bootstrap_resamples"],
+                level=evaluation["bootstrap_level"],
+                seed=seed,
+            )
+        )
+
+    comparison: _Comparison = {
+        "results": results,
+        "lifts": lifts,
+        "notes": [
+            f"{len(AGGREGATE_FEATURES)} aggregate columns and "
+            f"{len(GRAPH_FEATURES)} graph columns are DEFINED in "
+            "src/tfgnn/features_meta.py; each arm's n_features is what "
+            "survived the train-fitted drop of constant and all-NaN columns, "
+            "and dropped_columns names the rest.",
+            "Every arm was trained and scored on identical rows, split by "
+            "split_id from TigerGraph.",
+            "Metrics come from the reloaded saved JSON, not the in-memory "
+            "booster.",
+            "The threshold behind F1 and the confusion matrix was chosen on "
+            "validation and applied unchanged to test.",
+            "Intervals are paired percentile bootstraps of the difference: both "
+            "arms are resampled with the same row weights on each draw.",
+            "This dataset is not TabFormer, so NVIDIA's 0.79 and 0.90 are not "
+            "the reference numbers. The comparison here is within-dataset.",
+        ],
+    }
+
+    output = _output_dir(stage1["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    _ = (output / "stage1_comparison.json").write_text(
+        json.dumps(comparison, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    print("\n=== test AUCPR ===")
+    for variant, result in results.items():
+        interval = result["test_report"]["aucpr_interval"]
+        band = (
+            f"  95% [{interval['lower']:.6f}, {interval['upper']:.6f}]"
+            if interval is not None
+            else ""
+        )
+        print(
+            f"  {variant:<22s} {result['aucpr']['test']:.6f}"
+            f"  ({result['n_features']} features){band}"
+        )
+
+    print("\n=== lifts (paired bootstrap on the difference) ===")
+    for entry in lifts:
+        interval = entry["paired_interval"]
+        band = (
+            f"  95% [{interval['lower']:+.6f}, {interval['upper']:+.6f}]"
+            if interval is not None
+            else ""
+        )
+        probability = entry["probability_candidate_better"]
+        chance = f"  P(better)={probability:.3f}" if probability is not None else ""
+        crosses = (
+            interval is not None and interval["lower"] <= 0.0 <= interval["upper"]
+        )
+        print(
+            f"  {entry['baseline']} -> {entry['candidate']}: "
+            f"{entry['absolute']:+.6f}{band}{chance}"
+        )
+        if crosses:
+            print(
+                "    interval includes zero: this difference is not "
+                "distinguishable from noise at this prevalence"
+            )
+    print(f"\nwrote {output / 'stage1_comparison.json'}")
+    return comparison
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Stage 1: XGBoost over the assembled TigerGraph matrix"
+    )
+    _ = parser.add_argument("--variant", choices=_CLI_VARIANTS, default="all")
+    args = parser.parse_args()
+
+    config = load_raw_config()
+    partitions = load_partitions(config)
+
+    if args.variant == "all":
+        _ = run_all(config, partitions)
+    else:
+        _, _ = run_variant(config, args.variant, partitions)
+
+
+if __name__ == "__main__":
+    main()

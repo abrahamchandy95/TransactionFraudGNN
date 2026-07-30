@@ -1,0 +1,462 @@
+============================================================
+Stage 1: XGBoost over TigerGraph features
+Started:    Thu Jul 30 06:25:35 IST 2026
+Repository: /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN
+Log:        /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/logs/stage1/stage1-20260730-062535.log
+============================================================
+
+[setup] installing Python dependencies
+
+[1/8] static validation (no TigerGraph)
+static Stage-1 validation
+  registry: 47 scripts, 48 queries
+  accumulators: every @ and @@ name is declared in its own query
+  attributes: every reference resolves against 92 schema names
+  reserved words: no vertex-set variable shadows a GSQL keyword
+  V1 traversals: every SYNTAX V1 target is a vertex type
+  pipeline: 30 calls (all optional families forced on), every query and parameter name resolves
+  fold boundaries: event_seq fallback, causal_fold preference and 7 disagreement cases all behave
+  tuning provenance: stale-tuning advisory fires on the predicted churn and is quiet in band
+  contract: 69 columns, 18 aggregate + 37 graph = 59 features
+all static checks passed
+
+[2/8] offline end-to-end smoke test (no TigerGraph)
+      one value for every training row, so no split can use it
+[raw_plus_graph] features=51 best_iteration=14
+  AUCPR train=0.810377 val=0.067276 test=0.071337 [0.043494, 0.186310]
+  test ROC-AUC=0.824248 F1@0.8365=0.076923 (663,396 rows/s)
+
+=== test AUCPR ===
+  raw                    0.013625  (14 features)  95% [0.007750, 0.026089]
+  raw_plus_aggregates    0.015837  (30 features)  95% [0.010036, 0.033778]
+  raw_plus_graph         0.071337  (51 features)  95% [0.043494, 0.186310]
+
+=== lifts (paired bootstrap on the difference) ===
+  raw -> raw_plus_aggregates: +0.002211  95% [-0.004477, +0.010830]  P(better)=0.700
+    interval includes zero: this difference is not distinguishable from noise at this prevalence
+  raw_plus_aggregates -> raw_plus_graph: +0.055500  95% [+0.022283, +0.183238]  P(better)=1.000
+  raw -> raw_plus_graph: +0.057712  95% [+0.022163, +0.183151]  P(better)=1.000
+
+wrote /var/folders/_b/ts9k5qns64z5vs9k2k81scc00000gn/T/tfgnn-smoke-m9nqizr_/artifacts/stage1_comparison.json
+
+SMOKE TEST PASSED
+  queries exercised: 34
+
+[3/8] auth, r3 schema and installed-query preflight
+graph        TF_GNN
+REST++ echo  Hello GSQL
+schema       22 vertex types, 31 edge types + 5 reverses
+queries      all 34 queries the configured plan calls are installed
+  ! Merchant.distinct_location_count EXISTS on this instance, but the repo's queries no longer write or project it (not declared in schema r3. card_merchant_degree_stats counts locations and prints max_locations_per_merchant but stores nothing, and export_merchant_features does not project it. Expected.) Restore the three sites if you want the column.
+preflight passed
+
+[4/8] skipped (queries assumed installed)
+
+[5/8] build plan and call list (read-only)
+reading the build plan from derive_build_plan (read-only)
+total_transactions        27,019,580
+split                     rows            frauds     first_event_seq
+  0                       24,384,422      34,050     1
+  1                       1,360,549       2,144      24,384,423
+  2                       1,274,609       1,963      25,744,972
+builds
+  b_train_f1         cutoff=4,876,885    (train_fold:1/5=4876885(event_seq))  serves splits [0]
+  b_train_f2         cutoff=9,753,770    (train_fold:2/5=9753770(event_seq))  serves splits [0]
+  b_train_f3         cutoff=14,630,654   (train_fold:3/5=14630654(event_seq))  serves splits [0]
+  b_train_f4         cutoff=19,507,539   (train_fold:4/5=19507539(event_seq))  serves splits [0]
+  b_val              cutoff=24,384,423   (val_boundary=24384423)  serves splits [1]
+  b_test             cutoff=25,744,972   (test_boundary=25744972)  serves splits [2]
+
+==============================================================================
+ONCE PER LOAD
+==============================================================================
+
+  -- validate --
+  000 sync  assert_cardinality
+          gate on the load; community_stats and merchant_category_stats depend on exactly-one-Card / one-Merchant
+
+==============================================================================
+BUILD b_train_f1   cutoff=train_fold:1/5=4876885(event_seq)   serves split_id [0]
+==============================================================================
+
+  -- reset --
+  001 sync  reset_build
+  002 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  003 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  004 sync  measure_pii_degrees
+  005 async match_parties
+  006 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  007 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  008 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  009 async resolved_entity_stats
+  010 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  011 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  012 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  013 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  014 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  015 async card_card_with_weights
+  016 async merchant_merchant_with_weights
+  017 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  018 async wcc_card
+          creates the Community vertices
+  019 async wcc_merchant
+          creates the Community vertices
+  020 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  021 async pagerank_card
+  022 async pagerank_merchant
+
+  -- community --
+  023 async louvain_card
+  024 async louvain_merchant
+
+  -- aggregates --
+  025 async card_transaction_stats
+  026 async merchant_transaction_stats
+  027 async merchant_category_stats
+
+==============================================================================
+BUILD b_train_f2   cutoff=train_fold:2/5=9753770(event_seq)   serves split_id [0]
+==============================================================================
+
+  -- reset --
+  028 sync  reset_build
+  029 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  030 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  031 sync  measure_pii_degrees
+  032 async match_parties
+  033 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  034 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  035 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  036 async resolved_entity_stats
+  037 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  038 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  039 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  040 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  041 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  042 async card_card_with_weights
+  043 async merchant_merchant_with_weights
+  044 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  045 async wcc_card
+          creates the Community vertices
+  046 async wcc_merchant
+          creates the Community vertices
+  047 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  048 async pagerank_card
+  049 async pagerank_merchant
+
+  -- community --
+  050 async louvain_card
+  051 async louvain_merchant
+
+  -- aggregates --
+  052 async card_transaction_stats
+  053 async merchant_transaction_stats
+  054 async merchant_category_stats
+
+==============================================================================
+BUILD b_train_f3   cutoff=train_fold:3/5=14630654(event_seq)   serves split_id [0]
+==============================================================================
+
+  -- reset --
+  055 sync  reset_build
+  056 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  057 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  058 sync  measure_pii_degrees
+  059 async match_parties
+  060 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  061 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  062 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  063 async resolved_entity_stats
+  064 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  065 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  066 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  067 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  068 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  069 async card_card_with_weights
+  070 async merchant_merchant_with_weights
+  071 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  072 async wcc_card
+          creates the Community vertices
+  073 async wcc_merchant
+          creates the Community vertices
+  074 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  075 async pagerank_card
+  076 async pagerank_merchant
+
+  -- community --
+  077 async louvain_card
+  078 async louvain_merchant
+
+  -- aggregates --
+  079 async card_transaction_stats
+  080 async merchant_transaction_stats
+  081 async merchant_category_stats
+
+==============================================================================
+BUILD b_train_f4   cutoff=train_fold:4/5=19507539(event_seq)   serves split_id [0]
+==============================================================================
+
+  -- reset --
+  082 sync  reset_build
+  083 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  084 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  085 sync  measure_pii_degrees
+  086 async match_parties
+  087 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  088 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  089 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  090 async resolved_entity_stats
+  091 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  092 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  093 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  094 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  095 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  096 async card_card_with_weights
+  097 async merchant_merchant_with_weights
+  098 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  099 async wcc_card
+          creates the Community vertices
+  100 async wcc_merchant
+          creates the Community vertices
+  101 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  102 async pagerank_card
+  103 async pagerank_merchant
+
+  -- community --
+  104 async louvain_card
+  105 async louvain_merchant
+
+  -- aggregates --
+  106 async card_transaction_stats
+  107 async merchant_transaction_stats
+  108 async merchant_category_stats
+
+==============================================================================
+BUILD b_val   cutoff=val_boundary=24384423   serves split_id [1]
+==============================================================================
+
+  -- reset --
+  109 sync  reset_build
+  110 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  111 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  112 sync  measure_pii_degrees
+  113 async match_parties
+  114 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  115 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  116 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  117 async resolved_entity_stats
+  118 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  119 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  120 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  121 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  122 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  123 async card_card_with_weights
+  124 async merchant_merchant_with_weights
+  125 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  126 async wcc_card
+          creates the Community vertices
+  127 async wcc_merchant
+          creates the Community vertices
+  128 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  129 async pagerank_card
+  130 async pagerank_merchant
+
+  -- community --
+  131 async louvain_card
+  132 async louvain_merchant
+
+  -- aggregates --
+  133 async card_transaction_stats
+  134 async merchant_transaction_stats
+  135 async merchant_category_stats
+
+==============================================================================
+BUILD b_test   cutoff=test_boundary=25744972   serves split_id [2]
+==============================================================================
+
+  -- reset --
+  136 sync  reset_build
+  137 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+  138 sync  reset_identity
+          unconditional: a partial reset is how stale provenance stamps survive into the next build
+
+  -- identity --
+  139 sync  measure_pii_degrees
+  140 async match_parties
+  141 async stamp_same_as_provenance
+          <-- MUST be between match_parties and unify_parties, or every Same_As is silently discarded
+  142 async unify_parties
+          collapses Same_As groups into Resolved_Entity
+  143 sync  assert_resolved_entity
+          <-- MUST precede resolved_entity_stats, which meets a collapsed component as an OOM rather than a diagnosis
+  144 async resolved_entity_stats
+  145 async stamp_resolved_entity_keys
+          writes Card.re_id: the only path from the identity chain to a model
+
+  -- topology --
+  146 async build_interaction_edges
+          the cutoff guard; both projections derive from this edge
+  147 async card_merchant_degree_stats
+          <-- MUST be immediately after; the only query that sets seen, which 14 queries filter on
+  148 async card_home_distance
+          the only geographic feature; writes onto the edge build_interaction_edges just created, so it must follow it
+  149 sync  projection_density_check
+          read-only, and it can cancel the community stage; set the degree caps from its output
+
+  -- projection --
+  150 async card_card_with_weights
+  151 async merchant_merchant_with_weights
+  152 sync  projection_weight_histogram
+          <-- MUST be after both projections, since it reads their weights; the only check that structure.min_weight still means what config.yaml says it means
+
+  -- community --
+  153 async wcc_card
+          creates the Community vertices
+  154 async wcc_merchant
+          creates the Community vertices
+  155 async community_stats
+          <-- MUST be after BOTH wcc queries; inserted vertices are not visible to a later SELECT in the same query
+
+  -- centrality --
+  156 async pagerank_card
+  157 async pagerank_merchant
+
+  -- community --
+  158 async louvain_card
+  159 async louvain_merchant
+
+  -- aggregates --
+  160 async card_transaction_stats
+  161 async merchant_transaction_stats
+  162 async merchant_category_stats
+
+  -- export (at the end of EACH build) --
+      export_card_features, export_merchant_features,
+      export_category_features, export_community_features,
+      export_resolved_entity_features
+          <-- MUST run inside the build: the next build's reset_build
+              sets every attribute back to -1 and deletes the Communities
+
+==============================================================================
+163 queries across 6 build(s)
+==============================================================================
+
+After the build, in this order and outside it:
+  python -m tfgnn.tigergraph.export     export_transaction_rows, paged.
+                                        No build dependency: Payment_Transaction
+                                        is read-only after load.
+  python -m tfgnn.tigergraph.assemble   join the star schema in pandas
+  python -m baseline.train_xgboost      three arms
+
+--dry-run: stopping before anything is written to the graph.

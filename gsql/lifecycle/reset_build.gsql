@@ -1,0 +1,211 @@
+/*
+======================================================================
+reset_build — REWRITTEN. The old one does not install.
+======================================================================
+WHAT WAS WRONG WITH THE OLD ONE
+
+Six references to schema elements that do not exist:
+
+    line 4645   -(Eligible_Fraud_Target:e)-      no such edge type
+    line 4659   c.degree = -1                    Card has no `degree`
+    line 4670   m.degree = -1                    Merchant has no `degree`
+    line 4679   t.build_id = ""                  Payment_Transaction has none
+    line 4680   t.fraud_proximity_hops = -1      no such attribute
+    line 4681   t.fraud_proximity_target_count   no such attribute
+
+The last three also contradict schema.gsql line 5209: "NO BUILD QUERY
+WRITES Payment_Transaction. It is read-only after load." The whole r3
+block is gone.
+
+And the worse half: it cleared 8 of the 25 build-scoped attributes on
+Card. Everything else survived into the next build. schema.gsql line
+5993 lists most of the missing lines under "LINES TO ADD TO
+gsql/lifecycle/reset_build.gsql". That edit was never applied. A build
+that does not touch a given vertex therefore exported the PREVIOUS
+build's values for it, which is precisely the cross-build contamination
+the rest of the repo is organised around preventing.
+
+WHAT CHANGED
+
+1. The six phantom references are gone.
+2. Every build-scoped attribute on Card, Merchant and Merchant_Category
+   is now cleared: 26 on Card, 24 on Merchant, 7 on Merchant_Category.
+   Count them against the schema before you trust this. If you add an
+   attribute later, add it HERE IN THE SAME COMMIT, or a vertex the new
+   build does not touch will export the previous build's value.
+
+   distinct_location_count IS NOT HERE, and the note that used to claim it
+   "was added in this pass" was wrong: the schema's Merchant block never
+   declared it, so clearing it made this query fail to install. It is now
+   absent from this query, from card_merchant_degree_stats' write block and
+   from export_merchant_features. card_merchant_degree_stats still COUNTS
+   locations and prints max_locations_per_merchant, which is the number
+   that answers schema Q1; it just has nowhere to store it. If you want the
+   column, add the attribute to the schema and all three sites together.
+3. Undirected edge counts are deduped with getvid(a) < getvid(b).
+   Card_Card and Merchant_Merchant are traversed from both endpoints, so
+   the old counters were exactly double. Has_Interaction_With_Merchant
+   was already correct because its source and target sets differ.
+   DELETE still applies: an undirected edge is one object, so deleting
+   from one side removes it. Same pattern reset_identity already uses.
+4. It PRINTS how many Resolved_Entity vertices are still standing.
+   reset_build clears Card.re_id and Merchant.re_id but deliberately
+   does NOT delete the ER graph; that is reset_identity's job. Running
+   this alone therefore leaves Party.re_id set and the join keys
+   cleared, which is a legal intermediate state you can restore from
+   with stamp_resolved_entity_keys. The count is there so you can see
+   which state you are in.
+
+WHY dry_run IS NOT HERE
+Deletes commit at the end of the query, so this cannot verify its own
+work. reset_identity solves that with a dry_run flag and a second call.
+Do the same here if you want proof: run it, then run it again and every
+*_deleted count must be 0.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
+
+  ListAccum<DOUBLE> @@empty_list;
+
+  SumAccum<INT> @@cc_deleted, @@mm_deleted, @@hi_deleted;
+  SumAccum<INT> @@community_deleted;
+  SumAccum<INT> @@cards_reset, @@merchants_reset, @@categories_reset;
+  SumAccum<INT> @@resolved_entities_still_present;
+
+  /* ---- derived edges ----
+     getvid dedupe on the two self-referencing undirected types so the
+     printed counts are edges, not endpoint visits. */
+  d1 = SELECT c FROM Card:c -(Card_Card:e)- Card:c2
+       WHERE getvid(c) < getvid(c2)
+       ACCUM @@cc_deleted += 1, DELETE(e);
+
+  d2 = SELECT m FROM Merchant:m -(Merchant_Merchant:e)- Merchant:m2
+       WHERE getvid(m) < getvid(m2)
+       ACCUM @@mm_deleted += 1, DELETE(e);
+
+  d3 = SELECT c FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+       ACCUM @@hi_deleted += 1, DELETE(e);
+
+  /* ---- Community vertices, which takes Has_Community with them ----
+     Deleting only the edges orphans the vertices, and the next build
+     then inserts into a vertex set still holding the previous build's
+     ids, so member_count describes a mixture of two builds. */
+  d4 = SELECT k FROM Community:k
+       POST-ACCUM @@community_deleted += 1, DELETE(k);
+
+  /* ---- Card: every build-scoped attribute ----
+     -1, never 0 and never 1. An unseen entity's zero-or-one is a
+     calendar proxy: "unseen" correlates with "later in time".
+     fastrp's sentinel is an EMPTY LIST, because a zero vector is a
+     real position at the origin that a tree can split on. */
+  r1 = SELECT c FROM Card:c
+       POST-ACCUM
+         c.build_id = "",
+         c.seen = FALSE,
+
+         /* topology */
+         c.pagerank = -1,
+         c.c_id = -1,
+         c.c_size = -1,
+         c.cc_degree = -1,
+         c.louvain_id = -1,
+         c.louvain_size = -1,
+         c.core_number = -1,
+         c.distinct_merchant_count = -1,
+         c.repeated_merchant_count = -1,
+         c.re_id = -1,
+
+         /* non-graph aggregates */
+         c.txn_count = -1,
+         c.total_amount = -1,
+         c.max_txn_amount = -1,
+         c.min_txn_amount = -1,
+         c.avg_txn_amount = -1,
+         c.max_amount_in_interval = -1,
+         c.max_txn_count_in_interval = -1,
+
+         /* geographic velocity. Nothing writes these yet. */
+         c.max_travel_velocity_kmh = -1,
+         c.impossible_travel_count = -1,
+
+         /* Stage 2 arm */
+         c.fastrp = @@empty_list,
+         c.nbr_pagerank_mean = -1,
+         c.nbr_pagerank_max = -1,
+         c.nbr_c_size_mean = -1,
+         c.nbr_c_size_max = -1,
+         c.nbr_txn_count_mean = -1,
+         c.nbr_txn_count_max = -1,
+
+         @@cards_reset += 1;
+
+  /* ---- Merchant: same, minus the two travel attributes ---- */
+  r2 = SELECT m FROM Merchant:m
+       POST-ACCUM
+         m.build_id = "",
+         m.seen = FALSE,
+
+         m.pagerank = -1,
+         m.c_id = -1,
+         m.c_size = -1,
+         m.cc_degree = -1,
+         m.louvain_id = -1,
+         m.louvain_size = -1,
+         m.core_number = -1,
+         m.distinct_card_count = -1,
+         m.repeated_card_count = -1,
+         m.re_id = -1,
+
+         m.txn_count = -1,
+         m.total_amount = -1,
+         m.max_txn_amount = -1,
+         m.min_txn_amount = -1,
+         m.avg_txn_amount = -1,
+
+         m.fastrp = @@empty_list,
+         m.nbr_pagerank_mean = -1,
+         m.nbr_pagerank_max = -1,
+         m.nbr_c_size_mean = -1,
+         m.nbr_c_size_max = -1,
+         m.nbr_txn_count_mean = -1,
+         m.nbr_txn_count_max = -1,
+
+         @@merchants_reset += 1;
+
+  /* ---- Merchant_Category. The old reset_build forgot this vertex
+     type entirely, so its six aggregates carried across every build. */
+  r3 = SELECT k FROM Merchant_Category:k
+       POST-ACCUM
+         k.build_id = "",
+         k.distinct_merchant_count = -1,
+         k.txn_count = -1,
+         k.total_amount = -1,
+         k.max_txn_amount = -1,
+         k.min_txn_amount = -1,
+         k.avg_txn_amount = -1,
+         @@categories_reset += 1;
+
+  /* ---- NOT touched, and both are deliberate ----
+     Payment_Transaction: read-only after load.
+     Resolved_Entity / Same_As / Party.re_id: reset_identity owns those.
+     Counted so you can see whether ER state is still standing. */
+  ri = SELECT r FROM Resolved_Entity:r
+       POST-ACCUM @@resolved_entities_still_present += 1;
+
+  PRINT @@cc_deleted        AS card_card_edges_deleted,
+        @@mm_deleted        AS merchant_merchant_edges_deleted,
+        @@hi_deleted        AS interaction_edges_deleted,
+        @@community_deleted AS community_vertices_deleted,
+        @@cards_reset       AS cards_reset,
+        @@merchants_reset   AS merchants_reset,
+        @@categories_reset  AS merchant_categories_reset;
+
+  /* Non-zero is not an error. It means the ER graph survived, which is
+     what you want when you are only rebuilding topology. Run
+     reset_identity as well if you are re-running match_parties. */
+  PRINT @@resolved_entities_still_present
+          AS resolved_entities_still_present_run_reset_identity_to_clear;
+}

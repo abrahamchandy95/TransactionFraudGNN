@@ -1,0 +1,1021 @@
+=== forward chaining ===
+Wed Jul 29 19:56:54 IST 2026
+train_folds       = 5
+entity_rank_bins  = 32
+target_encode     = ['mer_cat', 'merchant_id']
+
+--- [1/3] feature build: 4 training folds + val + test ---
+reading the build plan from derive_build_plan (read-only)
+total_transactions        27,019,580
+split                     rows            frauds     first_event_seq
+  0                       24,384,422      34,050     1
+  1                       1,360,549       2,144      24,384,423
+  2                       1,274,609       1,963      25,744,972
+builds
+  b_train_f1         cutoff=4,876,885    (train_fold:1/5=4876885)  serves splits [0]
+  b_train_f2         cutoff=9,753,770    (train_fold:2/5=9753770)  serves splits [0]
+  b_train_f3         cutoff=14,630,654   (train_fold:3/5=14630654)  serves splits [0]
+  b_train_f4         cutoff=19,507,539   (train_fold:4/5=19507539)  serves splits [0]
+  b_val              cutoff=24,384,423   (val_boundary=24384423)  serves splits [1]
+  b_test             cutoff=25,744,972   (test_boundary=25744972)  serves splits [2]
+[000] sync  validate    assert_cardinality
+      note    run once per load. Any failing gate stops the pipeline.
+    gate ok   min_event_seq_MUST_BE_1: min_event_seq_MUST_BE_1=1
+    gate ok   max_event_seq_MUST_EQUAL_transaction_count: 27,019,580 vs transaction_count=27,019,580
+    gate ok   sum_gap_MUST_BE_ZERO: sum_gap_MUST_BE_ZERO=0
+    gate ok   zero_event_seq_MUST_BE_ZERO: zero_event_seq_MUST_BE_ZERO=0
+    gate ok   transactions_without_exactly_one_card_MUST_BE_ZERO: transactions_without_exactly_one_card_MUST_BE_ZERO=0
+    gate ok   transactions_without_exactly_one_merchant_MUST_BE_ZERO: transactions_without_exactly_one_merchant_MUST_BE_ZERO=0
+    gate ok   transactions_missing_card_number_MUST_BE_ZERO: transactions_missing_card_number_MUST_BE_ZERO=0
+    gate ok   transactions_missing_merchant_id_MUST_BE_ZERO: transactions_missing_merchant_id_MUST_BE_ZERO=0
+    gate ok   is_fraud_outside_0_1_MUST_BE_ZERO: is_fraud_outside_0_1_MUST_BE_ZERO=0
+    gate ok   split_id_out_of_range_MUST_BE_ZERO: split_id_out_of_range_MUST_BE_ZERO=0
+    gate ok   causal_fold_inconsistent_with_split_MUST_BE_ZERO: causal_fold_inconsistent_with_split_MUST_BE_ZERO=0
+      done in 3.2s
+[001] sync  reset       reset_build
+      done in 77.2s
+[002] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[003] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.2s
+[004] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=4876885, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.2s
+[005] async identity    match_parties
+      params  cutoff_event_seq=4876885, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=527.RESTPP_1_1.1785335300428.N
+detached status=running
+detached status=success
+      done in 15.9s
+[006] async identity    stamp_same_as_provenance
+      params  build_id=b_train_f1, cutoff_event_seq=4876885, pii_high_connections_limit=25000
+detached request_id=66066.RESTPP_1_1.1785335316302.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[007] async identity    unify_parties
+      params  build_id=b_train_f1, cutoff_event_seq=4876885, print_results=False
+detached request_id=530.RESTPP_1_1.1785335316986.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[008] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=4876885, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[009] async identity    resolved_entity_stats
+      params  build_id=b_train_f1, cutoff_event_seq=4876885
+detached request_id=531.RESTPP_1_1.1785335317884.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 15.9s
+[010] async identity    stamp_resolved_entity_keys
+      params  build_id=b_train_f1, cutoff_event_seq=4876885, drop_conflicts=False
+detached request_id=131605.RESTPP_1_1.1785335333768.N
+detached status=success
+      done in 0.7s
+[011] async topology    build_interaction_edges
+      params  build_id=b_train_f1, cutoff_event_seq=4876885, num_of_source_batches=10
+detached request_id=66070.RESTPP_1_1.1785335334422.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 4,876,884 of 27,019,580 transactions under the cutoff
+      done in 31.3s
+[012] async topology    card_merchant_degree_stats
+      params  build_id=b_train_f1
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=131609.RESTPP_1_1.1785335365716.N
+detached status=running
+detached status=success
+      done in 16.1s
+[013] async topology    card_home_distance
+      params  build_id=b_train_f1
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=197147.RESTPP_1_1.1785335381799.N
+detached status=running
+detached status=success
+      done in 15.9s
+[014] sync  topology    projection_density_check
+      params  build_id=b_train_f1, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 2.500. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 16.583. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.3s
+[015] async projection  card_card_with_weights
+      params  build_id=b_train_f1, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=197149.RESTPP_1_1.1785335397965.N
+detached status=running
+detached status=success
+      done in 46.6s
+[016] async projection  merchant_merchant_with_weights
+      params  build_id=b_train_f1, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=197153.RESTPP_1_1.1785335444563.N
+detached status=running
+detached status=success
+      done in 16.0s
+[017] async community   wcc_card
+      params  build_id=b_train_f1, min_weight=10.0, print_results=False
+detached request_id=66084.RESTPP_1_1.1785335460522.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+      done in 46.5s
+[018] async community   wcc_merchant
+      params  build_id=b_train_f1, min_weight=10.0, print_results=False
+detached request_id=551.RESTPP_1_1.1785335507014.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 465 of 465 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.7s
+[019] async community   community_stats
+      params  build_id=b_train_f1, cutoff_event_seq=4876885
+detached request_id=197160.RESTPP_1_1.1785335507700.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 15.9s
+[020] async centrality  pagerank_card
+      params  build_id=b_train_f1, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=66091.RESTPP_1_1.1785335523598.N
+detached status=running
+detached status=success
+      done in 321.0s
+[021] async centrality  pagerank_merchant
+      params  build_id=b_train_f1, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=131651.RESTPP_1_1.1785335844555.N
+detached status=running
+detached status=success
+      done in 16.1s
+[022] async community   louvain_card
+      params  build_id=b_train_f1, min_weight=10, max_iteration=20
+detached request_id=66117.RESTPP_1_1.1785335860630.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.232. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 412.7s
+[023] async community   louvain_merchant
+      params  build_id=b_train_f1, min_weight=10, max_iteration=20
+detached request_id=612.RESTPP_1_1.1785336273294.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = -0.031. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.2s
+[024] async aggregates  card_transaction_stats
+      params  build_id=b_train_f1, cutoff_event_seq=4876885
+detached request_id=131686.RESTPP_1_1.1785336289475.N
+detached status=running
+detached status=success
+      done in 16.1s
+[025] async aggregates  merchant_transaction_stats
+      params  build_id=b_train_f1, cutoff_event_seq=4876885
+detached request_id=616.RESTPP_1_1.1785336305535.N
+detached status=running
+detached status=success
+      done in 16.0s
+[026] async aggregates  merchant_category_stats
+      params  build_id=b_train_f1, cutoff_event_seq=4876885
+detached request_id=131690.RESTPP_1_1.1785336321509.N
+detached status=running
+detached status=success
+      done in 16.0s
+  exporting dimension tables for build b_train_f1
+    export_card_features                       12,675 rows -> export_card_features.parquet
+    export_merchant_features                      584 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                   2,170 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,022 rows -> export_resolved_entity_features.parquet
+[027] sync  reset       reset_build
+      done in 61.9s
+[028] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[029] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.5s
+[030] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=9753770, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.4s
+[031] async identity    match_parties
+      params  cutoff_event_seq=9753770, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=197235.RESTPP_1_1.1785336421389.N
+detached status=running
+detached status=success
+      done in 16.0s
+[032] async identity    stamp_same_as_provenance
+      params  build_id=b_train_f2, cutoff_event_seq=9753770, pii_high_connections_limit=25000
+detached request_id=197237.RESTPP_1_1.1785336437432.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.8s
+[033] async identity    unify_parties
+      params  build_id=b_train_f2, cutoff_event_seq=9753770, print_results=False
+detached request_id=131702.RESTPP_1_1.1785336438295.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.9s
+[034] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=9753770, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[035] async identity    resolved_entity_stats
+      params  build_id=b_train_f2, cutoff_event_seq=9753770
+detached request_id=131703.RESTPP_1_1.1785336439424.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 15.9s
+[036] async identity    stamp_resolved_entity_keys
+      params  build_id=b_train_f2, cutoff_event_seq=9753770, drop_conflicts=False
+detached request_id=66169.RESTPP_1_1.1785336455349.N
+detached status=success
+      done in 0.8s
+[037] async topology    build_interaction_edges
+      params  build_id=b_train_f2, cutoff_event_seq=9753770, num_of_source_batches=10
+detached request_id=633.RESTPP_1_1.1785336456183.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 9,753,769 of 27,019,580 transactions under the cutoff
+      done in 31.2s
+[038] async topology    card_merchant_degree_stats
+      params  build_id=b_train_f2
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=66173.RESTPP_1_1.1785336487408.N
+detached status=running
+detached status=success
+      done in 15.9s
+[039] async topology    card_home_distance
+      params  build_id=b_train_f2
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=66175.RESTPP_1_1.1785336503280.N
+detached status=running
+detached status=success
+      done in 15.9s
+[040] sync  topology    projection_density_check
+      params  build_id=b_train_f2, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 2.824. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 17.957. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.3s
+[041] async projection  card_card_with_weights
+      params  build_id=b_train_f2, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=66177.RESTPP_1_1.1785336519566.N
+detached status=running
+detached status=success
+      done in 46.5s
+[042] async projection  merchant_merchant_with_weights
+      params  build_id=b_train_f2, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=66179.RESTPP_1_1.1785336566055.N
+detached status=running
+detached status=success
+      done in 15.9s
+[043] async community   wcc_card
+      params  build_id=b_train_f2, min_weight=10.0, print_results=False
+detached request_id=131716.RESTPP_1_1.1785336581993.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+      done in 46.4s
+[044] async community   wcc_merchant
+      params  build_id=b_train_f2, min_weight=10.0, print_results=False
+detached request_id=197254.RESTPP_1_1.1785336628385.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 479 of 479 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 15.9s
+[045] async community   community_stats
+      params  build_id=b_train_f2, cutoff_event_seq=9753770
+detached request_id=197255.RESTPP_1_1.1785336644301.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 15.9s
+[046] async centrality  pagerank_card
+      params  build_id=b_train_f2, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=66185.RESTPP_1_1.1785336660229.N
+detached status=running
+detached status=success
+      done in 412.5s
+[047] async centrality  pagerank_merchant
+      params  build_id=b_train_f2, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=131733.RESTPP_1_1.1785337072738.N
+detached status=running
+detached status=success
+      done in 16.1s
+[048] async community   louvain_card
+      params  build_id=b_train_f2, min_weight=10, max_iteration=20
+detached request_id=662.RESTPP_1_1.1785337088814.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.244. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 747.7s
+[049] async community   louvain_merchant
+      params  build_id=b_train_f2, min_weight=10, max_iteration=20
+detached request_id=66221.RESTPP_1_1.1785337836565.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = -0.010. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.0s
+[050] async aggregates  card_transaction_stats
+      params  build_id=b_train_f2, cutoff_event_seq=9753770
+detached request_id=66222.RESTPP_1_1.1785337852531.N
+detached status=running
+detached status=success
+      done in 16.1s
+[051] async aggregates  merchant_transaction_stats
+      params  build_id=b_train_f2, cutoff_event_seq=9753770
+detached request_id=197295.RESTPP_1_1.1785337868638.N
+detached status=running
+detached status=success
+      done in 16.2s
+[052] async aggregates  merchant_category_stats
+      params  build_id=b_train_f2, cutoff_event_seq=9753770
+detached request_id=197296.RESTPP_1_1.1785337884777.N
+detached status=running
+detached status=success
+      done in 31.2s
+  exporting dimension tables for build b_train_f2
+    export_card_features                       13,147 rows -> export_card_features.parquet
+    export_merchant_features                      618 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                   1,387 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,277 rows -> export_resolved_entity_features.parquet
+[053] sync  reset       reset_build
+      done in 81.1s
+[054] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[055] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.3s
+[056] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=14630654, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.4s
+[057] async identity    match_parties
+      params  cutoff_event_seq=14630654, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=693.RESTPP_1_1.1785338013432.N
+detached status=running
+detached status=success
+      done in 15.9s
+[058] async identity    stamp_same_as_provenance
+      params  build_id=b_train_f3, cutoff_event_seq=14630654, pii_high_connections_limit=25000
+detached request_id=694.RESTPP_1_1.1785338029377.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[059] async identity    unify_parties
+      params  build_id=b_train_f3, cutoff_event_seq=14630654, print_results=False
+detached request_id=197303.RESTPP_1_1.1785338030112.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.8s
+[060] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=14630654, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.3s
+[061] async identity    resolved_entity_stats
+      params  build_id=b_train_f3, cutoff_event_seq=14630654
+detached request_id=197304.RESTPP_1_1.1785338031205.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 15.9s
+[062] async identity    stamp_resolved_entity_keys
+      params  build_id=b_train_f3, cutoff_event_seq=14630654, drop_conflicts=False
+detached request_id=66234.RESTPP_1_1.1785338047108.N
+detached status=success
+      done in 0.9s
+[063] async topology    build_interaction_edges
+      params  build_id=b_train_f3, cutoff_event_seq=14630654, num_of_source_batches=10
+detached request_id=698.RESTPP_1_1.1785338048014.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 14,630,653 of 27,019,580 transactions under the cutoff
+      done in 46.8s
+[064] async topology    card_merchant_degree_stats
+      params  build_id=b_train_f3
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=197308.RESTPP_1_1.1785338094812.N
+detached status=running
+detached status=success
+      done in 15.9s
+[065] async topology    card_home_distance
+      params  build_id=b_train_f3
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=66238.RESTPP_1_1.1785338110696.N
+detached status=running
+detached status=success
+      done in 16.3s
+[066] sync  topology    projection_density_check
+      params  build_id=b_train_f3, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.068. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 20.382. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.3s
+[067] async projection  card_card_with_weights
+      params  build_id=b_train_f3, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=131775.RESTPP_1_1.1785338127235.N
+detached status=running
+detached status=success
+      done in 46.5s
+[068] async projection  merchant_merchant_with_weights
+      params  build_id=b_train_f3, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=197313.RESTPP_1_1.1785338173752.N
+detached status=running
+detached status=success
+      done in 16.1s
+[069] async community   wcc_card
+      params  build_id=b_train_f3, min_weight=10.0, print_results=False
+detached request_id=706.RESTPP_1_1.1785338189839.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+      done in 61.8s
+[070] async community   wcc_merchant
+      params  build_id=b_train_f3, min_weight=10.0, print_results=False
+detached request_id=131781.RESTPP_1_1.1785338251591.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 490 of 490 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.8s
+[071] async community   community_stats
+      params  build_id=b_train_f3, cutoff_event_seq=14630654
+detached request_id=66246.RESTPP_1_1.1785338252399.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 15.9s
+[072] async centrality  pagerank_card
+      params  build_id=b_train_f3, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=66247.RESTPP_1_1.1785338268325.N
+detached status=running
+detached status=success
+      done in 733.7s
+[073] async centrality  pagerank_merchant
+      params  build_id=b_train_f3, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16908302.RESTPP_1_1.1785339002076.N
+detached status=running
+detached status=success
+      done in 16.0s
+[074] async community   louvain_card
+      params  build_id=b_train_f3, min_weight=10, max_iteration=20
+detached request_id=16908303.RESTPP_1_1.1785339018084.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.290. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,038.3s
+[075] async community   louvain_merchant
+      params  build_id=b_train_f3, min_weight=10, max_iteration=20
+detached request_id=16842798.RESTPP_1_1.1785340056421.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.023. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.0s
+[076] async aggregates  card_transaction_stats
+      params  build_id=b_train_f3, cutoff_event_seq=14630654
+detached request_id=16842799.RESTPP_1_1.1785340072411.N
+detached status=running
+detached status=success
+      done in 15.9s
+[077] async aggregates  merchant_transaction_stats
+      params  build_id=b_train_f3, cutoff_event_seq=14630654
+detached request_id=16973872.RESTPP_1_1.1785340088302.N
+detached status=running
+detached status=success
+      done in 16.0s
+[078] async aggregates  merchant_category_stats
+      params  build_id=b_train_f3, cutoff_event_seq=14630654
+detached request_id=16973873.RESTPP_1_1.1785340104289.N
+detached status=running
+detached status=success
+      done in 46.4s
+  exporting dimension tables for build b_train_f3
+    export_card_features                       13,597 rows -> export_card_features.parquet
+    export_merchant_features                      624 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                   1,050 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,522 rows -> export_resolved_entity_features.parquet
+[079] sync  reset       reset_build
+      done in 77.3s
+[080] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[081] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.3s
+[082] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=19507539, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.4s
+[083] async identity    match_parties
+      params  cutoff_event_seq=19507539, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=16842807.RESTPP_1_1.1785340248497.N
+detached status=running
+detached status=success
+      done in 15.9s
+[084] async identity    stamp_same_as_provenance
+      params  build_id=b_train_f4, cutoff_event_seq=19507539, pii_high_connections_limit=25000
+detached request_id=16973880.RESTPP_1_1.1785340264388.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.8s
+[085] async identity    unify_parties
+      params  build_id=b_train_f4, cutoff_event_seq=19507539, print_results=False
+detached request_id=16908345.RESTPP_1_1.1785340265195.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[086] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=19507539, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[087] async identity    resolved_entity_stats
+      params  build_id=b_train_f4, cutoff_event_seq=19507539
+detached request_id=16908346.RESTPP_1_1.1785340266124.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 16.1s
+[088] async identity    stamp_resolved_entity_keys
+      params  build_id=b_train_f4, cutoff_event_seq=19507539, drop_conflicts=False
+detached request_id=16908347.RESTPP_1_1.1785340282180.N
+detached status=success
+      done in 0.8s
+[089] async topology    build_interaction_edges
+      params  build_id=b_train_f4, cutoff_event_seq=19507539, num_of_source_batches=10
+detached request_id=16842812.RESTPP_1_1.1785340283000.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 19,507,538 of 27,019,580 transactions under the cutoff
+      done in 46.5s
+[090] async topology    card_merchant_degree_stats
+      params  build_id=b_train_f4
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=16908350.RESTPP_1_1.1785340329489.N
+detached status=running
+detached status=success
+      done in 16.0s
+[091] async topology    card_home_distance
+      params  build_id=b_train_f4
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=16908351.RESTPP_1_1.1785340345468.N
+detached status=running
+detached status=success
+      done in 16.0s
+[092] sync  topology    projection_density_check
+      params  build_id=b_train_f4, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.276. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 22.356. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.3s
+[093] async projection  card_card_with_weights
+      params  build_id=b_train_f4, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16777280.RESTPP_1_1.1785340361730.N
+detached status=running
+detached status=success
+      done in 61.8s
+[094] async projection  merchant_merchant_with_weights
+      params  build_id=b_train_f4, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16908355.RESTPP_1_1.1785340423483.N
+detached status=running
+detached status=success
+      done in 15.9s
+[095] async community   wcc_card
+      params  build_id=b_train_f4, min_weight=10.0, print_results=False
+detached request_id=16908356.RESTPP_1_1.1785340439382.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+      done in 46.6s
+[096] async community   wcc_merchant
+      params  build_id=b_train_f4, min_weight=10.0, print_results=False
+detached request_id=16973894.RESTPP_1_1.1785340485963.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 505 of 505 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.7s
+[097] async community   community_stats
+      params  build_id=b_train_f4, cutoff_event_seq=19507539
+detached request_id=16908359.RESTPP_1_1.1785340486632.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 31.3s
+[098] async centrality  pagerank_card
+      params  build_id=b_train_f4, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16842825.RESTPP_1_1.1785340517932.N
+detached status=running
+detached status=success
+      done in 625.4s
+[099] async centrality  pagerank_merchant
+      params  build_id=b_train_f4, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16777307.RESTPP_1_1.1785341143328.N
+detached status=running
+detached status=success
+      done in 15.9s
+[100] async community   louvain_card
+      params  build_id=b_train_f4, min_weight=10, max_iteration=20
+detached request_id=16777308.RESTPP_1_1.1785341159227.N
+detached status=running
+detached status=success
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,006.0s
+[101] async community   louvain_merchant
+      params  build_id=b_train_f4, min_weight=10, max_iteration=20
+detached request_id=16777338.RESTPP_1_1.1785342165211.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.033. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 15.9s
+[102] async aggregates  card_transaction_stats
+      params  build_id=b_train_f4, cutoff_event_seq=19507539
+detached request_id=16842876.RESTPP_1_1.1785342181135.N
+detached status=running
+detached status=success
+      done in 15.9s
+[103] async aggregates  merchant_transaction_stats
+      params  build_id=b_train_f4, cutoff_event_seq=19507539
+detached request_id=16908413.RESTPP_1_1.1785342197044.N
+detached status=running
+detached status=success
+      done in 15.9s
+[104] async aggregates  merchant_category_stats
+      params  build_id=b_train_f4, cutoff_event_seq=19507539
+detached request_id=16908414.RESTPP_1_1.1785342212952.N
+detached status=running
+detached status=success
+      done in 46.4s
+  exporting dimension tables for build b_train_f4
+    export_card_features                       13,999 rows -> export_card_features.parquet
+    export_merchant_features                      633 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                     837 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,733 rows -> export_resolved_entity_features.parquet
+[105] sync  reset       reset_build
+      done in 96.5s
+[106] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[107] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.3s
+[108] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=24384423, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.6s
+[109] async identity    match_parties
+      params  cutoff_event_seq=24384423, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=16908420.RESTPP_1_1.1785342369287.N
+detached status=running
+detached status=success
+      done in 15.9s
+[110] async identity    stamp_same_as_provenance
+      params  build_id=b_val, cutoff_event_seq=24384423, pii_high_connections_limit=25000
+detached request_id=16908421.RESTPP_1_1.1785342385179.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[111] async identity    unify_parties
+      params  build_id=b_val, cutoff_event_seq=24384423, print_results=False
+detached request_id=16842886.RESTPP_1_1.1785342385859.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[112] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=24384423, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[113] async identity    resolved_entity_stats
+      params  build_id=b_val, cutoff_event_seq=24384423
+detached request_id=16842887.RESTPP_1_1.1785342386767.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 15.9s
+[114] async identity    stamp_resolved_entity_keys
+      params  build_id=b_val, cutoff_event_seq=24384423, drop_conflicts=False
+detached request_id=16908424.RESTPP_1_1.1785342402667.N
+detached status=success
+      done in 0.7s
+[115] async topology    build_interaction_edges
+      params  build_id=b_val, cutoff_event_seq=24384423, num_of_source_batches=10
+detached request_id=16842889.RESTPP_1_1.1785342403340.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 24,384,422 of 27,019,580 transactions under the cutoff
+      done in 47.1s
+[116] async topology    card_merchant_degree_stats
+      params  build_id=b_val
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=16842891.RESTPP_1_1.1785342450426.N
+detached status=running
+detached status=success
+      done in 15.9s
+[117] async topology    card_home_distance
+      params  build_id=b_val
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=16908428.RESTPP_1_1.1785342466348.N
+detached status=running
+detached status=success
+      done in 15.9s
+[118] sync  topology    projection_density_check
+      params  build_id=b_val, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.462. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 24.353. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.4s
+[119] async projection  card_card_with_weights
+      params  build_id=b_val, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16777357.RESTPP_1_1.1785342482581.N
+detached status=running
+detached status=success
+      done in 61.6s
+[120] async projection  merchant_merchant_with_weights
+      params  build_id=b_val, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16973968.RESTPP_1_1.1785342544140.N
+detached status=running
+detached status=success
+      done in 15.9s
+[121] async community   wcc_card
+      params  build_id=b_val, min_weight=10.0, print_results=False
+detached request_id=16973969.RESTPP_1_1.1785342560031.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 11,896 of 13,152 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 46.4s
+[122] async community   wcc_merchant
+      params  build_id=b_val, min_weight=10.0, print_results=False
+detached request_id=16777363.RESTPP_1_1.1785342606372.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 508 of 508 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.7s
+[123] async community   community_stats
+      params  build_id=b_val, cutoff_event_seq=24384423
+detached request_id=16973972.RESTPP_1_1.1785342607112.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 31.1s
+[124] async centrality  pagerank_card
+      params  build_id=b_val, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16842902.RESTPP_1_1.1785342638226.N
+detached status=running
+detached status=success
+      done in 884.6s
+[125] async centrality  pagerank_merchant
+      params  build_id=b_val, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16908464.RESTPP_1_1.1785343522861.N
+detached status=running
+detached status=success
+      done in 15.9s
+[126] async community   louvain_card
+      params  build_id=b_val, min_weight=10, max_iteration=20
+detached request_id=16974001.RESTPP_1_1.1785343538808.N
+detached status=running
+detached status=success
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,312.2s
+[127] async community   louvain_merchant
+      params  build_id=b_val, min_weight=10, max_iteration=20
+detached request_id=16842968.RESTPP_1_1.1785344850977.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.039. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.0s
+[128] async aggregates  card_transaction_stats
+      params  build_id=b_val, cutoff_event_seq=24384423
+detached request_id=16908505.RESTPP_1_1.1785344866934.N
+detached status=running
+detached status=success
+      done in 16.0s
+[129] async aggregates  merchant_transaction_stats
+      params  build_id=b_val, cutoff_event_seq=24384423
+detached request_id=16974042.RESTPP_1_1.1785344882894.N
+detached status=running
+detached status=success
+      done in 16.1s
+[130] async aggregates  merchant_category_stats
+      params  build_id=b_val, cutoff_event_seq=24384423
+detached request_id=16777435.RESTPP_1_1.1785344898953.N
+detached status=running
+detached status=success
+      done in 46.6s
+  exporting dimension tables for build b_val
+    export_card_features                       14,363 rows -> export_card_features.parquet
+    export_merchant_features                      639 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                     630 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,918 rows -> export_resolved_entity_features.parquet
+[131] sync  reset       reset_build
+      done in 100.2s
+[132] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[133] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.3s
+[134] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=25744972, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.6s
+[135] async identity    match_parties
+      params  cutoff_event_seq=25744972, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=16908513.RESTPP_1_1.1785345058431.N
+detached status=running
+detached status=success
+      done in 16.1s
+[136] async identity    stamp_same_as_provenance
+      params  build_id=b_test, cutoff_event_seq=25744972, pii_high_connections_limit=25000
+detached request_id=16777442.RESTPP_1_1.1785345074488.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[137] async identity    unify_parties
+      params  build_id=b_test, cutoff_event_seq=25744972, print_results=False
+detached request_id=16974051.RESTPP_1_1.1785345075195.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[138] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=25744972, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[139] async identity    resolved_entity_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=16974052.RESTPP_1_1.1785345076090.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 16.1s
+[140] async identity    stamp_resolved_entity_keys
+      params  build_id=b_test, cutoff_event_seq=25744972, drop_conflicts=False
+detached request_id=16974053.RESTPP_1_1.1785345092163.N
+detached status=success
+      done in 0.7s
+[141] async topology    build_interaction_edges
+      params  build_id=b_test, cutoff_event_seq=25744972, num_of_source_batches=10
+detached request_id=16908518.RESTPP_1_1.1785345092905.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 25,744,971 of 27,019,580 transactions under the cutoff
+      done in 62.1s
+[142] async topology    card_merchant_degree_stats
+      params  build_id=b_test
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=16777448.RESTPP_1_1.1785345155035.N
+detached status=running
+detached status=success
+      done in 16.1s
+[143] async topology    card_home_distance
+      params  build_id=b_test
+      note    fills home_distance_km; geography does not move, so no cutoff of its own
+detached request_id=16842986.RESTPP_1_1.1785345171158.N
+detached status=running
+detached status=success
+      done in 16.1s
+[144] sync  topology    projection_density_check
+      params  build_id=b_test, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.505. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 24.996. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.4s
+[145] async projection  card_card_with_weights
+      params  build_id=b_test, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16777451.RESTPP_1_1.1785345187684.N
+detached status=running
+detached status=success
+      done in 61.9s
+[146] async projection  merchant_merchant_with_weights
+      params  build_id=b_test, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16908526.RESTPP_1_1.1785345249606.N
+detached status=running
+detached status=success
+      done in 16.0s
+[147] async community   wcc_card
+      params  build_id=b_test, min_weight=10.0, print_results=False
+detached request_id=16908527.RESTPP_1_1.1785345265567.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 12,086 of 13,262 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 61.8s
+[148] async community   wcc_merchant
+      params  build_id=b_test, min_weight=10.0, print_results=False
+detached request_id=16777457.RESTPP_1_1.1785345327333.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 508 of 508 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.6s
+[149] async community   community_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=16974066.RESTPP_1_1.1785345327978.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 31.3s
+[150] async centrality  pagerank_card
+      params  build_id=b_test, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16842996.RESTPP_1_1.1785345359243.N
+detached status=running
+detached status=success
+      done in 628.1s
+[151] async centrality  pagerank_merchant
+      params  build_id=b_test, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16843015.RESTPP_1_1.1785345987385.N
+detached status=running
+detached status=success
+      done in 16.0s
+[152] async community   louvain_card
+      params  build_id=b_test, min_weight=10, max_iteration=20
+detached request_id=16908552.RESTPP_1_1.1785346003347.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.300. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,027.1s
+[153] async community   louvain_merchant
+      params  build_id=b_test, min_weight=10, max_iteration=20
+detached request_id=16974118.RESTPP_1_1.1785347030438.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.040. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.0s
+[154] async aggregates  card_transaction_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=16777511.RESTPP_1_1.1785347046423.N
+detached status=running
+detached status=success
+      done in 16.0s
+[155] async aggregates  merchant_transaction_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=16843049.RESTPP_1_1.1785347062445.N
+detached status=running
+detached status=success
+      done in 16.0s
+[156] async aggregates  merchant_category_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=16908586.RESTPP_1_1.1785347078419.N
+detached status=running
+detached status=success
+      done in 46.4s
+  exporting dimension tables for build b_test
+    export_card_features                       14,453 rows -> export_card_features.parquet
+    export_merchant_features                      639 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                     590 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,968 rows -> export_resolved_entity_features.parquet
+
+completed 157 calls
+manifest: artifacts/stage1/feature_pipeline_manifest.json
+dimension tables exported for: b_test, b_train_f1, b_train_f2, b_train_f3, b_train_f4, b_val
+next: python -m tfgnn.tigergraph.export   (fact table)
+then: python -m tfgnn.tigergraph.assemble (join into the matrix)
+
+--- [2/3] assemble; fact REUSED, warm-up fold withheld ---
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/assemble.py", line 823, in <module>
+    main()
+    ~~~~^^
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/assemble.py", line 819, in main
+    _ = assemble(plan)
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/assemble.py", line 592, in assemble
+    builds = discover_builds(export_root)
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/assemble.py", line 159, in discover_builds
+    _assert_disjoint_coverage(builds)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/assemble.py", line 180, in _assert_disjoint_coverage
+    raise RuntimeError(
+    ...<3 lines>...
+    )
+RuntimeError: split 0 is served by 5 exported builds (b_train, b_train_f1, b_train_f2, b_train_f3, b_train_f4) and b_train claims the whole split. Each row must read exactly one snapshot.

@@ -1,0 +1,191 @@
+/*
+======================================================================
+community_stats — REVISED
+======================================================================
+Replaces community_size (Community half) and all five
+community_transaction_{count,total,average,max,min}_amount. Six kit
+queries into one, ten Payment_Transaction attributes into five
+Community attributes.
+
+Run AFTER wcc_card and wcc_merchant. Those two create the Community
+vertices and the Has_Community edges; this fills them. They are separate
+queries because vertices INSERTed inside a query are not reliably visible
+to a later SELECT in the same query.
+
+======================================================================
+THE CHANGE: distinct_card_count WAS A COPY OF member_count
+======================================================================
+The old version did
+
+    k.member_count = k.@members,
+    ...
+    k.distinct_card_count = k.@members,        <-- same value
+
+so the export handed XGBoost two perfectly correlated columns. Not
+harmful, just wasted, and the kind of thing that makes a feature
+importance table unreadable.
+
+Now distinct_card_count counts the member cards that ACTUALLY TRANSACTED
+under this build's cutoff, which is a different and more useful number:
+
+    member_count         cards in the component (structure)
+    distinct_card_count  of those, how many were active before the cutoff
+
+The gap between them is the share of the component that is structurally
+present but commercially dormant in this window. On a temporal problem
+that gap is exactly the kind of thing worth having as a column.
+
+It costs one extra pass over Has_Community, which is small: one edge per
+member, and member count sits far below card count.
+
+Same treatment on the merchant side.
+
+======================================================================
+WHY THE KIT'S FIVE QUERIES ARE NOT PORTED
+======================================================================
+(a) THE DEDUPE MAP IS THE MEMORY BUG. Each of the five declared
+    MapAccum<STRING, MinAccum<FLOAT>> @txn_map on the COMMUNITY vertex,
+    keyed by transaction id, filled it with every transaction in the
+    community, then folded it. For the giant component that map holds a
+    large fraction of all transactions in ONE accumulator on ONE vertex.
+    It existed to dedupe transactions reachable by more than one path,
+    and there is nothing to dedupe: every Payment_Transaction has exactly
+    one Card and exactly one Merchant, so a card-family community reaches
+    each transaction exactly once through exactly one member.
+    THAT INVARIANT IS ASSERTED BY assert_cardinality, NOT BY THE SCHEMA.
+    If it does not hold, this query over-counts and the map was
+    load-bearing.
+
+(b) MinAccum<FLOAT> WITH NO INITIALISER IS A GARBAGE SENTINEL. Any
+    transaction whose community was not reached got roughly 3.4e38
+    written into a FLOAT attribute, and which rows get it correlates with
+    which entities are unseen, which correlates with time.
+
+(c) THE PER-TRANSACTION WRITE-BACK. Community count sits far below card
+    count, so stamping community aggregates onto every member's every
+    transaction materialises the same numbers thousands of times. Values
+    live on Community; the export joins
+    Payment_Transaction -> Card.c_id -> Community, one join.
+
+(d) NO CUTOFF. With val and test rows resident in the same instance,
+    each of the five aggregated the whole timeline into a feature
+    attached to training rows. Every aggregate below filters
+    event_seq < cutoff_event_seq, strict.
+
+======================================================================
+MIXED_communities MUST BE ZERO
+======================================================================
+entity_family is set from whichever side reached the community. cid is
+getvid propagated to the component minimum, and getvid is globally unique
+across vertex types, so a card component and a merchant component cannot
+collide. If any community is reached from BOTH sides that claim is false
+on this instance, c_id is not a safe grouping key, and every community
+feature is mixing two populations. Stop and re-key before exporting.
+
+empty_communities > 0 is expected and fine: a community whose members
+transacted only after the cutoff has no aggregates, keeps -1, exports as
+NaN. It is not the same thing as a community that does not exist, which
+is why export_community_features returns it anyway.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY community_stats(
+    STRING build_id,
+    UINT   cutoff_event_seq
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  SumAccum<INT>    @members;
+  SumAccum<INT>    @active_members;
+  SumAccum<INT>    @txn_cnt;
+  SumAccum<DOUBLE> @amt_sum;
+  MaxAccum<DOUBLE> @amt_max;
+  MinAccum<DOUBLE> @amt_min;
+  OrAccum          @from_card;
+  OrAccum          @from_merchant;
+
+  /* on Card / Merchant: did this member transact under the cutoff */
+  OrAccum          @txn_active;
+
+  SumAccum<INT> @@card_communities, @@merchant_communities, @@mixed_communities;
+  SumAccum<INT> @@empty_communities;
+
+  /* ---------- membership ---------- */
+  mc = SELECT k FROM Community:k -(Has_Community:e)- Card:c
+       ACCUM k.@members += 1, k.@from_card += TRUE;
+
+  mm = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
+       ACCUM k.@members += 1, k.@from_merchant += TRUE;
+
+  /* ---------- transaction aggregates, card side ---------- */
+  tc = SELECT k
+       FROM Community:k -(Has_Community:e1)- Card:c
+                        -(Card_Send_Transaction>:e2)- Payment_Transaction:t
+       WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+       ACCUM k.@txn_cnt += 1,
+             k.@amt_sum += t.amount,
+             k.@amt_max += t.amount,
+             k.@amt_min += t.amount,
+             c.@txn_active += TRUE;
+
+  /* ---------- transaction aggregates, merchant side ---------- */
+  tm = SELECT k
+       FROM Community:k -(Has_Community:e1)- Merchant:m
+                        -(Merchant_Received_Transaction>:e2)- Payment_Transaction:t
+       WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+       ACCUM k.@txn_cnt += 1,
+             k.@amt_sum += t.amount,
+             k.@amt_max += t.amount,
+             k.@amt_min += t.amount,
+             m.@txn_active += TRUE;
+
+  /* ---------- active member count, the replaced column ---------- */
+  ac = SELECT k FROM Community:k -(Has_Community:e)- Card:c
+       WHERE c.@txn_active == TRUE
+       ACCUM k.@active_members += 1;
+
+  am = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
+       WHERE m.@txn_active == TRUE
+       ACCUM k.@active_members += 1;
+
+  /* ---------- write ---------- */
+  w = SELECT k FROM Community:k
+      POST-ACCUM
+        k.build_id = build_id,
+        k.member_count = k.@members,
+
+        IF k.@from_card AND k.@from_merchant THEN
+            k.entity_family = "MIXED",
+            @@mixed_communities += 1
+        ELSE IF k.@from_card THEN
+            k.entity_family = "card",
+            IF k.@active_members > 0 THEN
+                k.distinct_card_count = k.@active_members
+            END,
+            @@card_communities += 1
+        ELSE IF k.@from_merchant THEN
+            k.entity_family = "merchant",
+            IF k.@active_members > 0 THEN
+                k.distinct_merchant_count = k.@active_members
+            END,
+            @@merchant_communities += 1
+        END,
+
+        IF k.@txn_cnt > 0 THEN
+            k.txn_count = k.@txn_cnt,
+            k.total_amount = k.@amt_sum,
+            k.max_amount = k.@amt_max,
+            k.min_amount = k.@amt_min,
+            k.avg_amount = k.@amt_sum / k.@txn_cnt
+        ELSE
+            @@empty_communities += 1
+        END;
+
+  PRINT @@card_communities     AS card_communities,
+        @@merchant_communities AS merchant_communities,
+        @@mixed_communities    AS MIXED_communities_MUST_BE_ZERO,
+        @@empty_communities    AS communities_with_no_txns_under_cutoff,
+        cutoff_event_seq       AS cutoff_used,
+        build_id               AS build_id;
+}

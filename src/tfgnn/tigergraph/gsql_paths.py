@@ -1,0 +1,416 @@
+"""Ordered GSQL script registry for graph TF_GNN, schema r3.
+
+WHY THIS FILE WAS REWRITTEN
+---------------------------
+Every one of the eleven paths in the previous version pointed at a file that
+does not exist. The registry named ``audit/``, ``derived/``, ``algorithms/``
+and ``features/`` directories from the suffixed-per-phase design; the actual
+tree is organised by concern (``identity/``, ``topology/``, ``projection/``,
+``community/``, ``centrality/``, ``aggregates/``, ``export/``) with
+unsuffixed queries parameterised on ``(build_id, cutoff_event_seq)``.
+
+CREATE IS NOT INSTALL
+---------------------
+The files contain ``CREATE OR REPLACE QUERY`` and nothing else. A created
+query has no REST endpoint until ``INSTALL QUERY`` compiles it, so the old
+installer -- which only ever ran the file bodies -- left every query
+uncallable and ``runInstalledQuery`` failing on all of them. ``QUERY_NAMES``
+exists so the installer can issue one batched INSTALL after all the CREATEs,
+which compiles once instead of once per query.
+
+ORDER
+-----
+CREATE order does not matter to TigerGraph: queries are independent
+compilation units and none of these call each other. The order below is the
+RUN order, kept here so one list documents the pipeline and the installer
+cannot drift from it.
+
+GROUPS
+------
+``schema``   the DDL. Excluded from the default set: the Savanna instance
+             already holds it, and re-running it would attempt
+             ``CREATE GRAPH`` on a populated graph.
+``core``     everything the Stage-1 build actually runs.
+``optional`` louvain, k-core, the hierarchical WCC sweeps, card_interval_max
+             and permutation_control. Note that export_card_features projects
+             louvain_size and core_number regardless, so skipping them exports
+             -1 -> NaN, which is the documented behaviour rather than a missing
+             column.
+
+             *** OPTIONAL DOES NOT MEAN "NOT INSTALLED BY DEFAULT". *** It
+             means "not reached unless something asks for it". Five of these
+             eight are reached by a `stage1_pipeline.optional.*` config flag,
+             and install_gsql's default set includes whatever the configured
+             plan actually calls -- derived from pipeline.build_calls, so the
+             install set and the call set cannot disagree. Installing the group
+             list literally is what made run_stage1.sh die on a missing
+             louvain_card endpoint mid-build while config.yaml had
+             `optional.louvain: true`. The three no flag reaches -- both
+             hierarchical WCC sweeps and permutation_control -- still need
+             --include-optional.
+``stage2``   fastrp and the neighbourhood aggregates. A 1-hop mean is one
+             GNN layer with weights fixed at 1/degree; putting either in the
+             baseline would mean Stage 2's lift stops meaning "the GNN
+             helped".
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+
+type Group = str
+
+SCHEMA: Group = "schema"
+CORE: Group = "core"
+OPTIONAL: Group = "optional"
+STAGE2: Group = "stage2"
+
+
+@dataclass(frozen=True)
+class ScriptSpec:
+    name: str
+    relpath: str
+    queries: tuple[str, ...]
+    group: Group
+
+
+# Run order. Phase comments match tfgnn.tigergraph.pipeline.
+_SCRIPTS: tuple[ScriptSpec, ...] = (
+    # ---- schema: opt-in only ----
+    ScriptSpec("schema", "schema/schema.gsql", (), SCHEMA),
+    # ---- phase 0: validate the load, then read the build plan ----
+    ScriptSpec(
+        "assert_cardinality",
+        "validate/assert_cardinality.gsql",
+        ("assert_cardinality",),
+        CORE,
+    ),
+    ScriptSpec(
+        "derive_build_plan",
+        "prepare/derive_build_plan.gsql",
+        ("derive_build_plan",),
+        CORE,
+    ),
+    # ---- phase 1: clear derived state ----
+    ScriptSpec("reset_build", "lifecycle/reset_build.gsql", ("reset_build",), CORE),
+    ScriptSpec(
+        "reset_identity", "identity/reset_identity.gsql", ("reset_identity",), CORE
+    ),
+    # ---- phase 2: entity resolution ----
+    ScriptSpec(
+        "measure_pii_degrees",
+        "identity/measure_pii_degrees.gsql",
+        ("measure_pii_degrees",),
+        CORE,
+    ),
+    ScriptSpec(
+        "match_parties", "identity/match_parties.gsql", ("match_parties",), CORE
+    ),
+    ScriptSpec(
+        "stamp_same_as_provenance",
+        "identity/stamp_same_as_provenance.gsql",
+        ("stamp_same_as_provenance",),
+        CORE,
+    ),
+    ScriptSpec(
+        "unify_parties", "identity/unify_parties.gsql", ("unify_parties",), CORE
+    ),
+    ScriptSpec(
+        "assert_resolved_entity",
+        "identity/assert_resolved_entity.gsql",
+        ("assert_resolved_entity",),
+        CORE,
+    ),
+    ScriptSpec(
+        "resolved_entity_stats",
+        "identity/resolved_entity_stats.gsql",
+        ("resolved_entity_stats",),
+        CORE,
+    ),
+    ScriptSpec(
+        "stamp_resolved_entity_keys",
+        "identity/stamp_resolved_entity_keys.gsql",
+        ("stamp_resolved_entity_keys",),
+        CORE,
+    ),
+    # ---- phase 3: topology. degree stats set `seen`, so they come second ----
+    ScriptSpec(
+        "build_interaction_edges",
+        "topology/build_interaction_edges.gsql",
+        ("build_interaction_edges",),
+        CORE,
+    ),
+    ScriptSpec(
+        "card_merchant_degree_stats",
+        "topology/card_merchant_degree_stats.gsql",
+        ("card_merchant_degree_stats",),
+        CORE,
+    ),
+    # Geography onto the interaction edge. MUST follow build_interaction_edges:
+    # it only writes edges that query created, which is also what keeps it
+    # cutoff-correct without taking a cutoff of its own.
+    ScriptSpec(
+        "card_home_distance",
+        "aggregates/card_home_distance.gsql",
+        ("card_home_distance",),
+        CORE,
+    ),
+    ScriptSpec(
+        "density_check",
+        "projection/density_check.gsql",
+        ("projection_density_check",),
+        CORE,
+    ),
+    # ---- phase 4: projections ----
+    ScriptSpec(
+        "card_card_with_weights",
+        "projection/card_card_with_weights.gsql",
+        ("card_card_with_weights",),
+        CORE,
+    ),
+    ScriptSpec(
+        "merchant_merchant_with_weights",
+        "projection/merchant_merchant_with_weights.gsql",
+        ("merchant_merchant_with_weights",),
+        CORE,
+    ),
+    # ---- phase 5: community ----
+    ScriptSpec("wcc_card", "community/wcc_card.gsql", ("wcc_card",), CORE),
+    ScriptSpec("wcc_merchant", "community/wcc_merchant.gsql", ("wcc_merchant",), CORE),
+    ScriptSpec(
+        "community_stats", "community/community_stats.gsql", ("community_stats",), CORE
+    ),
+    # ---- phase 6: features ----
+    ScriptSpec(
+        "pagerank_card", "centrality/pagerank_card.gsql", ("pagerank_card",), CORE
+    ),
+    ScriptSpec(
+        "pagerank_merchant",
+        "centrality/pagerank_merchant.gsql",
+        ("pagerank_merchant",),
+        CORE,
+    ),
+    ScriptSpec(
+        "card_transaction_stats",
+        "aggregates/card_transaction_stats.gsql",
+        ("card_transaction_stats",),
+        CORE,
+    ),
+    ScriptSpec(
+        "merchant_transaction_stats",
+        "aggregates/merchant_transaction_stats.gsql",
+        ("merchant_transaction_stats",),
+        CORE,
+    ),
+    ScriptSpec(
+        "merchant_category_stats",
+        "aggregates/merchant_category_stats.gsql",
+        ("merchant_category_stats",),
+        CORE,
+    ),
+    # ---- phase 7: export ----
+    ScriptSpec(
+        "export_transaction_rows",
+        "export/export_transaction_rows.gsql",
+        ("export_transaction_rows",),
+        CORE,
+    ),
+    ScriptSpec(
+        "export_card_and_merchant_features",
+        "export/export_card_and_merchant_features.gsql",
+        ("export_card_features", "export_merchant_features"),
+        CORE,
+    ),
+    # The per-PAIR distance. Exported instead of the four raw coordinate columns
+    # the two entity dimensions used to carry, so pair_home_distance_km is
+    # computed once -- by the query that has the cutoff -- rather than twice.
+    ScriptSpec(
+        "export_pair_features",
+        "export/export_pair_features.gsql",
+        ("export_pair_features",),
+        CORE,
+    ),
+    ScriptSpec(
+        "export_category_features",
+        "export/export_category_features.gsql",
+        ("export_category_features",),
+        CORE,
+    ),
+    ScriptSpec(
+        "export_community_features",
+        "export/export_community_features.gsql",
+        ("export_community_features",),
+        CORE,
+    ),
+    ScriptSpec(
+        "export_resolved_entity_features",
+        "export/export_resolved_extity_features.gsql",
+        ("export_resolved_entity_features",),
+        CORE,
+    ),
+    # ---- optional ----
+    ScriptSpec("louvain_card", "community/louvain_card.gsql", ("louvain_card",), OPTIONAL),
+    ScriptSpec(
+        "louvain_merchant",
+        "community/louvain_merchant.gsql",
+        ("louvain_merchant",),
+        OPTIONAL,
+    ),
+    ScriptSpec("kcore_card", "structure/kcore_card.gsql", ("kcore_card",), OPTIONAL),
+    ScriptSpec(
+        "kcore_merchant", "structure/kcore_merchant.gsql", ("kcore_merchant",), OPTIONAL
+    ),
+    ScriptSpec(
+        "card_interval_max",
+        "aggregates/card_interval_max.gsql",
+        ("card_interval_max",),
+        OPTIONAL,
+    ),
+    ScriptSpec(
+        "wcc_card_hierarchical",
+        "community/wcc_card_hierarchical.gsql",
+        ("wcc_card_hierarchical",),
+        OPTIONAL,
+    ),
+    ScriptSpec(
+        "wcc_merchant_hierarchical",
+        "community/wcc_merchant_heirarchical.gsql",
+        ("wcc_merchant_hierarchical",),
+        OPTIONAL,
+    ),
+    # CORE, not OPTIONAL, since the pipeline calls it: it is the only query that
+    # can tell whether structure.min_weight still means what config.yaml says it
+    # means. It was OPTIONAL while it was a query someone ran by hand, which is
+    # exactly the arrangement that made re-measuring after a regeneration a step
+    # to forget. An OPTIONAL script is not installed without --include-optional,
+    # so leaving it here would make the default install path fail on a missing
+    # endpoint partway into the first build.
+    ScriptSpec(
+        "weight_histogram",
+        "projection/weight_histogram.gsql",
+        ("projection_weight_histogram",),
+        CORE,
+    ),
+    ScriptSpec(
+        "permutation_control",
+        "validate/permutation_control.gsql",
+        ("permutation_control",),
+        OPTIONAL,
+    ),
+    # ---- stage 2 ----
+    # Materialises the link-prediction target relation from data already in
+    # the graph. DELIBERATELY NOT IN `core`: the core set runs once per build,
+    # and this is a one-time 27M-edge write against a LOADED relation that
+    # reset_build does not clear. Running it per build would triple the work
+    # for no effect, since re-inserting upserts the same rows.
+    ScriptSpec(
+        "build_card_merchant_transaction_edges",
+        "topology/build_card_merchant_transaction_edges.gsql",
+        ("build_card_merchant_transaction_edges",),
+        STAGE2,
+    ),
+    # Edge lists for the cuGraph-resident graph, plus the two vertex maps the
+    # embedding join needs. getvid-based, so no 27M-row host-side id dict.
+    ScriptSpec(
+        "export_stage2_edges",
+        "export/export_stage2_edges.gsql",
+        ("export_stage2_edges", "export_stage2_vertex_map"),
+        STAGE2,
+    ),
+    ScriptSpec("fastrp_card", "embedding/fastrp_card.gsql", ("fastrp_card",), STAGE2),
+    ScriptSpec(
+        "fastrp_merchant", "embedding/fastrp_merchant.gsql", ("fastrp_merchant",), STAGE2
+    ),
+    ScriptSpec(
+        "neighbourhood_aggregates_card",
+        "embedding/neighborhood_aggregates_card.gsql",
+        ("neighbourhood_aggregates_card",),
+        STAGE2,
+    ),
+    ScriptSpec(
+        "neighbourhood_aggregates_merchant",
+        "embedding/neighborhood_aggregates_merchant.gsql",
+        ("neighbourhood_aggregates_merchant",),
+        STAGE2,
+    ),
+    ScriptSpec(
+        "export_embedding_features",
+        "embedding/export_embedding_features.gsql",
+        ("export_embedding_features",),
+        STAGE2,
+    ),
+)
+
+_BY_NAME: dict[str, ScriptSpec] = {spec.name: spec for spec in _SCRIPTS}
+
+#: query name -> the script that CREATEs it. A query is created by exactly one
+#: script, so this inverts cleanly; the installer needs it to answer "which
+#: files must I run so that this call has an endpoint".
+_BY_QUERY: dict[str, ScriptSpec] = {
+    query: spec for spec in _SCRIPTS for query in spec.queries
+}
+
+
+class GsqlPathError(KeyError):
+    pass
+
+
+def gsql_root() -> Path:
+    return Path(__file__).resolve().parents[3] / "gsql"
+
+
+def spec(script_name: str) -> ScriptSpec:
+    found = _BY_NAME.get(script_name)
+    if found is None:
+        known = ", ".join(sorted(_BY_NAME))
+        raise GsqlPathError(f"unknown GSQL script {script_name!r}; known: {known}")
+    return found
+
+
+def gsql_path(script_name: str) -> Path:
+    return gsql_root() / spec(script_name).relpath
+
+
+def script_names(groups: tuple[Group, ...] = (CORE,)) -> list[str]:
+    return [item.name for item in _SCRIPTS if item.group in groups]
+
+
+def query_names(groups: tuple[Group, ...] = (CORE,)) -> list[str]:
+    names: list[str] = []
+    for item in _SCRIPTS:
+        if item.group in groups:
+            names.extend(item.queries)
+    return names
+
+
+def script_for_query(query_name: str) -> str:
+    """The script that CREATEs ``query_name``.
+
+    The installer works in scripts and the pipeline works in queries, and the
+    two are not 1:1 -- ``export_card_and_merchant_features`` creates two. Going
+    from a call back to the file that must run is the only way to answer
+    "would `make stage1-install` give this call an endpoint" without a
+    hand-maintained second list to fall out of date.
+    """
+    found = _BY_QUERY.get(query_name)
+    if found is None:
+        known = ", ".join(sorted(_BY_QUERY))
+        raise GsqlPathError(f"no GSQL script creates query {query_name!r}; known: {known}")
+    return found.name
+
+
+def scripts_for_queries(query_names_wanted: Iterable[str]) -> list[str]:
+    """Deduplicated scripts covering every named query, in REGISTRY order.
+
+    Registry order is RUN order (see the module header), so preserving it keeps
+    one list documenting both the pipeline and the installer.
+    """
+    wanted = {script_for_query(name) for name in query_names_wanted}
+    return [item.name for item in _SCRIPTS if item.name in wanted]
+
+
+def all_specs() -> tuple[ScriptSpec, ...]:
+    return _SCRIPTS

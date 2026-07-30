@@ -1,0 +1,200 @@
+/*
+======================================================================
+assert_resolved_entity — FULL FILE. Read-only ABORT GATE.
+======================================================================
+STEP 6. Runs immediately after unify_parties and BEFORE
+resolved_entity_stats.
+
+DO NOT SKIP IT TO SAVE A PASS. resolved_entity_stats builds a SetAccum
+per entity, so it experiences a collapsed component as an
+out-of-memory rather than as a diagnosis. This query tells you what
+happened in one read.
+
+WHAT CHANGED: the twelve-entry @@edge_type_set became eight.
+
+======================================================================
+THE FAILURE IT CATCHES
+======================================================================
+Entity resolution collapses. One over-permissive PII value chains
+hundreds of unrelated Parties into a single Resolved_Entity, and the
+result does not look like an error: member_count is just large, and every
+identity feature derived from it becomes a near-constant describing the
+blob instead of the person.
+
+TWO THRESHOLDS, AND THE ABSOLUTE ONE MATTERS MORE. 50 records is a
+chain, not a person, and 50 out of 8,000 passes any sane fraction test.
+max_component_fraction is the backstop for a small Party population where
+50 would be most of it.
+
+======================================================================
+WHY IT ABORTS INSTEAD OF AUTO-FIXING
+======================================================================
+worst_hub_per_relation_in_largest_entity tells you WHICH relation did the
+chaining, and the right response depends entirely on which one it is:
+
+  Party_Has_Birthdate -> 180     One birthdate, 180 "identical people".
+                                 A bug in your matching. Lower
+                                 pii_low_connections_limit, or drop
+                                 birthdate_weight below what threshold
+                                 needs.
+
+  Party_Has_Device -> 40         Forty accounts, one device. THIS IS NOT
+                                 A BUG. It is a fraud ring and it is the
+                                 thing you built the graph to find.
+
+Same shape, opposite response. No automatic rule can tell them apart, so
+the query stops and shows you the relation. LOOK AT IT BEFORE TIGHTENING
+ANYTHING.
+
+If it fails: fix upstream, then reset_identity, then redo match_parties.
+Do not export identity features from a build that failed this gate.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY assert_resolved_entity(
+    UINT  cutoff_event_seq,
+    INT   max_member_count = 50,
+    FLOAT max_component_fraction = 0.05,
+    INT   top_k = 20
+) FOR GRAPH TF_GNN {
+
+  TYPEDEF TUPLE<INT reid, INT members> EntitySize;
+
+  SumAccum<INT>    @giant_members;
+  MaxAccum<STRING> @rel;
+
+  MapAccum<INT, SumAccum<INT>> @@members_by_reid;
+  MapAccum<INT, SumAccum<INT>> @@size_histogram;
+  HeapAccum<EntitySize>(top_k, members DESC) @@largest_entities;
+
+  MapAccum<STRING, MaxAccum<INT>> @@worst_hub_per_relation;
+  MapAccum<STRING, SumAccum<INT>> @@pii_values_per_relation;
+
+  SumAccum<INT> @@parties_resolved, @@parties_unresolved;
+  SumAccum<INT> @@entities, @@singletons;
+
+  SetAccum<STRING> @@edge_type_set;
+
+  /* ==================================================================
+     THE MATCH SURFACE. EIGHT ENTRIES. MUST BE BYTE-IDENTICAL IN ALL FIVE
+     FILES THAT CARRY IT: match_parties, measure_pii_degrees,
+     stamp_same_as_provenance, resolved_entity_stats,
+     assert_resolved_entity.
+
+     These are STRING LITERALS resolved at runtime. A name that does not
+     match an installed edge type never fires: no error, no match, no
+     score contribution. Reconcile against `ls` in gsql, not against any
+     file.
+
+     WHAT WAS REMOVED FROM THE OLD TWELVE, AND WHY THE TWO REASONS DIFFER:
+
+       Party_Has_Tax_Id_Number   DELETED FROM THE SCHEMA. No tax id data.
+                                 A phantom type.
+
+       Party_Has_Std_City        THESE THREE EXIST AND ARE POPULATED.
+       Party_Has_Std_Postcode    They are GEOGRAPHY, not identity
+       Party_Has_Std_State       evidence, and they are excluded on
+                                 purpose.
+
+     The second reason is the dangerous one. Those three used to name
+     types that did not exist. They exist now, so leaving them in this
+     list means the query INSTALLS AND RUNS and quietly treats "same
+     city" as evidence that two records are the same person, at roughly a
+     hundred parties per city. Any type whose degree exceeds
+     pii_low_connections_limit is excluded by the cap anyway, so the
+     branch would be dead code carrying a weight that looks tunable.
+
+     PAYOFF FOR EXCLUDING THEM: outdegree(@@edge_type_set) on a City
+     returns 0, so no City, Zipcode or State vertex can ever become a
+     match candidate. The kit's untyped-outdegree bug, where merchant
+     locations were counted as if they were Parties, is UNREACHABLE here
+     rather than merely avoided.
+     ================================================================== */
+  @@edge_type_set = (
+    "Party_Has_Birthdate",
+    "Party_Has_Street_Address",
+    "Party_Has_Identity_Document",
+    "Party_Has_Device",
+    "Party_Has_IP",
+    "Party_Has_Email_Address_Hash",
+    "Party_Has_Name_Hash",
+    "Party_Has_Phone_Hash"
+  );
+
+  /* ---- entity sizes under the cutoff ---- */
+  scoped = SELECT p FROM Party:p
+           WHERE p.first_seen_event_seq > 0
+             AND p.first_seen_event_seq < cutoff_event_seq
+           POST-ACCUM
+             IF p.re_id == -1 THEN
+                 @@parties_unresolved += 1
+             ELSE
+                 @@parties_resolved += 1,
+                 @@members_by_reid += (p.re_id -> 1)
+             END;
+
+  INT giant_reid = -1;
+  INT giant_size = 0;
+  FOREACH (rid, sz) IN @@members_by_reid DO
+      @@entities += 1;
+      @@size_histogram += (sz -> 1);
+      @@largest_entities += EntitySize(rid, sz);
+      IF sz == 1 THEN @@singletons += 1; END;
+      IF sz > giant_size THEN
+          giant_size = sz;
+          giant_reid = rid;
+      END;
+  END;
+
+  /* ---- what chained the largest entity together ---- */
+  giant = SELECT p FROM Party:p
+          WHERE p.re_id == giant_reid
+            AND p.first_seen_event_seq > 0
+            AND p.first_seen_event_seq < cutoff_event_seq;
+
+  hubs = SELECT v
+         FROM giant:p -(@@edge_type_set:e)- :v
+         WHERE e.edge_event_seq > 0 AND e.edge_event_seq < cutoff_event_seq
+         ACCUM v.@giant_members += 1, v.@rel += e.type;
+
+  agg = SELECT v FROM hubs:v
+        POST-ACCUM
+          @@worst_hub_per_relation  += (v.@rel -> v.@giant_members),
+          @@pii_values_per_relation += (v.@rel -> 1);
+
+  DOUBLE fraction = 0;
+  IF @@parties_resolved > 0 THEN
+      fraction = (1.0 * giant_size) / @@parties_resolved;
+  END;
+
+  BOOL fail_absolute = (giant_size > max_member_count);
+  BOOL fail_fraction = (fraction > max_component_fraction);
+
+  /* ABORT if either is TRUE. Do not run resolved_entity_stats, and do
+     not export identity features from this build. Fix upstream: drop the
+     weight on the hub relation below, lower pii_low_connections_limit,
+     or raise threshold. Then reset_identity and redo match_parties. */
+  PRINT fail_absolute AS ABORT_largest_entity_over_max_member_count,
+        fail_fraction AS ABORT_largest_entity_over_max_fraction,
+        giant_size    AS largest_entity_member_count,
+        giant_reid    AS largest_entity_reid,
+        fraction      AS largest_entity_fraction,
+        max_member_count AS max_member_count_used,
+        max_component_fraction AS max_component_fraction_used;
+
+  PRINT @@parties_resolved   AS parties_resolved,
+        @@parties_unresolved AS parties_with_no_re_id,
+        @@entities           AS resolved_entity_count,
+        @@singletons         AS singleton_entities,
+        cutoff_event_seq     AS cutoff_used;
+
+  /* READ THIS BEFORE CHANGING ANY PARAMETER. See the header: a big
+     number on Party_Has_Device is a fraud ring, not a bug. */
+  PRINT @@worst_hub_per_relation  AS worst_hub_per_relation_in_largest_entity,
+        @@pii_values_per_relation AS distinct_pii_values_per_relation_in_largest_entity;
+
+  PRINT @@size_histogram    AS entity_size_histogram,
+        @@largest_entities  AS largest_entities;
+}

@@ -1,0 +1,216 @@
+/*
+======================================================================
+projection_weight_histogram — READ-ONLY. Run AFTER the projections exist.
+======================================================================
+WHY THIS QUERY EXISTS
+
+projection_density_check answers "should I build the projection at all",
+and it must run BEFORE the builders because it reads
+Has_Interaction_With_Merchant. This query answers the next question --
+"the projection is built and it saturated, what threshold rescues it" --
+and it must run AFTER, because it reads Card_Card and Merchant_Merchant.
+
+On the loaded data the answer to the first question was ignored and the
+projection was built anyway:
+
+    card_card_saturation_hint            3.46   (>0.3 = investigate)
+    card_card_edges_inserted       94,847,703   of 103.1M possible = 92%
+    wcc_card component_count                1   all 14,363 cards
+    Card.c_size                        14,363   a constant on every row
+
+======================================================================
+THE TWO THRESHOLDS ARE NOT THE SAME KNOB
+======================================================================
+    min_edge_weight        card_card_with_weights. Decides what is STORED.
+                           Changing it means rebuilding the projection.
+    min_weight             wcc_*, pagerank_*, louvain_*, kcore_*. Decides
+                           what is TRAVERSED. Changing it means re-running
+                           the readers only.
+
+So the cheap experiment is to leave the 94.8M edges alone and sweep
+min_weight. This query prices that sweep in one pass instead of one pass
+per candidate value.
+
+======================================================================
+WHY A THRESHOLD SHOULD WORK AT ALL, FROM THE LOADED NUMBERS
+======================================================================
+358,661 interaction edges over 14,363 cards is ~25 merchants per card,
+drawn from 639 merchants. Two cards therefore share
+
+    25 * 25 / 639  ~=  1
+
+merchant BY CHANCE. Card_Card.weight counts shared merchants, so
+min_edge_weight = 1 admits essentially every pair that coincides once --
+the projection is measuring coincidence, not co-location. If the weight
+distribution is roughly Poisson(1), then P(w >= 4) ~= 1.9% and
+P(w >= 6) ~= 0.06%, so min_weight in the 4-6 range should cut the edge set
+by one to three orders of magnitude.
+
+THAT IS A PREDICTION, NOT A RESULT. surviving_edges_by_threshold is the
+measurement. Set min_weight from it.
+
+======================================================================
+READ vertices_with_degree_by_threshold TOO, NOT JUST THE EDGE COUNT
+======================================================================
+A threshold that fixes saturation by isolating most cards has not fixed
+anything: wcc_card writes c_id and c_size ONLY for cards with
+cc_degree > 0, so every isolated card exports as NaN rather than joining a
+component. The threshold you want cuts edges hard while keeping most
+cards connected to something. Those two columns are the trade-off, side by
+side.
+
+Bands are explicit rather than computed, for the same reason
+measure_pii_degrees writes its bands out: a float-to-int cast behaves
+differently across versions.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+/* probe_e DEFAULTS TO structure.min_weight's VALUE AND THE PIPELINE PASSES THE
+   CONFIGURED ONE. The probes used to be five fixed thresholds, which answered
+   "what would happen at 2, 4, 6, 10 or 20" and NOT "what is happening at the
+   threshold this run actually uses". Those coincide only while min_weight is
+   one of the five. Set it to 7 and the two columns a reader is told to read
+   together -- surviving edges and attachment -- have no row for the threshold
+   in force, so the stale-tuning check had nothing to score. */
+CREATE OR REPLACE QUERY projection_weight_histogram(
+    INT probe_a = 2,
+    INT probe_b = 4,
+    INT probe_c = 6,
+    INT probe_d = 20,
+    INT probe_e = 10
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  /* per-vertex degree under each candidate threshold */
+  SumAccum<INT> @da, @db, @dc, @dd, @de;
+
+  MapAccum<INT, SumAccum<INT>> @@cc_bands, @@mm_bands;
+  SumAccum<DOUBLE> @@cc_edges, @@mm_edges;
+  MaxAccum<INT>    @@cc_max_weight, @@mm_max_weight;
+  MinAccum<INT>    @@cc_min_weight, @@mm_min_weight;
+  AvgAccum         @@cc_avg_weight, @@mm_avg_weight;
+
+  /* DOUBLE, not INT: 94.8M is fine but a denser projection on a bigger
+     card population is not, and an overflowed counter reads as a small
+     number, which is the wrong direction to be wrong in. */
+  MapAccum<INT, SumAccum<DOUBLE>> @@cc_surviving, @@mm_surviving;
+  MapAccum<INT, SumAccum<INT>>    @@cc_connected, @@mm_connected;
+
+  SumAccum<INT> @@cards_seen, @@merchants_seen;
+
+  /* ---------- Card_Card ----------
+     getvid(s) < getvid(t) visits each undirected edge exactly once; without
+     it every count below is doubled. */
+  cc = SELECT s
+       FROM Card:s -(Card_Card:e)- Card:t
+       WHERE getvid(s) < getvid(t)
+       ACCUM
+         INT w = e.weight,
+         @@cc_edges += 1,
+         @@cc_max_weight += w,
+         @@cc_min_weight += w,
+         @@cc_avg_weight += w,
+
+         INT band = 9,
+         IF w == 1 THEN band = 1
+         ELSE IF w == 2 THEN band = 2
+         ELSE IF w == 3 THEN band = 3
+         ELSE IF w <= 5 THEN band = 4
+         ELSE IF w <= 10 THEN band = 5
+         ELSE IF w <= 20 THEN band = 6
+         ELSE IF w <= 50 THEN band = 7
+         ELSE IF w <= 100 THEN band = 8
+         END,
+         @@cc_bands += (band -> 1),
+
+         IF w >= probe_a THEN
+             @@cc_surviving += (probe_a -> 1), s.@da += 1, t.@da += 1 END,
+         IF w >= probe_b THEN
+             @@cc_surviving += (probe_b -> 1), s.@db += 1, t.@db += 1 END,
+         IF w >= probe_c THEN
+             @@cc_surviving += (probe_c -> 1), s.@dc += 1, t.@dc += 1 END,
+         IF w >= probe_d THEN
+             @@cc_surviving += (probe_d -> 1), s.@dd += 1, t.@dd += 1 END,
+         IF w >= probe_e THEN
+             @@cc_surviving += (probe_e -> 1), s.@de += 1, t.@de += 1 END;
+
+  card_degrees = SELECT c FROM Card:c WHERE c.seen == TRUE
+      POST-ACCUM
+        @@cards_seen += 1,
+        IF c.@da > 0 THEN @@cc_connected += (probe_a -> 1) END,
+        IF c.@db > 0 THEN @@cc_connected += (probe_b -> 1) END,
+        IF c.@dc > 0 THEN @@cc_connected += (probe_c -> 1) END,
+        IF c.@dd > 0 THEN @@cc_connected += (probe_d -> 1) END,
+        IF c.@de > 0 THEN @@cc_connected += (probe_e -> 1) END;
+
+  /* ---------- Merchant_Merchant ---------- */
+  mm = SELECT s
+       FROM Merchant:s -(Merchant_Merchant:e)- Merchant:t
+       WHERE getvid(s) < getvid(t)
+       ACCUM
+         INT w = e.weight,
+         @@mm_edges += 1,
+         @@mm_max_weight += w,
+         @@mm_min_weight += w,
+         @@mm_avg_weight += w,
+
+         INT band = 9,
+         IF w == 1 THEN band = 1
+         ELSE IF w == 2 THEN band = 2
+         ELSE IF w == 3 THEN band = 3
+         ELSE IF w <= 5 THEN band = 4
+         ELSE IF w <= 10 THEN band = 5
+         ELSE IF w <= 20 THEN band = 6
+         ELSE IF w <= 50 THEN band = 7
+         ELSE IF w <= 100 THEN band = 8
+         END,
+         @@mm_bands += (band -> 1),
+
+         IF w >= probe_a THEN
+             @@mm_surviving += (probe_a -> 1), s.@da += 1, t.@da += 1 END,
+         IF w >= probe_b THEN
+             @@mm_surviving += (probe_b -> 1), s.@db += 1, t.@db += 1 END,
+         IF w >= probe_c THEN
+             @@mm_surviving += (probe_c -> 1), s.@dc += 1, t.@dc += 1 END,
+         IF w >= probe_d THEN
+             @@mm_surviving += (probe_d -> 1), s.@dd += 1, t.@dd += 1 END,
+         IF w >= probe_e THEN
+             @@mm_surviving += (probe_e -> 1), s.@de += 1, t.@de += 1 END;
+
+  merchant_degrees = SELECT m FROM Merchant:m WHERE m.seen == TRUE
+      POST-ACCUM
+        @@merchants_seen += 1,
+        IF m.@da > 0 THEN @@mm_connected += (probe_a -> 1) END,
+        IF m.@db > 0 THEN @@mm_connected += (probe_b -> 1) END,
+        IF m.@dc > 0 THEN @@mm_connected += (probe_c -> 1) END,
+        IF m.@dd > 0 THEN @@mm_connected += (probe_d -> 1) END,
+        IF m.@de > 0 THEN @@mm_connected += (probe_e -> 1) END;
+
+  PRINT @@cc_edges       AS card_card_edges,
+        @@cc_min_weight  AS card_card_min_weight,
+        @@cc_max_weight  AS card_card_max_weight,
+        @@cc_avg_weight  AS card_card_avg_weight,
+        @@cards_seen     AS cards_seen;
+
+  PRINT @@mm_edges       AS merchant_merchant_edges,
+        @@mm_min_weight  AS merchant_merchant_min_weight,
+        @@mm_max_weight  AS merchant_merchant_max_weight,
+        @@mm_avg_weight  AS merchant_merchant_avg_weight,
+        @@merchants_seen AS merchants_seen;
+
+  /* bands: 1=w1 2=w2 3=w3 4=4-5 5=6-10 6=11-20 7=21-50 8=51-100 9=over-100.
+     A distribution piled on band 1 is the coincidence case described in the
+     header, and it is the one a threshold fixes. */
+  PRINT @@cc_bands AS card_card_weight_bands,
+        @@mm_bands AS merchant_merchant_weight_bands;
+
+  /* THE TWO COLUMNS TO READ TOGETHER. Pick the threshold that cuts
+     surviving_edges hard while keeping vertices_with_degree close to
+     *_seen: a threshold that isolates most cards leaves them exporting
+     c_size as NaN, which is not an improvement over a constant. */
+  PRINT @@cc_surviving  AS card_card_surviving_edges_by_threshold,
+        @@cc_connected  AS cards_with_degree_by_threshold,
+        @@mm_surviving  AS merchant_merchant_surviving_edges_by_threshold,
+        @@mm_connected  AS merchants_with_degree_by_threshold;
+}

@@ -1,0 +1,87 @@
+/*
+======================================================================
+card_transaction_stats
+  replaces card_transactions_stats, card_has_frequent_transactions,
+           card_has_large_total_amount, card_with_single_large_transaction
+======================================================================
+Four upstream queries, all PRINT-only, all uncut. One query, five stored
+attributes on Card, cutoff-guarded.
+
+WHAT CHANGED AND WHY
+
+1. It writes. The upstream four returned result sets to an Insights
+   panel and stored nothing, so as features they were unreachable.
+
+2. cutoff_event_seq, strict <. The upstream versions took
+   min_createTime / max_createTime DATETIME parameters defaulting to
+   things like 2019-01-06 and 2024-01-01, which is a hard-coded window
+   with no relationship to any split boundary. Wrong axis and wrong
+   values. event_seq is the axis; the build's cutoff is the value.
+
+3. Magnitudes, not booleans. card_has_frequent_transactions returned
+   cards with HAVING s.@count > freq (default 3000);
+   card_has_large_total_amount used HAVING s.@totalAmount > m (default
+   200000); card_with_single_large_transaction used amount >= m (default
+   10000). All three thresholds are now implicit in txn_count,
+   total_amount and max_txn_amount, and XGBoost picks its own splits.
+
+4. A card with no history under this cutoff keeps every -1 sentinel and
+   exports as NaN. Not 0. r2: "a zero-filled unseen entity is a
+   calendar proxy, because 'unseen' correlates with 'later in time',
+   and the model will learn it."
+
+Note this uses Card_Send_Transaction, the RAW transaction edge, not
+Has_Interaction_With_Merchant. That is correct here and it is the one
+place in the pipeline where reading the raw edge is allowed: this is a
+per-card aggregate over transactions, not a projection, so there is
+nothing for the interaction edge to guard. The cutoff predicate below
+is doing the work directly, which is why it must not be forgotten.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY card_transaction_stats(
+    STRING build_id,
+    UINT   cutoff_event_seq
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  SumAccum<INT>    @cnt;
+  SumAccum<DOUBLE> @sum;
+  MaxAccum<DOUBLE> @max;
+  MinAccum<DOUBLE> @min;
+  SumAccum<INT>    @@with_history, @@without_history;
+  SumAccum<INT>    @@txns_counted;
+
+  agg = SELECT c
+        FROM Card:c -(Card_Send_Transaction>:e)- Payment_Transaction:t
+        WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+        ACCUM c.@cnt += 1,
+              c.@sum += t.amount,
+              c.@max += t.amount,
+              c.@min += t.amount,
+              @@txns_counted += 1;
+
+  w = SELECT c FROM Card:c
+      POST-ACCUM
+        c.build_id = build_id,
+        IF c.@cnt > 0 THEN
+            c.txn_count      = c.@cnt,
+            c.total_amount   = c.@sum,
+            c.max_txn_amount = c.@max,
+            c.min_txn_amount = c.@min,
+            c.avg_txn_amount = c.@sum / c.@cnt,
+            @@with_history += 1
+        ELSE
+            @@without_history += 1
+        END;
+
+  /* txns_counted must be STRICTLY BELOW the total transaction count on
+     any non-final cutoff. Same audit as build_interaction_edges.
+     Equality means the cutoff did not bind. */
+  PRINT @@txns_counted     AS transactions_under_cutoff,
+        @@with_history     AS cards_with_history,
+        @@without_history  AS cards_left_at_sentinel,
+        cutoff_event_seq   AS cutoff_used,
+        build_id           AS build_id;
+}

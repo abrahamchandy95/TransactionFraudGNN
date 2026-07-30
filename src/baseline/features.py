@@ -1,0 +1,384 @@
+"""Build the model matrix for one ablation arm.
+
+TWO CHANGES THAT MATTER
+-----------------------
+
+1. NaN IS PASSED THROUGH. The previous version raised on any non-finite value
+   in the graph block. Under schema r3 that rejects every correct export: an
+   entity this build did not see has no history under the cutoff, so its
+   numbers are unknown and arrive as NaN by design. XGBoost learns a default
+   direction per split from the training data, which is the honest handling of
+   "not computed". Filling with 0 would make unseen a value, and unseen
+   correlates with appearing later in time.
+
+2. TARGET ENCODING IS FORWARD-CHAINING, NOT SHUFFLED K-FOLD. The previous
+   version used ``StratifiedKFold(shuffle=True)``, which is symmetric: fold 1's
+   encoding could be fitted using fold 5's labels. On a temporal problem that
+   is anti-causal, and DECISIONS_LEAK_CONTROL D2 names it::
+
+       the fitting set is the *fold's* training window, not the whole training
+       split, or the encoding leaks across folds within training.
+
+   Training rows are therefore ordered by ``event_seq`` and cut into contiguous
+   blocks; block k is encoded from blocks 0..k-1 only. Block 0 has no history
+   and gets NaN, which is the truth: at the start of the window there is
+   nothing to encode from. Raise ``n_folds`` to shrink that share.
+
+VAL AND TEST ARE ENCODED FROM TRAINING LABELS ONLY
+--------------------------------------------------
+This is arm B, strict labels, and it is a deliberate choice rather than the
+only possible one. Fitting the test encoding on train+val would use
+validation-period labels in test features, and because hyperparameters are
+tuned on validation, that couples the test estimate to the tuning --
+DECISIONS_LEAK_CONTROL D0's model-selection coupling. An operational-label arm
+is legitimate but is a separate result and must not be merged with this one.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import SupportsFloat, SupportsInt, TypedDict, cast
+
+import numpy as np
+import pandas as pd
+from pydantic import TypeAdapter
+
+from baseline.types import PARTS, Partitions, Variant
+from common.config import load_config
+from tfgnn.features_meta import FACT_FEATURES, LABEL, variant_columns
+
+
+class TargetEncodingPlan(TypedDict):
+    columns: list[str]
+    smoothing: float
+    n_folds: int
+
+
+class FeaturePlan(TypedDict):
+    amount: bool
+    is_online: bool
+    time_components: list[str]
+    onehot: list[str]
+    target_encode: TargetEncodingPlan
+
+
+@dataclass
+class FeatureDataset:
+    X: Partitions[pd.DataFrame]
+    y: Partitions[pd.Series]
+    feature_names: list[str]
+    # Columns removed because they carry no information on the TRAINING rows.
+    # Reported per arm so the feature count in the write-up is the count the
+    # model actually saw.
+    dropped_columns: dict[str, list[str]] = field(
+        default_factory=lambda: {"all_null": [], "constant": []}
+    )
+
+
+_FEATURE_PLAN_ADAPTER = TypeAdapter(FeaturePlan)
+TARGET = LABEL
+
+
+def load_feature_plan(path: str | Path = "config.yaml") -> FeaturePlan:
+    return load_config("features", _FEATURE_PLAN_ADAPTER, path)
+
+
+def _mean(series: pd.Series) -> float:
+    return float(cast(SupportsFloat, series.mean()))
+
+
+def _sanitize(name: object) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z]+", "_", str(name)).strip("_")
+    return cleaned or "blank"
+
+
+def _time_block(frame: pd.DataFrame, components: list[str]) -> pd.DataFrame:
+    stamps = pd.to_datetime(frame["unix_time"], unit="s", utc=True)
+    output: dict[str, pd.Series] = {}
+    for component in components:
+        if component == "dayofweek":
+            values = stamps.dt.dayofweek
+        else:
+            values = cast(pd.Series, getattr(stamps.dt, component))
+        output[f"t_{component}"] = values.astype("int16")
+    return pd.DataFrame(output, index=frame.index)
+
+
+def _onehot_block(
+    frame: pd.DataFrame, column: str, template: pd.Index | None
+) -> pd.DataFrame:
+    values = frame[column].fillna("").astype(str)
+    block = pd.get_dummies(values, prefix=column, prefix_sep="=", dtype="int8")
+    block.columns = pd.Index(
+        [f"{column}={_sanitize(name.split('=', 1)[-1])}" for name in block.columns]
+    )
+    if template is not None:
+        block = block.reindex(columns=template, fill_value=0)
+    return block
+
+
+def _te_map(
+    frame: pd.DataFrame, column: str, smoothing: float, prior: float
+) -> pd.Series:
+    aggregate = frame.groupby(column, dropna=False)[TARGET].agg(["sum", "count"])
+    return (aggregate["sum"] + smoothing * prior) / (aggregate["count"] + smoothing)
+
+
+def _encode(values: pd.Series, mapping: pd.Series, default: float) -> pd.Series:
+    return values.map(mapping).astype("float64").fillna(default)
+
+
+def _forward_chaining_encode(
+    train: pd.DataFrame,
+    column: str,
+    smoothing: float,
+    n_folds: int,
+) -> pd.Series:
+    """Encode training rows from their own past only.
+
+    Rows are ordered by event_seq and cut into ``n_folds`` contiguous blocks.
+    Block k is encoded from blocks 0..k-1; block 0 has no history and stays
+    NaN. Positional, not label-based, so it is safe on any index.
+    """
+    if "event_seq" not in train.columns:
+        raise ValueError(
+            "forward-chaining target encoding needs event_seq, which is the "
+            "authoritative ordering. Without it the encoding cannot be causal."
+        )
+    order = np.argsort(train["event_seq"].to_numpy(dtype="int64"), kind="stable")
+    encoded = np.full(len(train), np.nan, dtype="float64")
+    blocks = np.array_split(order, max(2, n_folds))
+
+    seen: list[np.ndarray] = []
+    for block in blocks:
+        if seen:
+            history = train.iloc[np.concatenate(seen)]
+            prior = _mean(history[TARGET])
+            mapping = _te_map(history, column, smoothing, prior)
+            values = train[column].iloc[block]
+            encoded[block] = _encode(values, mapping, prior).to_numpy(dtype="float64")
+        seen.append(block)
+
+    unencoded = int(np.isnan(encoded).sum())
+    if unencoded:
+        print(
+            f"    te_{column}: {unencoded:,} of {len(train):,} training rows "
+            f"({100.0 * unencoded / len(train):.1f}%) are in the first block and "
+            "have no history to encode from; they stay NaN. Raise "
+            "features.target_encode.n_folds to shrink that share."
+        )
+    return pd.Series(encoded, index=train.index)
+
+
+def _target_encode(
+    frames: Partitions[pd.DataFrame], plan: TargetEncodingPlan
+) -> tuple[Partitions[pd.DataFrame], list[str]]:
+    train = frames.train
+    blocks = Partitions(
+        train=pd.DataFrame(index=frames.train.index),
+        val=pd.DataFrame(index=frames.val.index),
+        test=pd.DataFrame(index=frames.test.index),
+    )
+    names: list[str] = []
+
+    for column in plan["columns"]:
+        name = f"te_{column}"
+        names.append(name)
+
+        blocks.train[name] = _forward_chaining_encode(
+            train, column, plan["smoothing"], plan["n_folds"]
+        )
+
+        # Val and test both encode from the full training window and nothing
+        # later. See the module note on model-selection coupling.
+        prior = _mean(train[TARGET])
+        mapping = _te_map(train, column, plan["smoothing"], prior)
+        blocks.val[name] = _encode(frames.val[column], mapping, prior)
+        blocks.test[name] = _encode(frames.test[column], mapping, prior)
+
+    return blocks, names
+
+
+def _drop_uninformative(
+    X: Partitions[pd.DataFrame],
+    names: list[str],
+    variant: Variant,
+) -> tuple[Partitions[pd.DataFrame], list[str], dict[str, list[str]]]:
+    """Remove columns that carry no information on the TRAINING rows.
+
+    WHY THIS IS NOT JUST A MEMORY SAVING
+    ------------------------------------
+    wcc_card's header, on a saturated projection: "A constant feature is not a
+    weak feature, it is a column of noise that absorbs regularisation budget."
+    On the loaded data the card projection does saturate, so c_size is one
+    number for every card and the whole Community family is one number for
+    every transaction. Those columns cannot inform a split; they can only
+    dilute the importance table and the regularisation.
+
+    THE DECISION IS FITTED ON TRAIN ONLY
+    ------------------------------------
+    A column set derived from the whole matrix is a quantity fitted over data
+    containing the scored rows -- leak rule 3, and the same argument that puts
+    every cutoff in the GSQL. So the constancy test reads the training
+    partition, and the resulting column set is APPLIED to val and test
+    unchanged. A column that is constant in train and varies in test is
+    dropped, correctly: the model could never have learned anything from it.
+
+    min == max RATHER THAN nunique()
+    -------------------------------
+    nunique() hashes every value in every column; on 24.4M rows across ~58
+    columns that is the slowest thing in this module. Every column here is
+    numeric by construction, so `count == 0` is all-NaN and `min == max` is
+    constant, and both come from one cheap aggregate.
+    """
+    train = X.train
+    if train.empty:
+        return X, names, {"all_null": [], "constant": []}
+
+    counts = train.count()
+    minima = train.min(numeric_only=False)
+    maxima = train.max(numeric_only=False)
+
+    all_null: list[str] = []
+    constant: list[str] = []
+    for name in names:
+        if int(cast(SupportsInt, counts[name])) == 0:
+            all_null.append(name)
+        elif bool(minima[name] == maxima[name]):
+            constant.append(name)
+
+    dropped = {"all_null": all_null, "constant": constant}
+    remove = set(all_null) | set(constant)
+    if not remove:
+        return X, names, dropped
+
+    kept = [name for name in names if name not in remove]
+    if not kept:
+        raise ValueError(
+            f"variant {variant!r} has no informative features left: every one "
+            "of its columns is constant or all-NaN on the training rows."
+        )
+
+    print(
+        f"  [{variant}] dropping {len(remove)} uninformative columns, "
+        f"{len(kept)} remain:"
+    )
+    if all_null:
+        print(
+            f"    all-NaN on train ({len(all_null)}): {', '.join(all_null)}\n"
+            "      the producing query did not run, or the entity was never seen"
+        )
+    if constant:
+        print(
+            f"    constant on train ({len(constant)}): {', '.join(constant)}\n"
+            "      one value for every training row, so no split can use it"
+        )
+
+    reduced = Partitions(
+        train=X.train.loc[:, kept],
+        val=X.val.loc[:, kept],
+        test=X.test.loc[:, kept],
+    )
+    return reduced, kept, dropped
+
+
+def build_features(
+    splits: Partitions[pd.DataFrame],
+    plan: FeaturePlan,
+    variant: Variant,
+    seed: int,
+) -> FeatureDataset:
+    del seed  # the encoding is deterministic in event_seq order, not sampled
+    frames = Partitions(
+        train=splits.train.reset_index(drop=True),
+        val=splits.val.reset_index(drop=True),
+        test=splits.test.reset_index(drop=True),
+    )
+    blocks: Partitions[list[pd.DataFrame]] = Partitions(train=[], val=[], test=[])
+    names: list[str] = []
+
+    if plan["amount"]:
+        for part in PARTS:
+            blocks[part].append(frames[part][["amount"]].astype("float32"))
+        names.append("amount")
+
+    if plan["is_online"]:
+        for part in PARTS:
+            blocks[part].append(
+                frames[part][["is_online"]].astype("float32")
+            )
+        names.append("is_online")
+
+    if plan["time_components"]:
+        for part in PARTS:
+            blocks[part].append(_time_block(frames[part], plan["time_components"]))
+        names.extend(f"t_{component}" for component in plan["time_components"])
+
+    for column in plan["onehot"]:
+        train_block = _onehot_block(frames.train, column, None)
+        blocks.train.append(train_block)
+        names.extend(train_block.columns.tolist())
+        blocks.val.append(_onehot_block(frames.val, column, train_block.columns))
+        blocks.test.append(_onehot_block(frames.test, column, train_block.columns))
+
+    te_blocks, te_names = _target_encode(frames, plan["target_encode"])
+    for part in PARTS:
+        blocks[part].append(te_blocks[part])
+    names.extend(te_names)
+
+    # Everything the arm adds beyond the fact-table attributes handled above.
+    dimension_columns = [
+        column
+        for column in variant_columns(variant)
+        if column not in set(FACT_FEATURES)
+    ]
+    if dimension_columns:
+        missing = sorted(set(dimension_columns) - set(frames.train.columns))
+        if missing:
+            raise ValueError(
+                f"variant {variant!r} needs columns absent from the matrix: "
+                f"{missing}. Re-run the assembly, or check that the producing "
+                "queries were enabled."
+            )
+        for part in PARTS:
+            block = frames[part][dimension_columns].astype("float32")
+            values = block.to_numpy(copy=False)
+            finite = np.isfinite(values)
+            # NaN is expected and passed through. inf and accumulator-default
+            # magnitudes are not: both are silent and time-correlated.
+            if bool((~finite & ~np.isnan(values)).any()):
+                raise ValueError(f"{part} dimension block contains +/-inf")
+            if bool((np.abs(np.where(finite, values, 0.0)) > 1.0e30).any()):
+                raise ValueError(
+                    f"{part} dimension block contains accumulator-default-sized "
+                    "values (>1e30)"
+                )
+            blocks[part].append(block)
+        names.extend(dimension_columns)
+
+    X = Partitions(
+        train=pd.concat(blocks.train, axis=1).reindex(columns=names),
+        val=pd.concat(blocks.val, axis=1).reindex(columns=names),
+        test=pd.concat(blocks.test, axis=1).reindex(columns=names),
+    )
+    y = Partitions(
+        train=frames.train[TARGET].astype("int8"),
+        val=frames.val[TARGET].astype("int8"),
+        test=frames.test[TARGET].astype("int8"),
+    )
+
+    nulls = X.train.isna().mean()
+    populated = nulls[(nulls > 0.0) & (nulls < 1.0)].sort_values(ascending=False)
+    if len(populated):
+        print(f"  [{variant}] training-set null fractions (passed to XGBoost as NaN):")
+        for name, fraction in populated.head(6).items():
+            print(f"    {str(name):<40s} {float(cast(SupportsFloat, fraction)):.4f}")
+
+    # Rebound rather than reassigned: pyright treats an all-caps name as a
+    # constant, and X is the conventional name for a design matrix.
+    reduced, kept, dropped = _drop_uninformative(X, names, variant)
+    return FeatureDataset(
+        X=reduced, y=y, feature_names=kept, dropped_columns=dropped
+    )

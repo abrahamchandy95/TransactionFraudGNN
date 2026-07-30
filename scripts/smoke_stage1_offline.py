@@ -1,0 +1,1142 @@
+#!/usr/bin/env python
+"""End-to-end Stage-1 smoke test against a synthetic TigerGraph.
+
+WHY THIS EXISTS
+---------------
+The static validator checks names and signatures. It cannot check that the
+pipeline's gate handling, the star-schema join, the -1 -> NaN sentinel rules and
+the three-arm ablation actually work, and none of that should first be exercised
+against a 27M-row Savanna instance forty minutes into a run.
+
+``FakeGraph`` answers installed-query calls with TigerGraph-shaped payloads over
+a small generated dataset that follows schema r3: dense ``event_seq`` from 1,
+signed ``split_id``, one Card and one Merchant per transaction, and dimension
+rows only for entities the build actually saw. Fraud is made mildly
+structure-correlated so the graph arm has something to find; the AUCPR numbers
+this prints are meaningless as results and are only evidence that the plumbing
+carries signal at all.
+
+Run it after any change to the pipeline, the export, the assembly or the
+contract:
+
+    python scripts/smoke_stage1_offline.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from tfgnn.features_meta import (  # noqa: E402
+    CARD_DIM_COLUMNS,
+    CATEGORY_DIM_COLUMNS,
+    COMMUNITY_DIM_COLUMNS,
+    MERCHANT_DIM_COLUMNS,
+    RESOLVED_ENTITY_DIM_COLUMNS,
+)
+
+TRANSACTIONS = 6000
+CARDS = 220
+MERCHANTS = 40
+CATEGORIES = 7
+# 1, not 9: this reproduces the saturation the live run actually hit --
+# wcc_card returned ONE component holding all cards, so c_size is a constant and
+# every transaction joins the same community aggregate row. That makes the
+# constant-column drop in baseline.features a tested path rather than a claim.
+COMMUNITIES = 1
+ENTITIES = 60
+
+
+def _assert_entity_binning(export_root: Path, bins: int) -> None:
+    """Prove the transform destroys the entity fingerprint, per dimension.
+
+    The live measurement that started this: card_avg_txn_amount took 14,363
+    distinct values over 14,363 cards, so one continuous column was a primary
+    key for the card dimension and XGBoost could isolate any single card. The
+    check here is that property, at smoke scale: after rank+bin, no per-entity
+    column may have as many distinct values as the table has rows.
+    """
+    import pandas as pd
+
+    from tfgnn.entity_scale import ENTITY_FEATURE_COLUMNS, rank_bin_table
+    from tfgnn.tigergraph import assemble as assemble_module
+
+    for build in assemble_module.discover_builds(export_root):
+        dims = assemble_module.load_dimensions(build, entity_rank_bins=0)
+        for table, frame in (
+            ("card", dims.card),
+            ("merchant", dims.merchant),
+            ("card_community", dims.card_community),
+        ):
+            columns = [c for c in frame.columns if c in ENTITY_FEATURE_COLUMNS]
+            if not columns or len(frame) <= bins:
+                continue
+            binned, reports = rank_bin_table(frame, bins, table=table)
+            for item in reports:
+                if item.fingerprints:
+                    raise AssertionError(
+                        f"{build.build_id}/{table}.{item.column} still keys its "
+                        f"dimension after binning: {item.distinct_after} distinct "
+                        f"over {item.rows} rows. The fingerprint survived."
+                    )
+            for column in columns:
+                values = pd.to_numeric(binned[column], errors="coerce").dropna()
+                if len(values) and (values.min() < 0 or values.max() > bins - 1):
+                    raise AssertionError(
+                        f"{build.build_id}/{table}.{column} left bin range "
+                        f"[0, {bins - 1}]: [{values.min()}, {values.max()}]"
+                    )
+
+
+def _assert_inductive_reach(tmp_root: Path) -> None:
+    """inductive_reach against a matrix with KNOWN churn.
+
+    The end-to-end smoke matrix has no churn -- every card and merchant appears
+    in every split -- so it can only ever exercise the all-zero answer. A
+    counter that is structurally always zero reads as a passing check, which is
+    a failure this repo already has a worked example of in pagerank_card's
+    header. So the non-zero path gets its own matrix, laid out by hand:
+
+        split 0 (train)  cards c0 c1        merchants m0
+        split 1 (val)    cards c0           merchants m0
+        split 2 (test)   cards c0 c2 c2     merchants m0 m0 m1
+
+    Test therefore holds 3 rows, of which 2 carry the unseen card c2 and 1
+    carries the unseen merchant m1, and all 3 have one or the other. Val holds
+    one fully-seen row, which is the zero case in the same assertion.
+    """
+    import pandas as pd
+
+    from tfgnn.tigergraph.assemble import inductive_reach
+
+    root = tmp_root / "inductive"
+    root.mkdir(parents=True, exist_ok=True)
+    frame = pd.DataFrame(
+        {
+            "split_id": [0, 0, 1, 2, 2, 2],
+            "card_number": ["c0", "c1", "c0", "c0", "c2", "c2"],
+            "merchant_id": ["m0", "m0", "m0", "m1", "m0", "m0"],
+        }
+    )
+    # Two parts, split across the boundary, so the measurement cannot depend on
+    # a single part holding a whole split or on the parts arriving in order.
+    frame.iloc[3:].to_parquet(root / "part-000000.parquet", index=False)
+    frame.iloc[:3].to_parquet(root / "part-000001.parquet", index=False)
+
+    report = inductive_reach(root)
+    expected = {
+        "train_cards": 2,
+        "train_merchants": 1,
+        "val": {
+            "rows": 1,
+            "unseen_card_row_share": 0.0,
+            "unseen_merchant_row_share": 0.0,
+            "unseen_either_row_share": 0.0,
+            "cards": 1,
+            "unseen_cards": 0,
+            "merchants": 1,
+            "unseen_merchants": 0,
+        },
+        "test": {
+            "rows": 3,
+            "unseen_card_row_share": round(2 / 3, 6),
+            "unseen_merchant_row_share": round(1 / 3, 6),
+            "unseen_either_row_share": 1.0,
+            "cards": 2,
+            "unseen_cards": 1,
+            "merchants": 2,
+            "unseen_merchants": 1,
+        },
+    }
+    if report != expected:
+        raise AssertionError(
+            f"inductive reach mismatch\n  expected {expected}\n  got      {report}"
+        )
+    print("  inductive reach: unseen card/merchant shares correct under churn")
+
+
+def _assert_pair_distance(matrix_dir: Path) -> None:
+    """pair_home_distance_km must round-trip from the pair export, exactly.
+
+    This is the feature the whole geography change exists for, and the join that
+    delivers it is keyed on TWO columns. A mis-keyed composite join does not
+    raise -- it quietly produces NaN, or worse, matches the wrong pair and
+    returns a plausible number. So every non-null value is recomputed from the
+    fake's own rule and compared.
+
+    The fake sets -1 (-> NaN) when card % 7 == 0 or merchant % 5 == 0, which is
+    how the left join is proved to KEEP those transaction rows rather than drop
+    them: an inner join would delete about a third of the matrix and look like a
+    smaller dataset rather than a missing feature.
+    """
+    import pandas as pd
+
+    parts = sorted(matrix_dir.glob("part-*.parquet"))
+    if not parts:
+        raise AssertionError(f"no matrix parts below {matrix_dir}")
+    frame = pd.concat(
+        [
+            pd.read_parquet(p, columns=["card_number", "merchant_id",
+                                        "pair_home_distance_km"])
+            for p in parts
+        ],
+        ignore_index=True,
+    )
+
+    card = frame["card_number"].str.removeprefix("card_").astype("int64")
+    merchant = frame["merchant_id"].str.removeprefix("mer_").astype("int64")
+    missing = (card % 7 == 0) | (merchant % 5 == 0)
+    expected = (5.0 + (card * 7 + merchant) % 4000).astype("float64")
+
+    observed = pd.to_numeric(frame["pair_home_distance_km"], errors="coerce")
+
+    # 1. Nothing the fake marked missing may carry a distance.
+    leaked = int((~observed.isna() & missing).sum())
+    if leaked:
+        raise AssertionError(
+            f"{leaked} rows carry a distance for a pair the fake marked -1. "
+            "The -1 sentinel is reaching the matrix as a real value."
+        )
+
+    # 2. Every distance present must be the RIGHT one for that exact pair.
+    present = ~observed.isna()
+    if not bool(present.any()):
+        raise AssertionError(
+            "every pair_home_distance_km is NaN: the composite join matched "
+            "nothing. Check the card_number / merchant_id dtypes on both sides."
+        )
+    wrong = int((observed[present] != expected[present]).sum())
+    if wrong:
+        raise AssertionError(
+            f"{wrong} of {int(present.sum())} distances do not match the pair "
+            "they are attached to. The (card_number, merchant_id) join matched "
+            "the wrong row."
+        )
+
+    # 3. A pair with no interaction edge under its build's cutoff has no row in
+    #    the pair table, so its distance is NaN too. That is expected and is why
+    #    this is a bound rather than an equality.
+    share = float(observed.isna().mean())
+    if not 0.0 < share < 0.75:
+        raise AssertionError(
+            f"pair_home_distance_km is {share:.4f} NaN, outside the plausible "
+            "band. All-NaN means the join failed; near-zero means the -1 "
+            "sentinel is being read as a distance."
+        )
+    print(
+        f"  pair distance: {int(present.sum()):,} joined values all correct, "
+        f"{share:.4f} NaN"
+    )
+
+
+def _assert_binned_matrix(raw_dir: Path, binned_dir: Path, bins: int) -> None:
+    """The binned matrix must differ from the raw one, and only where intended.
+
+    Guards the two ways this could silently do nothing: the flag not being
+    plumbed through (matrices identical), and the transform reaching
+    FACT_FEATURES, whose values are row-level observations that must survive
+    byte for byte across all four project stages.
+    """
+    import pandas as pd
+
+    from tfgnn.features_meta import (
+        AGGREGATE_FEATURES,
+        FACT_ID,
+        FACT_NUMERIC,
+        GRAPH_FEATURES,
+        PAIR_FEATURES,
+    )
+
+    def load(directory: Path) -> pd.DataFrame:
+        # Glob the parts: the directory also holds manifest.json and _SUCCESS,
+        # which read_parquet on the directory would try to parse as parquet.
+        parts = sorted(directory.glob("part-*.parquet"))
+        if not parts:
+            raise AssertionError(f"no matrix parts below {directory}")
+        frame = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+        return frame.sort_values(FACT_ID).reset_index(drop=True)
+
+    raw = load(raw_dir)
+    binned = load(binned_dir)
+    if len(raw) != len(binned):
+        raise AssertionError(f"row count changed: {len(raw)} -> {len(binned)}")
+
+    for column in FACT_NUMERIC:
+        if column in raw.columns and not raw[column].equals(binned[column]):
+            raise AssertionError(
+                f"{column} is a FACT feature and must not be transformed. "
+                "entity_scale.ENTITY_FEATURE_COLUMNS has leaked."
+            )
+
+    changed = 0
+    for column in AGGREGATE_FEATURES + GRAPH_FEATURES:
+        if column not in raw.columns:
+            continue
+        if column in PAIR_FEATURES:
+            # Deliberately NOT binned: a per-pair distance cannot key a
+            # dimension and does not drift between snapshots, so neither
+            # half of the transform applies. Assert it was left ALONE,
+            # which is the property that matters here.
+            if not raw[column].equals(binned[column]):
+                raise AssertionError(
+                    f"{column} is a PAIR feature and must pass through the "
+                    "rank+bin transform untouched."
+                )
+            continue
+        values = pd.to_numeric(binned[column], errors="coerce").dropna()
+        if len(values) and (values.min() < 0 or values.max() > bins - 1):
+            raise AssertionError(
+                f"{column} left bin range [0, {bins - 1}]: "
+                f"[{values.min()}, {values.max()}]"
+            )
+        if not raw[column].equals(binned[column]):
+            changed += 1
+    if changed == 0:
+        raise AssertionError(
+            "entity_rank_bins changed no per-entity column. The flag is not "
+            "reaching load_dimensions."
+        )
+    print(f"  rank+bin verified: {changed} per-entity columns transformed")
+
+
+def _vertex_payload(
+    alias: str, columns: list[str], rows: list[dict[str, Any]], build_id: str
+) -> list[object]:
+    """Shape a result the way a TigerGraph vertex-set PRINT does.
+
+    Attributes are prefixed with the vertex-set variable name, which is the
+    behaviour ``export.vertex_rows`` has to tolerate.
+    """
+    return [
+        {
+            alias: [
+                {
+                    "v_id": str(row[columns[0]]),
+                    "v_type": alias,
+                    "attributes": {f"{alias}.{name}": row[name] for name in columns},
+                }
+                for row in rows
+            ]
+        },
+        {"rows_returned": len(rows), "build_id": build_id},
+    ]
+
+
+class FakeGraph:
+    """A synthetic TF_GNN instance with just enough behaviour to drive Stage 1."""
+
+    graphname = "TF_GNN"
+
+    def __init__(self, seed: int = 7) -> None:
+        rng = np.random.default_rng(seed)
+        self.rng = rng
+        n = TRANSACTIONS
+
+        self.event_seq = np.arange(1, n + 1, dtype="int64")
+        # thirds, in time order: train | val | test
+        self.split_id = np.where(
+            self.event_seq <= int(0.6 * n),
+            0,
+            np.where(self.event_seq <= int(0.8 * n), 1, 2),
+        ).astype("int64")
+        self.causal_fold = np.where(self.split_id == 0, 0, -1).astype("int64")
+
+        self.card_index = rng.integers(0, CARDS, n)
+        self.merchant_index = rng.integers(0, MERCHANTS, n)
+        self.amount = np.round(np.exp(rng.normal(3.2, 1.1, n)), 2)
+
+        # A handful of cards are structurally bad, and they also sit in the
+        # low-numbered communities, so the graph arm has a real (if synthetic)
+        # edge over the fact-only arm.
+        self.bad_card = rng.random(CARDS) < 0.09
+        risk = 0.004 + 0.09 * self.bad_card[self.card_index]
+        self.is_fraud = (rng.random(n) < risk).astype("int64")
+        # guarantee positives in every split
+        for split in (0, 1, 2):
+            mask = self.split_id == split
+            if self.is_fraud[mask].sum() < 12:
+                candidates = np.flatnonzero(mask)[:12]
+                self.is_fraud[candidates] = 1
+
+        self.mer_cat = np.array(
+            [f"cat_{index % CATEGORIES}" for index in self.merchant_index]
+        )
+        self.use_chip = rng.choice(
+            ["Swipe Transaction", "Online Transaction", "Chip Transaction"], n
+        )
+        self.error = rng.choice(["", "Bad PIN", "Insufficient Balance"], n, p=[0.9, 0.05, 0.05])
+        self.is_online = self.use_chip == "Online Transaction"
+        self.unix_time = (1_500_000_000 + self.event_seq * 900).astype("int64")
+
+        self.card_ids = [f"card_{index:05d}" for index in range(CARDS)]
+        self.merchant_ids = [f"mer_{index:04d}" for index in range(MERCHANTS)]
+        self.calls: list[str] = []
+
+    # -- the Client interface the pipeline and exporter use ----------------
+
+    def run_installed_with_timeout(
+        self,
+        query_name: str,
+        params: dict[str, object],
+        timeout_s: float | None = None,
+        size_limit: int | None = None,
+    ) -> list[object]:
+        del timeout_s, size_limit
+        return self._dispatch(query_name, params)
+
+    def run_installed_detached(
+        self,
+        query_name: str,
+        params: dict[str, object],
+        **_: object,
+    ) -> list[object]:
+        return self._dispatch(query_name, params)
+
+    def gsql(self, statement: str) -> str:
+        return f"Successfully created queries: {statement[:40]}"
+
+    # -- query answers -----------------------------------------------------
+
+    def _dispatch(self, name: str, params: dict[str, object]) -> list[object]:
+        self.calls.append(name)
+        handler = getattr(self, f"_q_{name}", None)
+        if handler is None:
+            return self._generic(name)
+        return cast(list[object], handler(params))
+
+    def _generic(self, name: str) -> list[object]:
+        """A query with no gates: report that it did something."""
+        return [{"query": name, "rows_touched": TRANSACTIONS}]
+
+    def _q_derive_build_plan(self, params: dict[str, object]) -> list[object]:
+        del params
+        first = {
+            int(split): int(self.event_seq[self.split_id == split].min())
+            for split in (0, 1, 2)
+        }
+        last = {
+            int(split): int(self.event_seq[self.split_id == split].max())
+            for split in (0, 1, 2)
+        }
+        rows = {int(split): int((self.split_id == split).sum()) for split in (0, 1, 2)}
+        frauds = {
+            int(split): int(self.is_fraud[self.split_id == split].sum())
+            for split in (0, 1, 2)
+        }
+        return [
+            {
+                "total_transactions": TRANSACTIONS,
+                "unknown_event_seq_MUST_BE_ZERO": 0,
+                "unset_split_id_MUST_BE_ZERO": 0,
+                "is_fraud_outside_0_1_MUST_BE_ZERO": 0,
+            },
+            {
+                "fold_first_event_seq": {"0": first[0]},
+                "fold_last_event_seq": {"0": last[0]},
+                "fold_rows": {"0": rows[0]},
+                "fold_frauds": {"0": frauds[0]},
+            },
+            {
+                "split_first_event_seq": {str(k): v for k, v in first.items()},
+                "split_last_event_seq": {str(k): v for k, v in last.items()},
+                "split_rows": {str(k): v for k, v in rows.items()},
+                "split_frauds": {str(k): v for k, v in frauds.items()},
+            },
+        ]
+
+    def _q_assert_cardinality(self, params: dict[str, object]) -> list[object]:
+        del params
+        n = TRANSACTIONS
+        return [
+            {
+                "transaction_count": n,
+                "min_event_seq_MUST_BE_1": 1,
+                "max_event_seq_MUST_EQUAL_transaction_count": n,
+                "sum_event_seq": n * (n + 1) / 2,
+                "expected_sum_if_dense_and_unique": n * (n + 1) / 2,
+                "sum_gap_MUST_BE_ZERO": 0,
+                "zero_event_seq_MUST_BE_ZERO": 0,
+            },
+            {
+                "transactions_without_exactly_one_card_MUST_BE_ZERO": 0,
+                "transactions_without_exactly_one_merchant_MUST_BE_ZERO": 0,
+            },
+            {
+                "transactions_missing_card_number_MUST_BE_ZERO": 0,
+                "transactions_missing_merchant_id_MUST_BE_ZERO": 0,
+            },
+            {
+                "is_fraud_outside_0_1_MUST_BE_ZERO": 0,
+                "rows_per_label": {"0": int(n - self.is_fraud.sum()), "1": int(self.is_fraud.sum())},
+            },
+            {
+                "split_id_out_of_range_MUST_BE_ZERO": 0,
+                "causal_fold_inconsistent_with_split_MUST_BE_ZERO": 0,
+            },
+        ]
+
+    def _q_reset_identity(self, params: dict[str, object]) -> list[object]:
+        dry = bool(params.get("dry_run"))
+        return [
+            {
+                "dry_run": dry,
+                "same_as_edges": 0 if dry else 41,
+                "resolved_entity_vertices": 0 if dry else ENTITIES,
+                "parties_with_stale_re_id": 0 if dry else 12,
+                "cards_with_stale_re_id": 0 if dry else 8,
+                "merchants_with_stale_re_id": 0,
+            }
+        ]
+
+    def _q_match_parties(self, params: dict[str, object]) -> list[object]:
+        return [
+            {
+                "parties_with_at_least_one_match": 46,
+                "same_as_edges_inserted": 31,
+                "source_parties_under_cutoff": 180,
+                "cutoff_used": params["cutoff_event_seq"],
+                "threshold_used": params["threshold"],
+            },
+            # Buckets are score * 10. Read by a human to set threshold, not by
+            # any code: repeated values of ONE PII type accumulate, so the
+            # reachable scores are not the powerset of the weights and adding
+            # them up does not tell you where to cut.
+            {"score_histogram_tenths": {"10": 18, "11": 9, "16": 4}},
+            # weights_used x scored_relations is the pair advise() cross-reads
+            # for inert weights. This fake used to return
+            # parties_with_multiple_email / _name / _phone instead -- three keys
+            # the real query STOPPED PRINTING when the SumAccum<STRING> bug was
+            # removed, so the fake was asserting a contract that no longer
+            # existed and the advisory reading them could never fire.
+            #
+            # Every weighted relation carries evidence here, so a passing smoke
+            # run is quiet. The firing branch is covered directly in
+            # validate_stage1_static.check_identity_advice.
+            {
+                "weights_used": {
+                    "Party_Has_Birthdate": 0.5,
+                    "Party_Has_Street_Address": 0.2,
+                    "Party_Has_Email_Address_Hash": 0.5,
+                    "Party_Has_Name_Hash": 0.2,
+                    "Party_Has_Phone_Hash": 0.5,
+                },
+                "scored_relations": {
+                    "Party_Has_Birthdate": 22,
+                    "Party_Has_Street_Address": 6,
+                    "Party_Has_Email_Address_Hash": 4,
+                    "Party_Has_Name_Hash": 345,
+                    "Party_Has_Phone_Hash": 3,
+                },
+            },
+        ]
+
+    def _q_stamp_same_as_provenance(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "same_as_edges_seen": 31,
+                "same_as_edges_stamped": 31,
+                "same_as_edges_with_no_shared_pii_MUST_BE_ZERO": 0,
+            },
+            {"shared_pii_count_histogram": {"1": 22, "2": 9}},
+        ]
+
+    def _q_unify_parties(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "same_as_edges_total": 31,
+                "same_as_edges_unstamped_MUST_BE_ZERO": 0,
+                "same_as_edges_under_cutoff": 27,
+            },
+            {
+                "parties_resolved": 180,
+                "resolved_entity_count": ENTITIES,
+                "singleton_resolved_entities": 38,
+                "largest_component_size": 4,
+            },
+        ]
+
+    def _q_assert_resolved_entity(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "ABORT_largest_entity_over_max_member_count": False,
+                "ABORT_largest_entity_over_max_fraction": False,
+                "largest_entity_member_count": 4,
+                "largest_entity_fraction": 0.022,
+            },
+            {"parties_resolved": 180, "resolved_entity_count": ENTITIES},
+        ]
+
+    def _q_resolved_entity_stats(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "resolved_entities_with_members_under_cutoff": ENTITIES,
+                "resolved_entities_empty_under_cutoff": 3,
+            },
+            {
+                "same_as_unstamped_MUST_BE_ZERO": 0,
+                "same_as_evidence_under_cutoff": 27,
+            },
+        ]
+
+    def _q_stamp_resolved_entity_keys(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "cards_stamped": 150,
+                "cards_with_conflicting_re_id": 2,
+                "cards_dropped_as_conflicting": 0,
+                "merchants_stamped": 20,
+            }
+        ]
+
+    def _q_build_interaction_edges(self, params: dict[str, object]) -> list[object]:
+        cutoff = int(cast(int, params["cutoff_event_seq"]))
+        under = int((self.event_seq < cutoff).sum())
+        return [
+            {
+                "interaction_edges_inserted": 900,
+                "transactions_under_cutoff_MUST_BE_BELOW_TOTAL": under,
+                "cutoff_used": cutoff,
+            }
+        ]
+
+    def _q_card_merchant_degree_stats(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "cards_seen": CARDS - 12,
+                "cards_unseen": 12,
+                "merchants_seen": MERCHANTS,
+                "merchants_unseen": 0,
+            },
+            {
+                "max_locations_per_merchant": 1,
+                "merchants_with_multiple_locations": 0,
+                # The geography gate. Geocoded, not raw: see the query header.
+                "merchants_with_multiple_geocoded_locations_MUST_BE_ZERO": 0,
+            },
+        ]
+
+    def _q_projection_density_check(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "cards_with_interactions": CARDS - 12,
+                "merchants_with_interactions": MERCHANTS,
+                "card_card_candidate_pairs": 41_000.0,
+                "card_pairs_possible": 21_000.0,
+                "card_card_saturation_hint": 0.21,
+                "merchant_merchant_saturation_hint": 0.28,
+                # In band against tuning_provenance, so a passing smoke run is
+                # quiet. The DRIFTED branch is covered directly by
+                # validate_stage1_static's check_tuning_provenance -- an
+                # advisory that only ever fires on real data is an advisory
+                # nobody has seen work.
+                "max_merchant_reach_share": 0.49,
+                "hub_concentration_S": 2.72,
+            },
+            {"top_merchants_by_degree": []},
+        ]
+
+    def _q_projection_weight_histogram(
+        self, params: dict[str, object]
+    ) -> list[object]:
+        probe = int(cast(int, params["probe_e"]))
+        seen = CARDS - 12
+        return [
+            {
+                "card_card_edges": 5100.0,
+                "card_card_min_weight": 1,
+                "card_card_max_weight": 39,
+                "card_card_avg_weight": 3.26,
+                "cards_seen": seen,
+            },
+            {
+                # Keyed by the probe the pipeline passed, which is the whole
+                # point of passing it: the attachment share is read at the
+                # threshold in force, not at a fixed one.
+                "card_card_surviving_edges_by_threshold": {str(probe): 1_340.0},
+                "cards_with_degree_by_threshold": {
+                    str(probe): int(round(0.918 * seen))
+                },
+            },
+        ]
+
+    def _q_card_card_with_weights(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [{"card_card_edges_inserted": 5100, "hub_merchants_skipped": 0}]
+
+    def _q_merchant_merchant_with_weights(
+        self, params: dict[str, object]
+    ) -> list[object]:
+        del params
+        return [{"merchant_merchant_edges_inserted": 480, "hub_cards_skipped": 0}]
+
+    def _q_wcc_card(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "component_count": COMMUNITIES,
+                "cards_in_components": CARDS - 30,
+                "cards_isolated_in_projection": 18,
+                "cards_unseen_excluded": 12,
+                "largest_component_size": 60,
+            },
+            {"component_size_histogram_MUST_HAVE_NO_KEY_1": {"60": 1, "24": 3, "12": 5}},
+        ]
+
+    def _q_wcc_merchant(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "component_count": 3,
+                "merchants_in_components": MERCHANTS - 4,
+                "merchants_isolated_in_projection": 4,
+                "merchants_unseen_excluded": 0,
+                "largest_component_size": 20,
+            },
+            {"component_size_histogram_MUST_HAVE_NO_KEY_1": {"20": 1, "8": 2}},
+        ]
+
+    def _q_community_stats(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "card_communities": COMMUNITIES,
+                "merchant_communities": 3,
+                "MIXED_communities_MUST_BE_ZERO": 0,
+                "communities_with_no_txns_under_cutoff": 1,
+            }
+        ]
+
+    def _q_pagerank_card(self, params: dict[str, object]) -> list[object]:
+        return [
+            {
+                "cards_scored": CARDS - 30,
+                "cards_seen_but_isolated_left_at_sentinel": 18,
+                "iterations_run": 9,
+                "iteration_limit": params["maximum_iteration"],
+                "final_max_change": 0.0008,
+            }
+        ]
+
+    def _q_pagerank_merchant(self, params: dict[str, object]) -> list[object]:
+        return [
+            {
+                "merchants_scored": MERCHANTS - 4,
+                "merchants_seen_but_isolated_left_at_sentinel": 4,
+                "iterations_run": 5,
+                "iteration_limit": params["maximum_iteration"],
+                "final_max_change": 0.0004,
+            }
+        ]
+
+    # -- exports -----------------------------------------------------------
+
+    def _seen_cards(self, cutoff: int) -> np.ndarray:
+        under = self.event_seq < cutoff
+        return np.unique(self.card_index[under])
+
+    def _q_export_transaction_rows(self, params: dict[str, object]) -> list[object]:
+        lo = int(cast(int, params["from_event_seq"]))
+        hi = int(cast(int, params["to_event_seq"]))
+        mask = (self.event_seq >= lo) & (self.event_seq < hi)
+        indices = np.flatnonzero(mask)
+        rows = [
+            {
+                "id": f"txn_{self.event_seq[i]:08d}",
+                "card_number": self.card_ids[int(self.card_index[i])],
+                "merchant_id": self.merchant_ids[int(self.merchant_index[i])],
+                "mer_cat": str(self.mer_cat[i]),
+                "event_seq": int(self.event_seq[i]),
+                "unix_time": int(self.unix_time[i]),
+                "split_id": int(self.split_id[i]),
+                "causal_fold": int(self.causal_fold[i]),
+                "amount": float(self.amount[i]),
+                "use_chip": str(self.use_chip[i]),
+                "error": str(self.error[i]),
+                "is_online": bool(self.is_online[i]),
+                "is_fraud": int(self.is_fraud[i]),
+            }
+            for i in indices
+        ]
+        payload = _vertex_payload(
+            "Rows",
+            [
+                "id",
+                "card_number",
+                "merchant_id",
+                "mer_cat",
+                "event_seq",
+                "unix_time",
+                "split_id",
+                "causal_fold",
+                "amount",
+                "use_chip",
+                "error",
+                "is_online",
+                "is_fraud",
+            ],
+            rows,
+            "-",
+        )
+        payload[1] = {
+            "rows_returned": len(rows),
+            "from_event_seq": lo,
+            "to_event_seq": hi,
+        }
+        return payload
+
+    def _q_export_card_features(self, params: dict[str, object]) -> list[object]:
+        build_id = str(params["build_id"])
+        cutoff = self._cutoff_for(build_id)
+        seen = self._seen_cards(cutoff)
+        under = self.event_seq < cutoff
+        rows: list[dict[str, Any]] = []
+        for card in seen:
+            mask = under & (self.card_index == card)
+            count = int(mask.sum())
+            if count == 0:
+                continue
+            amounts = self.amount[mask]
+            bad = bool(self.bad_card[card])
+            community = int(card % COMMUNITIES)
+            rows.append(
+                {
+                    "card_number": self.card_ids[int(card)],
+                    "build_id": build_id,
+                    "pagerank": float(0.5 + (2.4 if bad else 0.4) * self.rng.random()),
+                    # constant on purpose: one saturated component
+                    "c_size": CARDS,
+                    "cc_degree": int(3 + (22 if bad else 2)),
+                    # never run in the default plan -> sentinel -> NaN
+                    "louvain_size": -1,
+                    "core_number": -1,
+                    "distinct_merchant_count": int(
+                        np.unique(self.merchant_index[mask]).size
+                    ),
+                    "repeated_merchant_count": int(
+                        max(0, np.unique(self.merchant_index[mask]).size - 2)
+                    ),
+                    "txn_count": count,
+                    "total_amount": float(amounts.sum()),
+                    "max_txn_amount": float(amounts.max()),
+                    "min_txn_amount": float(amounts.min()),
+                    "avg_txn_amount": float(amounts.mean()),
+                    "max_amount_in_interval": -1,
+                    "max_txn_count_in_interval": -1,
+                    "c_id": community,
+                    "louvain_id": -1,
+                    "re_id": int(card % ENTITIES),
+                }
+            )
+        return _vertex_payload("Cards", CARD_DIM_COLUMNS, rows, build_id)
+
+    def _q_export_merchant_features(self, params: dict[str, object]) -> list[object]:
+        build_id = str(params["build_id"])
+        cutoff = self._cutoff_for(build_id)
+        under = self.event_seq < cutoff
+        rows: list[dict[str, Any]] = []
+        for merchant in range(MERCHANTS):
+            mask = under & (self.merchant_index == merchant)
+            count = int(mask.sum())
+            if count == 0:
+                continue
+            amounts = self.amount[mask]
+            rows.append(
+                {
+                    "id": self.merchant_ids[merchant],
+                    "build_id": build_id,
+                    # Every 5th merchant has no location, so a row can be
+                    # missing geography from either side.
+                    "pagerank": float(0.5 + self.rng.random()),
+                    "c_size": 20 if merchant % 2 else 8,
+                    "cc_degree": int(4 + merchant % 7),
+                    "louvain_size": -1,
+                    "core_number": -1,
+                    "distinct_card_count": int(np.unique(self.card_index[mask]).size),
+                    "repeated_card_count": int(
+                        max(0, np.unique(self.card_index[mask]).size - 3)
+                    ),
+                    "txn_count": count,
+                    "total_amount": float(amounts.sum()),
+                    "max_txn_amount": float(amounts.max()),
+                    "min_txn_amount": float(amounts.min()),
+                    "avg_txn_amount": float(amounts.mean()),
+                    "c_id": 1000 + merchant % 3,
+                    "louvain_id": -1,
+                    "re_id": -1,
+                }
+            )
+        return _vertex_payload("Merchants", MERCHANT_DIM_COLUMNS, rows, build_id)
+
+    def _q_export_category_features(self, params: dict[str, object]) -> list[object]:
+        build_id = str(params["build_id"])
+        cutoff = self._cutoff_for(build_id)
+        under = self.event_seq < cutoff
+        rows: list[dict[str, Any]] = []
+        for index in range(CATEGORIES):
+            label = f"cat_{index}"
+            mask = under & (self.mer_cat == label)
+            count = int(mask.sum())
+            amounts = self.amount[mask]
+            rows.append(
+                {
+                    "category": label,
+                    "build_id": build_id,
+                    "distinct_merchant_count": int(
+                        np.unique(self.merchant_index[mask]).size
+                    )
+                    or -1,
+                    "txn_count": count if count else -1,
+                    "total_amount": float(amounts.sum()) if count else -1.0,
+                    "max_txn_amount": float(amounts.max()) if count else -1.0,
+                    "min_txn_amount": float(amounts.min()) if count else -1.0,
+                    "avg_txn_amount": float(amounts.mean()) if count else -1.0,
+                }
+            )
+        return _vertex_payload("Cats", CATEGORY_DIM_COLUMNS, rows, build_id)
+
+    def _q_export_community_features(self, params: dict[str, object]) -> list[object]:
+        build_id = str(params["build_id"])
+        cutoff = self._cutoff_for(build_id)
+        under = self.event_seq < cutoff
+        rows: list[dict[str, Any]] = []
+        for community in range(COMMUNITIES):
+            members = np.flatnonzero(np.arange(CARDS) % COMMUNITIES == community)
+            mask = under & np.isin(self.card_index, members)
+            count = int(mask.sum())
+            amounts = self.amount[mask]
+            rows.append(
+                {
+                    "cid": community,
+                    "build_id": build_id,
+                    "entity_family": "card",
+                    "member_count": int(members.size),
+                    "txn_count": count if count else -1,
+                    "total_amount": float(amounts.sum()) if count else -1.0,
+                    "max_amount": float(amounts.max()) if count else -1.0,
+                    "min_amount": float(amounts.min()) if count else -1.0,
+                    "avg_amount": float(amounts.mean()) if count else -1.0,
+                }
+            )
+        for offset in range(3):
+            merchants = np.flatnonzero(np.arange(MERCHANTS) % 3 == offset)
+            mask = under & np.isin(self.merchant_index, merchants)
+            count = int(mask.sum())
+            amounts = self.amount[mask]
+            rows.append(
+                {
+                    "cid": 1000 + offset,
+                    "build_id": build_id,
+                    "entity_family": "merchant",
+                    "member_count": int(merchants.size),
+                    "txn_count": count if count else -1,
+                    "total_amount": float(amounts.sum()) if count else -1.0,
+                    "max_amount": float(amounts.max()) if count else -1.0,
+                    "min_amount": float(amounts.min()) if count else -1.0,
+                    "avg_amount": float(amounts.mean()) if count else -1.0,
+                }
+            )
+        return _vertex_payload("Comms", COMMUNITY_DIM_COLUMNS, rows, build_id)
+
+    def _q_export_resolved_entity_features(
+        self, params: dict[str, object]
+    ) -> list[object]:
+        build_id = str(params["build_id"])
+        rows = [
+            {
+                "reid": index,
+                "build_id": build_id,
+                "member_count": 1 + index % 3,
+                "distinct_pii_count": 2 + index % 5,
+                "connected_card_count": 1 + index % 4,
+                "connected_merchant_count": index % 2,
+                "max_pair_score": float(1.0 + 0.1 * (index % 6)),
+            }
+            for index in range(ENTITIES)
+        ]
+        return _vertex_payload("Entities", RESOLVED_ENTITY_DIM_COLUMNS, rows, build_id)
+
+    def _q_export_pair_features(self, params: dict[str, object]) -> list[object]:
+        """One row per (card, merchant) pair seen under this build's cutoff.
+
+        Deliberately a FLAT list rather than a _vertex_payload: the real query
+        PRINTs a global ListAccum<TUPLE>, which serialises with no "attributes"
+        wrapper, and export.vertex_rows takes a different branch for that shape.
+        Faking the vertex shape would leave that branch untested.
+
+        Every 7th card and every 5th merchant gets NO distance, so the
+        -1 -> NaN path in _join_pair_distance is exercised rather than assumed,
+        and the left join is proved to keep those transaction rows.
+        """
+        build_id = str(params["build_id"])
+        cutoff = self._cutoff_for(build_id)
+        under = self.event_seq < cutoff
+        seen: set[tuple[int, int]] = set(
+            zip(
+                self.card_index[under].tolist(),
+                self.merchant_index[under].tolist(),
+                strict=True,
+            )
+        )
+        rows: list[dict[str, Any]] = []
+        for card, merchant in sorted(seen):
+            missing = (card % 7 == 0) or (merchant % 5 == 0)
+            rows.append(
+                {
+                    "card_number": self.card_ids[card],
+                    "merchant_id": self.merchant_ids[merchant],
+                    "home_distance_km": (
+                        -1.0 if missing else float(5.0 + (card * 7 + merchant) % 4000)
+                    ),
+                }
+            )
+        return [
+            {"pair_features": rows},
+            {"rows_returned": len(rows), "build_id": build_id},
+        ]
+
+    # The exporter passes build_id only, so the fake needs the cutoff behind it.
+    _cutoffs: dict[str, int] = {}
+
+    def register(self, build_id: str, cutoff: int) -> None:
+        self._cutoffs[build_id] = cutoff
+
+    def _cutoff_for(self, build_id: str) -> int:
+        if build_id not in self._cutoffs:
+            raise KeyError(f"unregistered build {build_id!r}")
+        return self._cutoffs[build_id]
+
+
+def main() -> None:
+    from common.config import load_raw_config
+    from tfgnn.tigergraph import assemble as assemble_module
+    from tfgnn.tigergraph import export as export_module
+    from tfgnn.tigergraph import pipeline as pipeline_module
+    from tfgnn.tigergraph.client import Client
+    from tfgnn.tigergraph.plan import build_plan, deduplicate, describe, load_facts
+
+    workspace = Path(tempfile.mkdtemp(prefix="tfgnn-smoke-"))
+    print(f"workspace {workspace}\n")
+    try:
+        config = load_raw_config()
+        plan = pipeline_module.PIPELINE_ADAPTER.validate_python(
+            config["stage1_pipeline"]
+        )
+        export_plan = export_module.EXPORT_PLAN_ADAPTER.validate_python(
+            {
+                **config["tigergraph_export"],
+                "output_dir": str(workspace / "export"),
+                "fact_page_rows": 1500,
+            }
+        )
+
+        graph = FakeGraph()
+        client = cast(Client, graph)
+
+        print("--- 1. build plan -------------------------------------------")
+        facts = load_facts(graph.run_installed_with_timeout("derive_build_plan", {}))
+        builds = build_plan(plan["builds"], facts)  # type: ignore[arg-type]
+        builds = deduplicate(builds)
+        print(describe(facts, builds))
+        for build in builds:
+            graph.register(build.build_id, build.cutoff_event_seq)
+
+        print("\n--- 2. pipeline ---------------------------------------------")
+        runner = pipeline_module.Runner(
+            client=client,
+            plan=plan,
+            export_plan=export_plan,
+            facts=facts,
+            output_root=workspace / "export",
+            manifest_path=workspace / "manifest.json",
+        )
+        index = 0
+        runner.run_call(
+            index,
+            pipeline_module.QueryCall("assert_cardinality", {}, "validate", "-", False),
+            None,
+        )
+        for build in builds:
+            for call in pipeline_module.build_calls(plan, build):
+                index += 1
+                runner.run_call(index, call, build)
+            print(f"  exporting dimension tables for {build.build_id}")
+            export_module.export_dimensions(
+                client, build, workspace / "export", export_plan
+            )
+
+        print("\n--- 3. fact export ------------------------------------------")
+        manifest = export_module.export_fact(
+            client, facts, workspace / "export", export_plan
+        )
+        print(f"  {manifest.rows:,} rows, {manifest.frauds:,} frauds, {manifest.parts} parts")
+
+        print("\n--- 4. assembly ---------------------------------------------")
+        # Assemble TWICE, so the rank+bin transform is a tested path rather
+        # than something only the live run exercises. The raw pass goes first
+        # and is thrown away; the binned pass is what training consumes,
+        # matching config.yaml. The assertions below are the real test: after
+        # binning, no per-entity column may still key its dimension, which is
+        # the property the whole transform exists to establish.
+        raw_matrix = assemble_module.assemble(
+            {
+                "export_dir": str(workspace / "export"),
+                "matrix_dir": str(workspace / "matrix-raw"),
+                "overwrite": True,
+                "entity_rank_bins": 0,
+            }
+        )
+        _assert_entity_binning(workspace / "export", bins=8)
+        matrix = assemble_module.assemble(
+            {
+                "export_dir": str(workspace / "export"),
+                "matrix_dir": str(workspace / "matrix"),
+                "overwrite": True,
+                "entity_rank_bins": 8,
+            }
+        )
+        _assert_binned_matrix(raw_matrix, matrix, bins=8)
+        _assert_pair_distance(matrix)
+        _assert_inductive_reach(workspace)
+
+        print("\n--- 5. training ---------------------------------------------")
+        from baseline import train_xgboost
+
+        smoke_config = dict(config)
+        smoke_config["data"] = {
+            "matrix_dir": str(matrix),
+            "require_all_feature_columns": True,
+        }
+        smoke_config["stage1"] = {
+            "output_dir": str(workspace / "artifacts"),
+            "evaluation": {"bootstrap_resamples": 40, "bootstrap_level": 0.95},
+        }
+        smoke_config["model"] = {
+            **config["model"],
+            "params": {**config["model"]["params"], "n_estimators": 120},
+        }
+        partitions = train_xgboost.load_partitions(smoke_config)
+        _ = train_xgboost.run_all(smoke_config, partitions)
+
+        print("\nSMOKE TEST PASSED")
+        print(f"  queries exercised: {len(set(graph.calls))}")
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

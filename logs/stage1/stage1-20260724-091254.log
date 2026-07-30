@@ -1,0 +1,74 @@
+============================================================
+Stage 1: plain XGBoost vs XGBoost + TigerGraph features
+Started: Fri Jul 24 09:12:54 IST 2026
+Repository: /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN
+Log: /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/logs/stage1/stage1-20260724-091254.log
+============================================================
+
+[setup] Installing/updating Python dependencies
+Requirement already satisfied: pip in ./.venv/lib/python3.14/site-packages (26.1.2)
+Requirement already satisfied: pyTigerGraph>=1.8 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 1)) (2.0.4)
+Requirement already satisfied: PyYAML==6.0.3 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 2)) (6.0.3)
+Requirement already satisfied: pydantic>=2 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 3)) (2.13.4)
+Requirement already satisfied: pydantic-settings>=2 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 4)) (2.14.2)
+Requirement already satisfied: pandas>=2 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 5)) (3.0.3)
+Requirement already satisfied: pyarrow>=15 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 6)) (24.0.0)
+Requirement already satisfied: numpy>=1.26 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 7)) (2.5.1)
+Requirement already satisfied: xgboost>=2 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 8)) (3.3.0)
+Requirement already satisfied: scikit-learn>=1.4 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 9)) (1.9.0)
+Requirement already satisfied: pandas-stubs==3.0.3.260530 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 10)) (3.0.3.260530)
+Requirement already satisfied: types-PyYAML==6.0.12.20260518 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 11)) (6.0.12.20260518)
+Requirement already satisfied: scikit-learn-stubs==0.0.3 in ./.venv/lib/python3.14/site-packages (from -r requirements.txt (line 12)) (0.0.3)
+Requirement already satisfied: validators in ./.venv/lib/python3.14/site-packages (from pyTigerGraph>=1.8->-r requirements.txt (line 1)) (0.35.0)
+Requirement already satisfied: requests in ./.venv/lib/python3.14/site-packages (from pyTigerGraph>=1.8->-r requirements.txt (line 1)) (2.34.2)
+Requirement already satisfied: aiohttp in ./.venv/lib/python3.14/site-packages (from pyTigerGraph>=1.8->-r requirements.txt (line 1)) (3.14.1)
+Requirement already satisfied: httpx in ./.venv/lib/python3.14/site-packages (from pyTigerGraph>=1.8->-r requirements.txt (line 1)) (0.28.1)
+Requirement already satisfied: annotated-types>=0.6.0 in ./.venv/lib/python3.14/site-packages (from pydantic>=2->-r requirements.txt (line 3)) (0.7.0)
+Requirement already satisfied: pydantic-core==2.46.4 in ./.venv/lib/python3.14/site-packages (from pydantic>=2->-r requirements.txt (line 3)) (2.46.4)
+Requirement already satisfied: typing-extensions>=4.14.1 in ./.venv/lib/python3.14/site-packages (from pydantic>=2->-r requirements.txt (line 3)) (4.16.0)
+Requirement already satisfied: typing-inspection>=0.4.2 in ./.venv/lib/python3.14/site-packages (from pydantic>=2->-r requirements.txt (line 3)) (0.4.2)
+Requirement already satisfied: python-dotenv>=0.21.0 in ./.venv/lib/python3.14/site-packages (from pydantic-settings>=2->-r requirements.txt (line 4)) (1.2.2)
+Requirement already satisfied: python-dateutil>=2.8.2 in ./.venv/lib/python3.14/site-packages (from pandas>=2->-r requirements.txt (line 5)) (2.9.0.post0)
+Requirement already satisfied: scipy in ./.venv/lib/python3.14/site-packages (from xgboost>=2->-r requirements.txt (line 8)) (1.18.0)
+Requirement already satisfied: joblib>=1.4.0 in ./.venv/lib/python3.14/site-packages (from scikit-learn>=1.4->-r requirements.txt (line 9)) (1.5.3)
+Requirement already satisfied: narwhals>=2.0.1 in ./.venv/lib/python3.14/site-packages (from scikit-learn>=1.4->-r requirements.txt (line 9)) (2.23.0)
+Requirement already satisfied: threadpoolctl>=3.5.0 in ./.venv/lib/python3.14/site-packages (from scikit-learn>=1.4->-r requirements.txt (line 9)) (3.6.0)
+Requirement already satisfied: six>=1.5 in ./.venv/lib/python3.14/site-packages (from python-dateutil>=2.8.2->pandas>=2->-r requirements.txt (line 5)) (1.17.0)
+Requirement already satisfied: aiohappyeyeballs>=2.5.0 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (2.7.1)
+Requirement already satisfied: aiosignal>=1.4.0 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (1.4.0)
+Requirement already satisfied: attrs>=17.3.0 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (26.1.0)
+Requirement already satisfied: frozenlist>=1.1.1 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (1.8.0)
+Requirement already satisfied: multidict<7.0,>=4.5 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (6.7.1)
+Requirement already satisfied: propcache>=0.2.0 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (0.5.2)
+Requirement already satisfied: yarl<2.0,>=1.17.0 in ./.venv/lib/python3.14/site-packages (from aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (1.24.2)
+Requirement already satisfied: idna>=2.0 in ./.venv/lib/python3.14/site-packages (from yarl<2.0,>=1.17.0->aiohttp->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (3.18)
+Requirement already satisfied: anyio in ./.venv/lib/python3.14/site-packages (from httpx->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (4.14.1)
+Requirement already satisfied: certifi in ./.venv/lib/python3.14/site-packages (from httpx->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (2026.6.17)
+Requirement already satisfied: httpcore==1.* in ./.venv/lib/python3.14/site-packages (from httpx->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (1.0.9)
+Requirement already satisfied: h11>=0.16 in ./.venv/lib/python3.14/site-packages (from httpcore==1.*->httpx->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (0.16.0)
+Requirement already satisfied: charset_normalizer<4,>=2 in ./.venv/lib/python3.14/site-packages (from requests->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (3.4.9)
+Requirement already satisfied: urllib3<3,>=1.26 in ./.venv/lib/python3.14/site-packages (from requests->pyTigerGraph>=1.8->-r requirements.txt (line 1)) (2.7.0)
+
+[1/7] Static repository validation
+static Stage-1 validation passed: 47 created queries, 45 pipeline calls
+
+[2/7] TigerGraph authentication and schema preflight
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/preflight.py", line 76, in <module>
+    main()
+    ~~~~^^
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/src/tfgnn/tigergraph/preflight.py", line 51, in main
+    settings = Settings()
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/.venv/lib/python3.14/site-packages/pydantic_settings/main.py", line 247, in __init__
+    super().__init__(**__pydantic_self__.__class__._settings_build_values(sources, init_kwargs))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/.venv/lib/python3.14/site-packages/pydantic/main.py", line 263, in __init__
+    validated_self = self.__pydantic_validator__.validate_python(data, self_instance=self)
+pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings
+  Value error, TG_READ_TIMEOUT_S must be greater than TG_QUERY_TIMEOUT_S. Use 86520 and 86400 respectively for the 24-hour profile. [type=value_error, input_value={'TG_HOST': 'https://tg-1...uery_timeout_s': '7200'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.13/v/value_error
+
+Stage 1 failed with exit code 1.
+Log: /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/logs/stage1/stage1-20260724-091254.log

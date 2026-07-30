@@ -1,0 +1,216 @@
+"""R-GCN over the heterogeneous card/merchant/transaction graph.
+
+D5 specifies R-GCN. In PyG terms that is ``HeteroConv`` with ONE linear message
+per relation, summed over relations at each destination node -- which is exactly
+Schlichtkrull's relational graph convolution, expressed for a typed graph
+instead of a homogeneous one with an edge_type vector.
+
+MulePatternLearner's model uses ``HeteroConv`` + ``GATv2Conv``. Attention is a
+reasonable choice there; it is not used here because D5 asks for R-GCN
+specifically and the comparison to NVIDIA's published R-GCN number is the point
+of the four-stage design. Swapping the per-relation conv is a one-line change in
+``_make_conv`` if that ever stops being the goal.
+
+======================================================================
+*** D3d: NO LEARNABLE PER-NODE ID EMBEDDINGS. WHAT THAT ALLOWS. ***
+======================================================================
+D3d: *"Every node's representation must be a function of its features and
+neighbourhood, so an unseen 2019 card is scored by the same function as a 2016
+one. This rules out architectures that lookup-embed node identity."*
+
+Two things are easy to conflate, and only one is forbidden:
+
+  FORBIDDEN  ``nn.Embedding(num_cards, d)`` indexed by card id. A test-period
+             card has no row, so there is nothing to look up, and the model is
+             free to memorise identity.
+  ALLOWED    one learnable vector PER NODE TYPE, shared by every node of that
+             type. It is a constant function of the type, so it applies
+             unchanged to a card first seen in 2019. It carries no identity.
+
+``Party`` and ``Merchant_Category`` are effectively featureless in this schema,
+so they get the ALLOWED form: a type-level vector, broadcast. That keeps them in
+the message-passing graph -- they are the only relations connecting a card to its
+owner -- without letting the model index them individually.
+
+This is also why ``forward`` takes ``num_nodes`` per type rather than deriving it
+from a parameter shape: nothing here is sized by the global node count, so an
+unseen node cannot be out of range.
+
+======================================================================
+FEATURELESS NODES AND NaN, WHICH ARE DIFFERENT PROBLEMS
+======================================================================
+The -1 -> NaN convention runs through Stage 1, and a NaN reaching a linear layer
+poisons every downstream activation to NaN with no error. XGBoost handles missing
+natively; a GNN does not.
+
+So ``_initial_x`` replaces NaN with 0 AND appends a per-feature missingness
+indicator. Zero alone would be a lie -- it says "this card's pagerank is zero"
+when the truth is "this build never computed it" -- and the indicator is what
+lets the model tell those apart. Feature width therefore DOUBLES for any node
+type carrying possibly-missing features, which is deliberate and is asserted
+against the input width rather than inferred.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+from torch_geometric.nn import HeteroConv, SAGEConv
+
+from tfgnn.stage2.schema_spec import EdgeTriple, pyg_metadata
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+class TypeLevelEmbedding(nn.Module):
+    """One learnable vector per node type, broadcast to every node of it.
+
+    D3d-safe: no per-node row, so nothing to index and nothing to memorise. Used
+    for node types with no usable features (Party, Merchant_Category).
+    """
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.vector = nn.Parameter(torch.zeros(1, dim))
+        nn.init.normal_(self.vector, std=0.02)
+
+    def forward(self, num_nodes: int) -> Tensor:
+        return self.vector.expand(num_nodes, -1)
+
+
+def encode_with_missingness(x: Tensor) -> Tensor:
+    """[N, F] possibly-NaN features -> [N, 2F]: filled values, then indicators.
+
+    Kept a free function so the caller can compute the expected input width
+    without instantiating the model.
+    """
+    missing = torch.isnan(x)
+    filled = torch.where(missing, torch.zeros_like(x), x)
+    return torch.cat([filled, missing.to(x.dtype)], dim=-1)
+
+
+class RGCN(nn.Module):
+    """Two-layer relational GCN producing an embedding per node type.
+
+    Two layers, matching the sampler's two hops: a third layer would consume
+    neighbours the sampler never fetched, so the depths must agree. The sampler
+    caps fan-out at 2 hops for a structural reason (one merchant reaches 49% of
+    cards), which makes this a property of the dataset rather than a
+    hyperparameter.
+    """
+
+    def __init__(
+        self,
+        raw_dims: dict[str, int],
+        hidden: int = 128,
+        out: int = 64,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        node_types, triples = pyg_metadata()
+
+        unknown = sorted(set(raw_dims) - set(node_types))
+        if unknown:
+            raise ModelError(
+                f"raw_dims names node types not in the metadata: {unknown}"
+            )
+
+        # Input width per type: 2F for typed features (values + missingness),
+        # `hidden` for featureless types carried by a type-level vector.
+        self.featureless = nn.ModuleDict()
+        in_dims: dict[str, int] = {}
+        for node_type in node_types:
+            width = raw_dims.get(node_type, 0)
+            if width == 0:
+                self.featureless[node_type] = TypeLevelEmbedding(hidden)
+                in_dims[node_type] = hidden
+            else:
+                in_dims[node_type] = 2 * width
+
+        self.project = nn.ModuleDict(
+            {t: nn.Linear(in_dims[t], hidden) for t in node_types}
+        )
+        self.conv1 = self._make_conv(triples, hidden, hidden)
+        self.conv2 = self._make_conv(triples, hidden, out)
+        self.norm = nn.ModuleDict({t: nn.LayerNorm(hidden) for t in node_types})
+        self.dropout = nn.Dropout(dropout)
+        self._raw_dims = dict(raw_dims)
+        self._node_types = tuple(node_types)
+        self._out = out
+
+    @staticmethod
+    def _make_conv(
+        triples: list[EdgeTriple], in_dim: int, out_dim: int
+    ) -> HeteroConv:
+        """One message function per relation, summed at the destination.
+
+        ``aggr="sum"`` over relations is what makes this R-GCN rather than a
+        generic hetero GNN: each relation gets its own weight matrix and the
+        destination sums them. SAGEConv supplies the per-relation
+        mean-aggregate-then-linear; the relational part is the per-triple
+        instance plus the sum.
+        """
+        return HeteroConv(
+            {triple: SAGEConv((in_dim, in_dim), out_dim) for triple in triples},
+            aggr="sum",
+        )
+
+    @property
+    def out_dim(self) -> int:
+        return self._out
+
+    def _initial_x(
+        self,
+        features: dict[str, Tensor],
+        num_nodes: dict[str, int],
+    ) -> dict[str, Tensor]:
+        out: dict[str, Tensor] = {}
+        for node_type in self._node_types:
+            count = num_nodes.get(node_type, 0)
+            expected = self._raw_dims.get(node_type, 0)
+
+            if expected == 0:
+                out[node_type] = self.featureless[node_type](count)
+                continue
+
+            x = features.get(node_type)
+            if x is None:
+                raise ModelError(
+                    f"{node_type}: raw_dims declares {expected} features but "
+                    "none were supplied. A silently zero-filled node type would "
+                    "train and score without ever using its features."
+                )
+            if x.shape[0] != count:
+                raise ModelError(
+                    f"{node_type}: {x.shape[0]} feature rows for {count} nodes"
+                )
+            if x.shape[1] != expected:
+                raise ModelError(
+                    f"{node_type}: expected {expected} features, got {x.shape[1]}"
+                )
+            out[node_type] = encode_with_missingness(x)
+        return out
+
+    def forward(
+        self,
+        features: dict[str, Tensor],
+        edge_index: dict[EdgeTriple, Tensor],
+        num_nodes: dict[str, int],
+    ) -> dict[str, Tensor]:
+        x = self._initial_x(features, num_nodes)
+        h = {t: self.dropout(torch.relu(self.project[t](v))) for t, v in x.items()}
+
+        # HeteroConv returns ONLY destination types that received a message. A
+        # batch where a relation sampled nothing therefore drops node types from
+        # the output, and indexing the result directly would KeyError on a batch
+        # that is merely sparse rather than broken. Carry the previous
+        # representation forward instead.
+        h1 = self.conv1(h, edge_index)
+        h = {
+            t: self.norm[t](self.dropout(torch.relu(h1[t]))) if t in h1 else h[t]
+            for t in h
+        }
+        h2 = self.conv2(h, edge_index)
+        return {t: h2.get(t, torch.zeros(0, self._out, device=h[t].device)) for t in h}

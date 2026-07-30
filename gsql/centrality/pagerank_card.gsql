@@ -1,0 +1,173 @@
+/*
+======================================================================
+pagerank_card — REVISED. Weighted PageRank over Card_Card.
+======================================================================
+Writes Card.pagerank and Card.build_id. Nothing else.
+
+======================================================================
+THE CHANGE: cards_left_at_sentinel WAS STRUCTURALLY ALWAYS ZERO
+======================================================================
+The old version did this:
+
+    Start = SELECT c FROM Card:c WHERE c.seen == TRUE;
+    Start = SELECT s FROM Start:s -(Card_Card:e)- Card:t
+            WHERE t.seen == TRUE AND e.weight >= min_weight
+            ACCUM s.@sum_total_wt += e.weight;          <-- reassigns Start
+
+The second statement OVERWRITES Start with the traversal result, which
+contains only cards that have at least one qualifying Card_Card edge,
+i.e. only cards with @sum_total_wt > 0. So the later
+
+    IF s.@sum_total_wt > 0 THEN ... ELSE @@skipped_no_qualifying_edge += 1
+
+can never take the ELSE branch. The counter printed as
+cards_left_at_sentinel was always 0, on every build, regardless of the
+data. In a file whose entire discipline is "read the printed number
+before you trust the output", that is worse than no counter: it reads as
+a passing check.
+
+Fixed by keeping Seen intact and deriving Active from it, so both
+populations are countable. Same arithmetic, same scores, real audit.
+
+Two more counters that have the same defect, for when you get to them:
+  - card_card_with_weights / merchant_merchant_with_weights:
+    pairs_below_min_edge_weight. min_edge_weight defaults to 1 and every
+    accumulated weight is at least 1, so the ELSE is unreachable at the
+    default.
+  - match_parties: parties_with_at_least_one_match. @matched is set on
+    the `t` side only and the dedupe is getvid(v) < getvid(t), so it
+    counts roughly half. Fixed in the revised match_parties.
+
+======================================================================
+FOUR THINGS KEPT FROM THE OLD VERSION, ALL DELIBERATE
+======================================================================
+1. NO PROPAGATION ONTO Payment_Transaction. The kit ends by writing
+   cd_pagerank onto every transaction through an uninitialised
+   MinAccum<FLOAT>, so a transaction with no card edge received the
+   maximum float. pagerank lives on Card. Join on card_number at export.
+
+2. NO v_type / e_type STRING PARAMETERS. Calling the kit's version with
+   v_type="Merchant" computed Merchant PageRank and then still propagated
+   through Card_Send_Transaction, mixing two entity families into one
+   column. The types are literals.
+
+3. SCORES ARE NOT NORMALISED TO SUM TO 1. Each score is roughly
+   (1-damping) + damping * (weighted neighbour mass), so magnitude tracks
+   component size. That is the kit's definition and the parity arm needs
+   it. State it in the report. A component-independent version is a new
+   feature column, not an edit to this one.
+
+4. UNSEEN AND ISOLATED CARDS GET NO SCORE. @sum_score initialises to 1
+   for every vertex, so the kit writes pagerank = 1.0 for any card with
+   no qualifying edge, which lands in the middle of the real distribution
+   and is indistinguishable from a genuine score. Only cards in Active
+   are written; the rest keep -1 and export as NaN.
+
+======================================================================
+READ iterations_run AGAINST iteration_limit
+======================================================================
+Equality means it did NOT converge and the scores are whatever iteration
+25 happened to produce. A non-converged PageRank is not comparable
+across builds, so report it next to the metric or raise the limit.
+
+min_weight MUST EQUAL the value passed to wcc_card. If PageRank sees
+edges WCC did not, pagerank and c_size describe different graphs.
+======================================================================
+V1 CANNOT TAKE A VERTEX-SET VARIABLE AS A TRAVERSAL TARGET
+======================================================================
+This query declares SYNTAX V1 because the propagation loop needs the prime
+operator, and it then wrote
+
+    FROM Seen:s -(Card_Card:e)- Seen:t          <-- V2 only
+
+which TigerGraph rejects with "The query specifies V1 syntax but uses V2
+here." In V1 the right-hand side of an edge pattern must be a vertex TYPE.
+
+Every such target is now the vertex type, with the set membership restated
+as a WHERE predicate. That is exactly equivalent, not an approximation: the
+old header claimed targeting the set directly was an improvement because it
+made the exclusion "structural rather than a filter someone can forget".
+The predicate is back, and it is what makes the query install.
+======================================================================
+
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY pagerank_card(
+    STRING build_id,
+    FLOAT  min_weight = 0,
+    FLOAT  max_change = 0.001,
+    INT    maximum_iteration = 25,
+    FLOAT  damping = 0.85,
+    BOOL   print_results = FALSE,
+    INT    top_k = 100
+) SYNTAX V1 {
+
+  TYPEDEF TUPLE<VERTEX Vertex_ID, FLOAT score> Vertex_Score;
+  HeapAccum<Vertex_Score>(top_k, score DESC) @@top_scores_heap;
+
+  MaxAccum<FLOAT> @@max_diff = 9999;
+  SumAccum<FLOAT> @sum_recvd_score = 0;
+  SumAccum<FLOAT> @sum_score = 1;
+  SumAccum<FLOAT> @sum_total_wt = 0;
+
+  SumAccum<INT>   @@scored, @@skipped_no_qualifying_edge, @@cards_unseen;
+  SumAccum<INT>   @@iterations;
+
+  Seen = SELECT c FROM Card:c WHERE c.seen == TRUE;
+
+  /* weighted degree, computed WITHOUT overwriting Seen */
+  wt = SELECT s FROM Seen:s -(Card_Card:e)- Card:t
+       WHERE t.seen == TRUE AND e.weight >= min_weight
+       ACCUM s.@sum_total_wt += e.weight;
+
+  Active = SELECT c FROM Seen:c WHERE c.@sum_total_wt > 0;
+
+  /* the counter that was dead. Both populations are now real. */
+  skip = SELECT c FROM Seen:c WHERE c.@sum_total_wt == 0
+         POST-ACCUM @@skipped_no_qualifying_edge += 1;
+
+  unseen = SELECT c FROM Card:c WHERE c.seen == FALSE
+           POST-ACCUM @@cards_unseen += 1;
+
+  /* Card_Card is undirected, so if an edge qualifies from s it also
+     qualifies from t. Active is therefore closed under the traversal and
+     no mass leaks out of it. */
+  WHILE @@max_diff > max_change LIMIT maximum_iteration DO
+      @@max_diff = 0;
+      @@iterations += 1;
+      /* `Active:t` would be V2. t.seen AND t.@sum_total_wt > 0 is the
+         definition of Active, so the mass still cannot leak out of it. */
+      V = SELECT s
+          FROM Active:s -(Card_Card:e)- Card:t
+          WHERE t.seen == TRUE AND t.@sum_total_wt > 0
+            AND e.weight >= min_weight
+          ACCUM t.@sum_recvd_score += s.@sum_score * e.weight / s.@sum_total_wt
+          POST-ACCUM s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
+                     s.@sum_recvd_score = 0,
+                     @@max_diff += abs(s.@sum_score - s.@sum_score');
+  END;
+
+  W = SELECT s FROM Active:s
+      POST-ACCUM
+        s.build_id = build_id,
+        s.pagerank = s.@sum_score,
+        @@scored += 1,
+        IF print_results THEN
+            @@top_scores_heap += Vertex_Score(s, s.@sum_score)
+        END;
+
+  PRINT @@scored                      AS cards_scored,
+        @@skipped_no_qualifying_edge   AS cards_seen_but_isolated_left_at_sentinel,
+        @@cards_unseen                 AS cards_unseen_excluded,
+        @@iterations                   AS iterations_run,
+        maximum_iteration              AS iteration_limit,
+        @@max_diff                     AS final_max_change,
+        min_weight                     AS min_weight_used,
+        damping                        AS damping_used,
+        build_id                       AS build_id;
+
+  IF print_results THEN PRINT @@top_scores_heap; END;
+}

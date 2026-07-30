@@ -1,0 +1,210 @@
+/*
+======================================================================
+export_stage2_edges — the graph, as edge lists, for cuGraph
+======================================================================
+One query per call, selected by `relation`, emitting (src, dst, time) for
+one relation of one build. The Stage 2 loader turns these into a
+GPU-resident cuGraph graph.
+
+======================================================================
+WHY getvid AND NOT card_number
+======================================================================
+cuGraph and PyG both need DENSE INTEGER vertex ids. The obvious export
+is the primary id string and a map built in Python — and that map is the
+problem: Payment_Transaction has 27,019,580 vertices, so a host-side
+string->int dict for it is ~2 GB of Python objects on the GPU box, built
+per run, to label structure whose identity is never needed again.
+
+getvid() is TigerGraph's internal integer id. It is dense per SEGMENT
+rather than globally, so it is not directly usable as a [0, N) index —
+but the loader densifies it with one torch.unique per type, which is the
+same primitive BatchIdMap already uses per batch. No host dict, no
+string parsing, and the 27M transaction ids never leave the GPU.
+
+*** THE VERTEX MAPS ARE STILL REQUIRED, for Card and Merchant only. ***
+Embeddings have to join back onto the Stage 1 matrix on card_number and
+merchant_id, so those two types need (getvid, primary_id) pairs. That is
+14,363 + 639 rows, which is nothing. Payment_Transaction, Party and
+Merchant_Category get NO map: nothing joins to them.
+Run export_stage2_vertex_map for those two types.
+
+======================================================================
+*** time IS THE LEAK CONTROL. READ THIS BEFORE CHANGING A time SOURCE. ***
+======================================================================
+Every row's `time` becomes the edge's event_seq in the resident graph,
+and the sampler admits an edge only when time < the seed's cutoff. So
+the column chosen here IS the temporal guarantee.
+
+Two relations need care and they are not interchangeable:
+
+  Has_Interaction_With_Merchant is DEDUPLICATED per pair and carries
+  first_event_seq AND last_event_seq. This exports first_event_seq.
+  Exporting last_event_seq would delete a pair whose most recent
+  transaction is in the future, taking its legitimate past with it — the
+  pair existed from first_event_seq onward and that is what "did these
+  two ever interact before t" means.
+
+  Card_Card has no per-event time at all: its weight is a per-BUILD
+  count of shared merchants. There is no honest value to put in `time`,
+  which is exactly why schema_spec lists it in NOT_TIME_FILTERABLE and
+  why it is absent from the relation list below. Do not add it.
+
+======================================================================
+CUTOFF: NONE, AND DELIBERATELY
+======================================================================
+This exports the FULL relation and lets the sampler filter per seed.
+That is the same decision build_card_merchant_transaction_edges made and
+for the same reason: a cutoff here would bake one snapshot into the
+export, and Stage 2 needs five (train_folds=5) plus val and test. One
+export serves all of them.
+
+The build-scoped relations are the exception — Has_Interaction_With_Merchant
+exists only for the resident build — so `build_id` filters those and is
+ignored by the loaded relations, which have no build_id attribute.
+
+======================================================================
+PAGING
+======================================================================
+Card_Merchant_Transaction is 27,019,580 edges, which will not come back
+in one REST response. `page_start` / `page_size` walk it by getvid of the
+source, so a page is a contiguous vertex range and the caller can tell a
+short page (fine) from a truncated one (not).
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY export_stage2_edges(
+    STRING relation,
+    STRING build_id = "",
+    INT    page_start = 0,
+    INT    page_size = 2000000
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<INT src, INT dst, INT time> EdgeRow;
+  ListAccum<EdgeRow> @@rows;
+  SumAccum<INT> @@emitted;
+  SumAccum<INT> @@skipped_no_time;
+
+  INT page_end = page_start + page_size;
+
+  /* ---- the link-prediction target, 27M edges ---- */
+  IF relation == "Card_Merchant_Transaction" THEN
+    cards = SELECT c FROM Card:c
+            WHERE getvid(c) >= page_start AND getvid(c) < page_end;
+    res = SELECT c FROM cards:c -(Card_Merchant_Transaction>:e)- Merchant:m
+          ACCUM
+            CASE WHEN e.edge_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(c), getvid(m), e.edge_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
+
+  /* ---- transaction-as-vertex path ---- */
+  ELSE IF relation == "Card_Send_Transaction" THEN
+    cards = SELECT c FROM Card:c
+            WHERE getvid(c) >= page_start AND getvid(c) < page_end;
+    res = SELECT c FROM cards:c -(Card_Send_Transaction>:e)- Payment_Transaction:t
+          ACCUM
+            CASE WHEN e.edge_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(c), getvid(t), e.edge_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
+
+  ELSE IF relation == "Transaction_To_Merchant" THEN
+    txns = SELECT t FROM Payment_Transaction:t
+           WHERE getvid(t) >= page_start AND getvid(t) < page_end;
+    res = SELECT t FROM txns:t -(Transaction_To_Merchant>:e)- Merchant:m
+          ACCUM
+            CASE WHEN e.edge_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(t), getvid(m), e.edge_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
+
+  /* ---- deduplicated pair relation. first_event_seq, NOT last. ---- */
+  ELSE IF relation == "Has_Interaction_With_Merchant" THEN
+    cards = SELECT c FROM Card:c
+            WHERE getvid(c) >= page_start AND getvid(c) < page_end;
+    res = SELECT c FROM cards:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+          WHERE e.build_id == build_id
+          ACCUM
+            CASE WHEN e.first_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(c), getvid(m), e.first_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
+
+  /* ---- ownership and category. Static, so event_seq is a lower bound
+          on observability rather than an event time; that is what the
+          loader stamps and it is admitted by every later cutoff. ---- */
+  ELSE IF relation == "Party_Has_Card" THEN
+    parties = SELECT p FROM Party:p
+              WHERE getvid(p) >= page_start AND getvid(p) < page_end;
+    res = SELECT p FROM parties:p -(Party_Has_Card>:e)- Card:c
+          ACCUM @@rows += EdgeRow(getvid(p), getvid(c), e.edge_event_seq),
+                @@emitted += 1;
+
+  ELSE IF relation == "Party_Is_Merchant" THEN
+    parties = SELECT p FROM Party:p
+              WHERE getvid(p) >= page_start AND getvid(p) < page_end;
+    res = SELECT p FROM parties:p -(Party_Is_Merchant>:e)- Merchant:m
+          ACCUM @@rows += EdgeRow(getvid(p), getvid(m), e.edge_event_seq),
+                @@emitted += 1;
+
+  ELSE IF relation == "Merchant_Assigned" THEN
+    merchants = SELECT m FROM Merchant:m
+                WHERE getvid(m) >= page_start AND getvid(m) < page_end;
+    res = SELECT m FROM merchants:m -(Merchant_Assigned:e)- Merchant_Category:k
+          ACCUM @@rows += EdgeRow(getvid(m), getvid(k), e.edge_event_seq),
+                @@emitted += 1;
+
+  ELSE
+    PRINT "unknown relation" AS ABORT_unknown_relation, relation AS requested;
+  END;
+
+  PRINT @@rows            AS edges,
+        @@emitted         AS rows_returned,
+        @@skipped_no_time AS skipped_unknown_event_seq_MUST_BE_ZERO,
+        relation          AS relation,
+        page_start        AS page_start,
+        page_size         AS page_size;
+}
+
+
+USE GRAPH TF_GNN
+
+/*
+======================================================================
+export_stage2_vertex_map — (getvid, primary_id) for Card and Merchant
+======================================================================
+The ONLY two types that need one, because the embeddings join back onto
+the Stage 1 matrix on card_number and merchant_id. 14,363 + 639 rows.
+
+Payment_Transaction deliberately has no map: its identity is never
+needed downstream, and a 27M-row map would be the single largest
+host-side structure in Stage 2 for no purpose.
+======================================================================
+*/
+CREATE OR REPLACE QUERY export_stage2_vertex_map(
+    STRING node_type
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<INT vid, STRING key> VertexRow;
+  ListAccum<VertexRow> @@rows;
+  SumAccum<INT> @@emitted;
+
+  IF node_type == "Card" THEN
+    res = SELECT c FROM Card:c
+          POST-ACCUM @@rows += VertexRow(getvid(c), c.card_number),
+                     @@emitted += 1;
+  ELSE IF node_type == "Merchant" THEN
+    res = SELECT m FROM Merchant:m
+          POST-ACCUM @@rows += VertexRow(getvid(m), m.id),
+                     @@emitted += 1;
+  ELSE
+    PRINT "only Card and Merchant have maps" AS ABORT_unknown_node_type,
+          node_type AS requested;
+  END;
+
+  PRINT @@rows    AS vertices,
+        @@emitted AS rows_returned,
+        node_type AS node_type;
+}

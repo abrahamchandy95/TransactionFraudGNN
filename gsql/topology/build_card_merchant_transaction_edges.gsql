@@ -1,0 +1,177 @@
+/*
+======================================================================
+build_card_merchant_transaction_edges
+======================================================================
+Materialises Card_Merchant_Transaction (and, free, its REVERSE_EDGE
+Merchant_Transaction_From_Card) from data ALREADY IN THE GRAPH.
+
+27,019,580 edges each way = 54,039,160 objects. Both counts were 0
+before this query existed.
+
+======================================================================
+WHY THIS EXISTS INSTEAD OF A LOADING JOB
+======================================================================
+The canonical route is tf_gnn_loader_v2's loading job, and that route
+was never broken -- it was DELIBERATELY OMITTED. Four sites say so:
+
+  gsql/loading_jobs.gsql:80    "DECLARED BUT DELIBERATELY SKIPPED, so no
+                                job exists yet: Card_Merchant_Transaction
+                                -- Stage 2 only, 54M edges nothing reads"
+  gsql/loading_jobs.gsql:331   the commented-out block, WITH the exact
+                                VALUES line to restore
+  sql/postgres/080_...:183     the view already selects every column
+  src/.../postgres/export.py:311  "absent by design"
+
+So this is NOT a data-generation bug (PhantomLedger emitted all
+27,019,580 rows and they loaded) and NOT a data-loading bug. The loader
+block has now also been restored upstream, so a future FULL RELOAD gets
+these edges without this query. This query is what unblocks Stage 2 on
+the CURRENT instance, where:
+
+  - artifacts/tf_gnn_load/ is empty: the PSV shards were cleaned up, so
+    the loader route means re-exporting 27M rows from PostgreSQL and
+    re-uploading them.
+  - PostgreSQL is not reachable from here anyway.
+
+And it needs neither, because schema r3 change 1 DENORMALISED the join
+keys onto the fact vertex. Every column the edge declares is already an
+attribute of Payment_Transaction:
+
+  edge attribute      source
+  ------------------  ---------------------------------
+  FROM Card           traversed, not looked up (see below)
+  TO   Merchant       traversed, not looked up
+  transaction_id      t.id            (the DISCRIMINATOR)
+  edge_unix_time      t.unix_time
+  edge_event_seq      t.event_seq
+  amount              t.amount
+  split_id            t.split_id
+  is_online           t.is_online
+  use_chip            t.use_chip
+  error               t.error
+
+The endpoints are NOT resolved from t.card_number / t.merchant_id by
+primary-id lookup. Card_Send_Transaction and Transaction_To_Merchant
+already loaded, so the two-hop pattern below binds c, t and m together
+and hands the vertices straight to INSERT. The denormalised strings are
+what make this possible without a lookup; they are not read here.
+
+======================================================================
+*** THERE IS NO CUTOFF PARAMETER, AND THAT IS A LOAD-BEARING DECISION ***
+======================================================================
+Every OTHER edge-building query in this repo filters
+`t.event_seq < cutoff_event_seq`. THIS ONE MUST NOT, for three reasons:
+
+  1. It is a LOADED relation, not a derived one. It mirrors the
+     transaction table one-for-one. It declares no build_id attribute
+     and reset_build does not delete it (verified: reset_build deletes
+     Card_Card, Merchant_Merchant, Has_Interaction_With_Merchant and
+     Community, and nothing else). A cutoff here would produce a
+     build-scoped edge with no way to record which build it belongs to
+     and no way to clear it -- silent cross-build contamination, which
+     is the exact failure the -1 convention exists to prevent.
+
+  2. Has_Interaction_With_Merchant IS the cutoff guard for Stage 1.
+     Card_Card and Merchant_Merchant derive from it, so Stage 1 stays
+     cutoff-correct by construction whatever this edge contains. No
+     Stage 1 query reads this relation -- card_merchant_degree_stats
+     pins its edge type SPECIFICALLY so that this edge appearing cannot
+     change a Stage 1 number.
+
+  3. Stage 2 needs the full history to sample from, then filters at
+     sample time.
+
+*** THE COST OF 3, STATED PLAINLY: THE CUTOFF DISCIPLINE MOVES TO THE
+    SAMPLER. *** These 27M edges span the whole dataset, evaluation rows
+    included. Any Stage 2 sampler that does not filter
+    `edge_event_seq < seed_event_seq` per DECISIONS_LEAK_CONTROL D3a
+    sees the future in every batch. That is leak rule 1: it INFLATES the
+    metric and it is SILENT. It cannot be caught by inspecting this
+    query, because this query is correct. It is caught by D7's
+    permutation control, or not at all.
+
+    Do not "fix" this by adding a cutoff here. Fix it in the sampler.
+
+======================================================================
+IDEMPOTENT
+======================================================================
+TigerGraph upserts on (FROM, TO, DISCRIMINATOR), and the discriminator
+is transaction_id, which is unique per transaction. Re-running inserts
+the same 27M edges with the same values. Safe to re-run after a partial
+failure, and safe to run the subsample first and the full pass after.
+
+======================================================================
+VERIFY ON A SUBSAMPLE FIRST -- only_batch
+======================================================================
+27M inserts is not the place to discover a syntax error. GSQL's INSERT
+with a DISCRIMINATOR attribute named in the attribute list is the part
+worth proving before committing.
+
+    only_batch = -1   all batches (the real run)
+    only_batch = k    batch k alone
+
+So `num_of_batches=1000, only_batch=0` touches ~14 cards and ~27,000
+edges. Read edges_inserted, confirm it is nonzero and roughly
+transactions_scanned, then re-run with only_batch=-1.
+
+======================================================================
+BATCHING
+======================================================================
+Batched on Card getvid, the same idiom build_interaction_edges uses and
+for the same reason: it bounds the write set per pass. Unlike that
+query there are no MapAccums to bound here -- the INSERT happens inside
+ACCUM per matched path, so memory is already flat -- but the batches
+keep any single transaction's write set small and make a failure cheap
+to resume.
+
+The hub is a MERCHANT (one serves 51% of all cards), and the merchant is
+the pattern's ENDPOINT, not its seed, so no batch explodes. Cards are
+even: 14,363 cards, ~1,880 transactions each.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY build_card_merchant_transaction_edges(
+    INT num_of_batches = 10,
+    INT only_batch     = -1
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  SumAccum<INT> @@edges_inserted;
+  SumAccum<INT> @@txns_scanned;
+  /* event_seq 0 is the "predates observation" sentinel. It is not
+     supposed to occur -- event_seq is a dense rank from 1 -- but an edge
+     carrying 0 would pass `edge_event_seq < seed_event_seq` for every
+     seed, i.e. it would be admitted to every Stage 2 sample with no
+     temporal constraint at all. Count it so the gate aborts rather than
+     letting it through silently. */
+  SumAccum<INT> @@unknown_event_seq;
+
+  FOREACH i IN RANGE[0, num_of_batches-1] DO
+
+    IF only_batch < 0 OR only_batch == i THEN
+
+      card_batch = SELECT c FROM Card:c
+                   WHERE getvid(c) % num_of_batches == i;
+
+      ins = SELECT c
+            FROM card_batch:c -(Card_Send_Transaction>:e1)- Payment_Transaction:t
+                         -(Transaction_To_Merchant>:e2)- Merchant:m
+            ACCUM
+              @@txns_scanned += 1,
+              CASE WHEN t.event_seq == 0 THEN @@unknown_event_seq += 1 END,
+              INSERT INTO Card_Merchant_Transaction
+                (FROM, TO, transaction_id, edge_unix_time, edge_event_seq,
+                 amount, split_id, is_online, use_chip, error)
+                VALUES (c, m, t.id, t.unix_time, t.event_seq,
+                        t.amount, t.split_id, t.is_online, t.use_chip, t.error),
+              @@edges_inserted += 1;
+    END;
+  END;
+
+  PRINT @@edges_inserted     AS edges_inserted,
+        @@txns_scanned       AS transactions_scanned,
+        @@unknown_event_seq  AS txns_with_unknown_event_seq_MUST_BE_ZERO,
+        num_of_batches       AS batches_used,
+        only_batch           AS only_batch;
+}

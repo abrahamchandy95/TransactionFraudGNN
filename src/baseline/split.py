@@ -1,0 +1,113 @@
+"""Partition the assembled matrix on split_id.
+
+WHY NOT THE FLAG TRIPLET
+------------------------
+The previous version split on ``is_train`` / ``is_val`` / ``is_test``. Schema
+r3 deleted all three: ``split_id is the ONLY split attribute. The
+is_train/is_val/is_test triplet is gone: it existed so kit queries could run
+unmodified, and no kit query runs unmodified.``
+
+One signed column is also strictly safer than three booleans. A row can be in
+two flags at once, or in none, and both states are representable; with a single
+``split_id`` neither is. The old loader checked for exactly-one-of-three
+precisely because the representation allowed the error.
+
+WHY split_id IS SIGNED, AND WHY -1 STOPS THE RUN
+------------------------------------------------
+It was UINT, whose implicit default is 0, and 0 means TRAIN. A row the loader
+forgot was silently a training row with no way to detect it. Signed with a -1
+default makes the omission detectable, so an unset row is dropped loudly here
+rather than quietly trained on.
+"""
+
+from __future__ import annotations
+
+from typing import TypedDict, cast
+
+import pandas as pd
+
+from baseline.types import PARTS, Part, Partitions
+from tfgnn.features_meta import LABEL, SPLIT, SPLIT_IDS
+
+
+class SplitPlan(TypedDict):
+    train_id: int
+    val_id: int
+    test_id: int
+
+
+def split(frame: pd.DataFrame, plan: SplitPlan) -> Partitions[pd.DataFrame]:
+    if SPLIT not in frame.columns:
+        raise ValueError(
+            f"the assembled matrix has no {SPLIT!r} column. Schema r3 replaced "
+            "the is_train/is_val/is_test triplet with one signed split_id."
+        )
+    ids = frame[SPLIT].astype("int64")
+
+    unset = int((ids < 0).sum())
+    if unset:
+        raise ValueError(
+            f"{unset:,} rows have split_id < 0, which means the loader did not "
+            "assign them. Under the old UINT column they would have been "
+            "silently trained on as split 0. Fix the loader; do not default "
+            "them here."
+        )
+
+    wanted = {"train": plan["train_id"], "val": plan["val_id"], "test": plan["test_id"]}
+    unknown = sorted(set(ids.unique().tolist()) - set(wanted.values()))
+    if unknown:
+        raise ValueError(
+            f"split_id values {unknown} are not in the configured plan "
+            f"{wanted}. Every row must land in exactly one partition."
+        )
+
+    frames: dict[Part, pd.DataFrame] = {}
+    for part in PARTS:
+        frames[part] = frame.loc[ids == wanted[part]].copy()
+
+    partitions = Partitions(
+        train=frames["train"], val=frames["val"], test=frames["test"]
+    )
+
+    covered = sum(len(partitions[part]) for part in PARTS)
+    if covered != len(frame):
+        raise ValueError(
+            f"partitions cover {covered:,} of {len(frame):,} rows. "
+            "A row is missing from every split."
+        )
+
+    print("split summary (split_id from TigerGraph):")
+    for part in PARTS:
+        current = partitions[part]
+        positives = int(cast(int, current[LABEL].sum()))
+        rate = positives / len(current) if len(current) else 0.0
+        print(
+            f"  {part:5s} split_id={wanted[part]} rows={len(current):>12,} "
+            f"fraud={positives:>8,} ({100.0 * rate:.4f}%)"
+        )
+        if current.empty:
+            raise ValueError(f"{part} partition is empty")
+        if positives == 0:
+            raise ValueError(
+                f"{part} partition has no fraud examples, so its AUCPR is "
+                "undefined"
+            )
+
+    ordering = [
+        (part, int(cast(int, partitions[part]["event_seq"].min())))
+        for part in PARTS
+        if "event_seq" in frame.columns
+    ]
+    if len(ordering) == 3:
+        starts = [value for _, value in ordering]
+        if starts != sorted(starts):
+            raise ValueError(
+                f"splits are not in time order by event_seq: {ordering}. The "
+                "comparison assumes train precedes val precedes test."
+            )
+        print(f"  event_seq starts in order: {ordering}")
+
+    default_ids = dict(SPLIT_IDS)
+    if wanted != default_ids:
+        print(f"  ! non-default split ids in use: {wanted} (schema says {default_ids})")
+    return partitions

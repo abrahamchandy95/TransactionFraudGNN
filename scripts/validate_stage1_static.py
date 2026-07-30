@@ -1,0 +1,828 @@
+#!/usr/bin/env python
+"""Offline checks over the GSQL and the Python that drives it.
+
+Everything here runs without a TigerGraph connection, and each check exists
+because the corresponding bug was actually present in this repository:
+
+1. REGISTRY PATHS RESOLVE. Every one of the eleven paths in the previous
+   gsql_paths.py pointed at a file that does not exist.
+
+2. DECLARED QUERY NAMES MATCH THE CREATE STATEMENTS. The registry tells the
+   installer what to INSTALL; a name that does not match a CREATE is a query
+   that never gets a REST endpoint.
+
+3. ACCUMULATORS ARE DECLARED. stamp_same_as_provenance referenced seven
+   undeclared globals and therefore did not install at all.
+
+4. ATTRIBUTES EXIST IN THE SCHEMA. Three queries wrote
+   Merchant.distinct_location_count, which schema r3 never declared -- and one
+   of the three is the only query that sets Card.seen, which fourteen other
+   queries filter on.
+
+5. PIPELINE CALLS NAME REAL QUERIES WITH REAL PARAMETERS. All forty calls in
+   the previous pipeline named suffixed queries that no longer exist. A
+   parameter typo is the quieter version: TigerGraph ignores unknown query
+   parameters, so a misspelled one silently takes its default.
+
+6. NO VERTEX-SET VARIABLE IS NAMED AFTER A GSQL KEYWORD. `batch = SELECT ...`
+   does not parse, and neither does `sample`. Three queries used `batch`.
+
+7. NO V1 QUERY USES A V2 TRAVERSAL TARGET. In SYNTAX V1 the right-hand side of
+   an edge pattern must be a vertex TYPE; a vertex-set variable there is V2 and
+   TigerGraph rejects the whole query. Five queries did it, including both WCCs
+   and both PageRanks -- and wcc_card's header presented it as an improvement.
+
+8. THE COLUMN CONTRACT IS SELF-CONSISTENT. Importing features_meta runs its
+   own assertions; this reports them as a check.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from tfgnn.tigergraph import gsql_paths  # noqa: E402
+from tfgnn.tigergraph.plan import Build  # noqa: E402
+
+
+_QUERY = re.compile(
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:DISTRIBUTED\s+)?QUERY\s+"
+    r"([A-Za-z_]\w*)\s*\(",
+    re.IGNORECASE,
+)
+_ACCUM_DECL = re.compile(
+    r"\b(?:Sum|Min|Max|Avg|Or|And|Set|List|Map|Heap|Array|Bitwise\w*|Group\w*)"
+    r"Accum\s*(?:<[^;]*?>)?\s*(?:\([^)]*\))?\s*([^;]*);",
+    re.S,
+)
+_ACCUM_NAME = re.compile(r"(@@?[A-Za-z_]\w*)")
+_TYPES = "UINT|INT|STRING|DOUBLE|FLOAT|BOOL|DATETIME"
+
+# TUPLE field access and GSQL methods look like attribute access but are not.
+_BUILTIN_MEMBERS = frozenset(
+    {
+        "outdegree",
+        "indegree",
+        "size",
+        "clear",
+        "get",
+        "containsKey",
+        "contains",
+        "pop",
+        "top",
+        "type",
+        "keys",
+        "remove",
+        "add",
+        "update",
+        "setAttr",
+        "getAttr",
+        "filter",
+        "neighbors",
+        "neighborAttribute",
+        "ver",
+        "str",
+    }
+)
+
+
+# Names that cannot be a vertex-set variable, ESTABLISHED EMPIRICALLY by
+# feeding `<name> = SELECT c FROM Card:c LIMIT 1;` to the parser -- 43 of 76
+# plausible candidates. Guessing from the parser's expected-token list does
+# NOT work: `all`, `init`, `path` and `union`-adjacent words like `on` and
+# `by` appear in that list and are perfectly legal here, while `filter`,
+# `order` and `collect` are not. assert_cardinality's `all = SELECT ...`
+# installs cleanly, so a guessed list produces false failures on working
+# queries. Re-derive this list against a new TigerGraph version rather than
+# extending it by intuition.
+_RESERVED = frozenset(
+    {
+        "accum", "and", "any", "avg", "batch", "break", "case", "coalesce",
+        "collect", "continue", "count", "delete", "edge", "false", "filter",
+        "foreach", "having", "intersect", "isempty", "limit", "max", "min",
+        "minus", "not", "null", "or", "order", "print", "raise", "return",
+        "sample", "select", "set", "static", "stdev", "sum", "trim", "true",
+        "try", "union", "vertex", "where", "while",
+    }
+)
+
+# `name = SELECT ...` at the start of a statement.
+_ASSIGNMENT = re.compile(r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*SELECT\b", re.IGNORECASE)
+
+# The target side of an edge pattern: -( ... )- Name:alias
+_TRAVERSAL_TARGET = re.compile(r"-\s*\([^)]*\)\s*-\s*(?:>\s*)?([A-Za-z_]\w*)\s*:")
+
+_SYNTAX_V1 = re.compile(r"\bSYNTAX\s+V1\b", re.IGNORECASE)
+
+
+class Failure(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Query:
+    name: str
+    parameters: set[str]
+    path: Path
+
+
+def strip_comments(text: str) -> str:
+    """Blank out comments while PRESERVING offsets and line breaks.
+
+    Replacing a block comment with a single space shifts every offset after
+    it, so reported line numbers pointed into the wrong part of the file --
+    which is worse than no line number, because it sends you to a line that
+    looks fine. Each comment character becomes a space and each newline
+    survives, so offsets and line numbers stay exact.
+    """
+
+    def blank(match: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+
+    text = re.sub(r"/\*.*?\*/", blank, text, flags=re.S)
+    return re.sub(r"//[^\n]*", blank, text)
+
+
+def _balanced(text: str, opening: int, open_char: str, close_char: str) -> int:
+    depth = 0
+    index = opening
+    while index < len(text):
+        if text[index] == open_char:
+            depth += 1
+        elif text[index] == close_char:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    raise Failure(f"unbalanced {open_char}{close_char} from offset {opening}")
+
+
+def schema_attributes() -> set[str]:
+    text = strip_comments(gsql_paths.gsql_path("schema").read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for match in re.finditer(
+        r"ADD\s+VERTEX\s+\w+\s*\((.*?)\)\s*WITH", text, re.S | re.I
+    ):
+        for line in match.group(1).split(","):
+            found = re.match(r"\s*(?:PRIMARY_ID\s+)?([A-Za-z_]\w*)\s+", line)
+            if found:
+                names.add(found.group(1))
+    for match in re.finditer(
+        r"ADD\s+(?:DIRECTED|UNDIRECTED)\s+EDGE\s+\w+\s*\((.*?)\)\s*(?:WITH|;)",
+        text,
+        re.S | re.I,
+    ):
+        for line in match.group(1).split(","):
+            found = re.match(rf"\s*([A-Za-z_]\w*)\s+(?:{_TYPES})", line)
+            if found:
+                names.add(found.group(1))
+        for extra in re.findall(rf"DISCRIMINATOR\(\s*(\w+)\s+(?:{_TYPES})", match.group(1)):
+            names.add(extra)
+    if not names:
+        raise Failure("could not parse any attributes out of schema.gsql")
+    return names
+
+
+def parse_queries(path: Path) -> list[Query]:
+    text = strip_comments(path.read_text(encoding="utf-8"))
+    queries: list[Query] = []
+    for match in _QUERY.finditer(text):
+        open_paren = text.index("(", match.end() - 1)
+        close_paren = _balanced(text, open_paren, "(", ")")
+        signature = text[open_paren + 1 : close_paren]
+
+        parameters: set[str] = set()
+        for chunk in signature.split(","):
+            found = re.match(rf"\s*(?:{_TYPES})\s+([A-Za-z_]\w*)", chunk.strip())
+            if found:
+                parameters.add(found.group(1))
+        queries.append(Query(match.group(1), parameters, path))
+    return queries
+
+
+def check_registry() -> dict[str, Query]:
+    problems: list[str] = []
+    catalogue: dict[str, Query] = {}
+
+    for spec in gsql_paths.all_specs():
+        path = gsql_paths.gsql_root() / spec.relpath
+        if not path.is_file():
+            problems.append(f"{spec.name}: registry points at a missing file {path}")
+            continue
+        if spec.group == gsql_paths.SCHEMA:
+            continue
+
+        found = parse_queries(path)
+        names = {query.name for query in found}
+        declared = set(spec.queries)
+
+        for missing in sorted(declared - names):
+            problems.append(
+                f"{spec.name}: registry claims query {missing!r} but "
+                f"{spec.relpath} does not create it (creates: {sorted(names)})"
+            )
+        for extra in sorted(names - declared):
+            problems.append(
+                f"{spec.name}: {spec.relpath} creates {extra!r}, which the "
+                "registry does not list, so the installer will never INSTALL it"
+            )
+        for query in found:
+            catalogue[query.name] = query
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(f"  registry: {len(gsql_paths.all_specs())} scripts, {len(catalogue)} queries")
+    return catalogue
+
+
+def check_accumulators() -> None:
+    problems: list[str] = []
+    for spec in gsql_paths.all_specs():
+        if spec.group == gsql_paths.SCHEMA:
+            continue
+        path = gsql_paths.gsql_root() / spec.relpath
+        text = strip_comments(path.read_text(encoding="utf-8"))
+
+        for match in _QUERY.finditer(text):
+            brace = text.index("{", _balanced(text, text.index("(", match.end() - 1), "(", ")"))
+            body = text[brace : _balanced(text, brace, "{", "}") + 1]
+
+            declared: set[str] = set()
+            for declaration in _ACCUM_DECL.finditer(body):
+                declared.update(_ACCUM_NAME.findall(declaration.group(1)))
+            used = set(_ACCUM_NAME.findall(body))
+            for name in sorted(used - declared):
+                problems.append(
+                    f"{spec.relpath}:{match.group(1)}: accumulator {name} is "
+                    "used but never declared, so the query will not install"
+                )
+    if problems:
+        raise Failure("\n".join(problems))
+    print("  accumulators: every @ and @@ name is declared in its own query")
+
+
+def check_attributes(known: set[str]) -> None:
+    problems: list[str] = []
+    for spec in gsql_paths.all_specs():
+        if spec.group == gsql_paths.SCHEMA:
+            continue
+        path = gsql_paths.gsql_root() / spec.relpath
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\b([A-Za-z]\w{0,14})\.([A-Za-z_]\w*)\b", text):
+            alias, attribute = match.group(1), match.group(2)
+            if attribute in known or attribute in _BUILTIN_MEMBERS:
+                continue
+            if alias in {"e", "s", "t", "v"} or len(alias) <= 12:
+                problems.append(
+                    f"{spec.relpath}: {alias}.{attribute} -- {attribute!r} is "
+                    "not an attribute of any vertex or edge type in schema.gsql"
+                )
+    if problems:
+        raise Failure("\n".join(sorted(set(problems))))
+    print(f"  attributes: every reference resolves against {len(known)} schema names")
+
+
+def check_pipeline(catalogue: dict[str, Query]) -> None:
+    from tfgnn.tigergraph.pipeline import PIPELINE_ADAPTER, build_calls
+    from common.config import load_raw_config
+
+    config = load_raw_config()
+    plan = PIPELINE_ADAPTER.validate_python(config["stage1_pipeline"])
+
+    # Build a probe plan that exercises every optional branch too, so a param
+    # typo in a disabled family is still caught.
+    exhaustive = dict(plan)
+    exhaustive["optional"] = {
+        **plan["optional"],
+        "louvain": True,
+        "kcore": True,
+        "card_interval_max": True,
+    }
+    exhaustive["identity"] = {**plan["identity"], "enabled": True}
+
+    probe = Build("b_probe", 1234, "literal:1234", (0,))
+    calls = build_calls(exhaustive, probe)  # type: ignore[arg-type]
+
+    problems: list[str] = []
+    for call in calls:
+        query = catalogue.get(call.name)
+        if query is None:
+            problems.append(
+                f"pipeline calls {call.name!r}, which no GSQL file creates"
+            )
+            continue
+        unknown = sorted(set(call.params) - query.parameters)
+        if unknown:
+            problems.append(
+                f"{call.name}: pipeline passes parameters {unknown} that the "
+                f"query does not declare. TigerGraph ignores unknown "
+                f"parameters, so these would silently take their defaults. "
+                f"Declared: {sorted(query.parameters)}"
+            )
+
+    # EVERY QUERY THE CONFIGURED PLAN CALLS MUST BE INSTALLED BY THE COMMAND THE
+    # RUNBOOK TELLS PEOPLE TO USE. Two real bugs of this shape:
+    #
+    #   projection_weight_histogram stayed OPTIONAL from its days as a by-hand
+    #   diagnostic after the pipeline started calling it unconditionally.
+    #
+    #   config.yaml enables optional.louvain, so build_calls emits louvain_card /
+    #   louvain_merchant, but both are OPTIONAL scripts and `make stage1-install`
+    #   installed the CORE group only. run_stage1.sh would have died on a missing
+    #   REST endpoint partway into the first build, AFTER reset_build destroyed
+    #   the previous one. It never bit because the archived runs went through
+    #   run_all.sh, which passes --include-optional.
+    #
+    # Neither is visible to the catalogue check above: that is built from every
+    # spec regardless of group, so the query exists -- it is just not installed.
+    #
+    # This asserts the property that actually matters, against the CONFIGURED
+    # plan rather than a minimal one: install_gsql's default set covers every
+    # call. install_gsql derives that set from build_calls, so this passes by
+    # construction while the derivation is right -- and fails the moment the
+    # query-to-script mapping or the group assignment breaks it.
+    from tfgnn.tigergraph.install_gsql import default_scripts
+
+    installed = {
+        query
+        for name in default_scripts(include_optional=False, include_stage2=False)
+        for query in gsql_paths.spec(name).queries
+    }
+    for call in build_calls(plan, probe):  # type: ignore[arg-type]
+        if call.name not in installed:
+            problems.append(
+                f"the pipeline calls {call.name!r} with the config on disk, but "
+                "install_gsql's default set does not install it. "
+                "`make stage1-install` would leave it without a REST endpoint "
+                "and the build would fail partway in, after reset_build. Either "
+                "move its ScriptSpec to CORE, or make sure install_gsql."
+                "plan_queries() reaches the call."
+            )
+
+    # The same guarantee for the queries build_calls does NOT emit: the load gate
+    # and everything the exporter calls by name.
+    for name in (
+        "assert_cardinality",
+        "derive_build_plan",
+        "export_transaction_rows",
+    ):
+        if name not in installed:
+            problems.append(
+                f"{name!r} is called by the exporter or the load gate but is not "
+                "in install_gsql's default set"
+            )
+
+    # The export and validate queries the other stages call by name.
+    from tfgnn.features_meta import DIMENSION_TABLES, PAIR_TABLES
+
+    for name in (
+        "assert_cardinality",
+        "derive_build_plan",
+        "export_transaction_rows",
+        *DIMENSION_TABLES,
+        # The pair table is exported by the same per-build path but is not a
+        # DIMENSION_TABLE, so it needs naming separately or nothing checks that
+        # the exporter's own call has a query behind it.
+        *PAIR_TABLES,
+    ):
+        if name not in catalogue:
+            problems.append(f"{name!r} is called by the exporter but never created")
+
+    for name, (_, _) in DIMENSION_TABLES.items():
+        query = catalogue.get(name)
+        if query is not None and "build_id" not in query.parameters:
+            problems.append(
+                f"{name} does not take build_id, but the exporter passes it"
+            )
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        f"  pipeline: {len(calls)} calls (all optional families forced on), "
+        "every query and parameter name resolves"
+    )
+
+
+def check_reserved_words() -> None:
+    problems: list[str] = []
+    for spec in gsql_paths.all_specs():
+        if spec.group == gsql_paths.SCHEMA:
+            continue
+        path = gsql_paths.gsql_root() / spec.relpath
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        for match in _ASSIGNMENT.finditer(text):
+            name = match.group(1)
+            if name.lower() in _RESERVED:
+                problems.append(
+                    f"{spec.relpath}: `{name} = SELECT ...` -- {name!r} is a "
+                    "GSQL keyword, so the query will not parse. Rename it."
+                )
+    if problems:
+        raise Failure("\n".join(problems))
+    print("  reserved words: no vertex-set variable shadows a GSQL keyword")
+
+
+def check_v1_traversal_targets(vertex_types: set[str]) -> None:
+    """A V1 query may only traverse INTO a vertex type, never a set variable.
+
+    Core failures block. Optional and Stage-2 failures are reported and do not
+    block, because they are not installed by the default run -- but they are
+    real, and every one of them must be fixed before that family is enabled.
+    louvain in particular is the documented remedy when wcc_card reports one
+    giant component, so a broken louvain is a broken escape hatch.
+    """
+    problems: list[str] = []
+    deferred: list[str] = []
+    for spec in gsql_paths.all_specs():
+        if spec.group == gsql_paths.SCHEMA:
+            continue
+        path = gsql_paths.gsql_root() / spec.relpath
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        if not _SYNTAX_V1.search(text):
+            continue
+        for match in _TRAVERSAL_TARGET.finditer(text):
+            target = match.group(1)
+            if target in vertex_types:
+                continue
+            line = text[: match.start()].count("\n") + 1
+            bucket = problems if spec.group == gsql_paths.CORE else deferred
+            bucket.append(
+                f"{spec.relpath}:{line}: SYNTAX V1 query traverses into "
+                f"{target!r}, which is not a vertex type. A vertex-set "
+                "variable as a traversal target is V2 syntax and TigerGraph "
+                'rejects the query with "The query specifies V1 syntax but '
+                'uses V2 here." Target the vertex type and restate the set '
+                "membership as a WHERE predicate."
+            )
+    if problems:
+        raise Failure("\n".join(problems))
+    if deferred:
+        names = sorted({item.split(":")[0] for item in deferred})
+        print(
+            f"  V1 traversals: core is clean; {len(deferred)} violations remain "
+            f"in {len(names)} NON-CORE files, which are not installed by the "
+            "default run:"
+        )
+        for name in names:
+            print(f"      {name}")
+        print(
+            "      Each needs the same fix as wcc_card: target the vertex type "
+            "and\n      restate set membership as a predicate. kcore and the "
+            "hierarchical\n      sweeps additionally need an OrAccum flag, "
+            "because their target set\n      SHRINKS and cannot be written as "
+            "a static predicate."
+        )
+    else:
+        print("  V1 traversals: every SYNTAX V1 target is a vertex type")
+
+
+def schema_vertex_types() -> set[str]:
+    text = strip_comments(gsql_paths.gsql_path("schema").read_text(encoding="utf-8"))
+    return set(re.findall(r"ADD\s+VERTEX\s+(\w+)", text, re.I))
+
+
+def check_contract() -> None:
+    from tfgnn.features_meta import (
+        AGGREGATE_FEATURES,
+        ALL_FEATURE_COLUMNS,
+        ASSEMBLED_COLUMNS,
+        GRAPH_FEATURES,
+        variant_columns,
+    )
+
+    total = len(variant_columns("raw_plus_graph"))
+    if total != len(ALL_FEATURE_COLUMNS):
+        raise Failure("raw_plus_graph does not cover every feature column")
+    print(
+        f"  contract: {len(ASSEMBLED_COLUMNS)} columns, "
+        f"{len(AGGREGATE_FEATURES)} aggregate + {len(GRAPH_FEATURES)} graph "
+        f"= {total} features"
+    )
+
+
+def check_fold_boundaries() -> None:
+    """fold_boundaries against every fold_source, with no connection.
+
+    This path is otherwise untested offline: the smoke test drives build_plan
+    with the default train_folds=1, so the whole forward-chaining expansion --
+    the change that produced the +0.0286 graph lift -- never runs there.
+
+    The cases below are the ones where being wrong is silent. A boundary off by
+    one fold withholds the wrong rows from training, and nothing downstream
+    reports it as anything but a slightly different row count.
+    """
+    from tfgnn.tigergraph.plan import (
+        BuildPlanError,
+        LoadFacts,
+        build_plan,
+        fold_boundaries,
+    )
+
+    def facts(folds: dict[int, int], fold_rows: dict[int, int]) -> LoadFacts:
+        # 1,000 training rows at ranks 1..1000, val at 1001, test at 1501.
+        return LoadFacts(
+            total_transactions=2000,
+            split_first_event_seq={0: 1, 1: 1001, 2: 1501},
+            split_last_event_seq={0: 1000, 1: 1500, 2: 2000},
+            split_rows={0: 1000, 1: 500, 2: 500},
+            split_frauds={0: 10, 1: 5, 2: 5},
+            fold_first_event_seq=folds,
+            fold_rows=fold_rows,
+            fold_frauds={},
+        )
+
+    problems: list[str] = []
+
+    def expect(label: str, got: object, want: object) -> None:
+        if got != want:
+            problems.append(f"{label}: expected {want!r}, got {got!r}")
+
+    # -- 1. no folds stamped: derive from event_seq. Today's live behaviour. --
+    bare = facts({}, {})
+    edges, origin = fold_boundaries(bare, 5, "auto")
+    expect("auto with no folds -> source", origin, "event_seq")
+    expect("auto with no folds -> edges", edges, [1, 201, 401, 601, 801, 1001])
+
+    # ONE fold is the ABSENCE of a partition, not a partition of one. The smoke
+    # test's fake graph reports exactly this, so a regression here would change
+    # what the smoke test exercises without failing it.
+    one = facts({0: 1}, {0: 1000})
+    _, origin = fold_boundaries(one, 5, "auto")
+    expect("auto with one fold -> source", origin, "event_seq")
+
+    # -- 2. real folds, count matching train_folds: prefer them. --
+    real = facts(
+        {0: 1, 1: 150, 2: 400, 3: 615, 4: 900},
+        {0: 149, 1: 250, 2: 215, 3: 285, 4: 101},
+    )
+    edges, origin = fold_boundaries(real, 5, "auto")
+    expect("auto with five folds -> source", origin, "causal_fold")
+    expect("auto with five folds -> edges", edges, [1, 150, 400, 615, 900, 1001])
+
+    # event_seq stays available and unchanged, so an archived run reproduces
+    # even against data that now carries real folds.
+    edges, origin = fold_boundaries(real, 5, "event_seq")
+    expect("forced event_seq -> source", origin, "event_seq")
+    expect("forced event_seq -> edges", edges, [1, 201, 401, 601, 801, 1001])
+
+    # -- 3. fold 0 is warm-up: 5 folds -> 4 builds, windows abutting exactly.
+    #       Driven through build_plan rather than the expansion helper, so the
+    #       dispatch that decides a spec is expandable is covered too. All three
+    #       splits are specified because build_plan refuses a plan that leaves
+    #       any split unserved -- which is itself the behaviour being relied on.
+    spec = [
+        {"build_id": "b_train", "cutoff": "val_boundary", "serves_splits": [0]},
+        {"build_id": "b_val", "cutoff": "val_boundary", "serves_splits": [1]},
+        {"build_id": "b_test", "cutoff": "test_boundary", "serves_splits": [2]},
+    ]
+    planned = build_plan(spec, real, train_folds=5, fold_source="auto")
+    builds = [item for item in planned if item.is_windowed]
+    expect("five folds -> build count", len(builds), 4)
+    expect("val and test still served", len(planned) - len(builds), 2)
+    expect(
+        "windows",
+        [(b.serves_from, b.serves_until) for b in builds],
+        [(150, 400), (400, 615), (615, 900), (900, 1001)],
+    )
+    expect(
+        "cutoff equals the window start",
+        [b.cutoff_event_seq for b in builds],
+        [150, 400, 615, 900],
+    )
+    if "causal_fold" not in builds[0].cutoff_source:
+        problems.append(
+            "cutoff_source does not record the authority that placed the "
+            f"boundary: {builds[0].cutoff_source!r}"
+        )
+
+    # -- 4. every way the loader can disagree must RAISE, never pick. --
+    def must_raise(label: str, facts_in: LoadFacts, folds: int, source: str) -> None:
+        try:
+            _ = fold_boundaries(facts_in, folds, source)
+        except BuildPlanError:
+            return
+        problems.append(f"{label}: expected BuildPlanError, got a plan")
+
+    must_raise(
+        "count mismatch",
+        facts({0: 1, 1: 400, 2: 800}, {0: 399, 1: 400, 2: 201}),
+        5,
+        "auto",
+    )
+    must_raise(
+        "non-contiguous fold indices",
+        facts({0: 1, 2: 400}, {0: 399, 2: 601}),
+        2,
+        "auto",
+    )
+    must_raise(
+        "folds not strictly increasing",
+        facts({0: 400, 1: 400}, {0: 500, 1: 500}),
+        2,
+        "auto",
+    )
+    must_raise(
+        "a fold outside the training split",
+        facts({0: 1, 1: 1200}, {0: 500, 1: 500}),
+        2,
+        "auto",
+    )
+    must_raise(
+        "folds do not cover split 0",
+        facts({0: 1, 1: 400}, {0: 399, 1: 100}),
+        2,
+        "auto",
+    )
+    must_raise("causal_fold demanded but absent", bare, 5, "causal_fold")
+    must_raise("unknown fold_source", real, 5, "fold:0")
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        "  fold boundaries: event_seq fallback, causal_fold preference and "
+        "7 disagreement cases all behave"
+    )
+
+
+def check_tuning_provenance() -> None:
+    """The stale-tuning advisory fires on drift and stays quiet in band.
+
+    structure.min_weight and the Stage 2 fan-out caps are hand-picked against a
+    degree distribution the pipeline now measures. An advisory that has only
+    ever been seen not to fire is the same failure as pagerank_card's
+    structurally-zero counter, so both branches are exercised here rather than
+    waiting for a regenerated dataset to try them.
+    """
+    from tfgnn.tigergraph.pipeline import advise
+    from tfgnn.tuning_provenance import OBSERVATIONS, drift_notes
+
+    problems: list[str] = []
+
+    # -- 1. in band: silent. --
+    at_rest = {key: record.value for key, record in OBSERVATIONS.items()}
+    if drift_notes(at_rest):
+        problems.append(
+            "drift_notes fired on the exact values it records as measured: "
+            f"{drift_notes(at_rest)}"
+        )
+
+    # -- 2. the predicted churn case must be caught. S is 3.507 as measured on
+    #       b_test; merchant churn is predicted to take it to about 0.10. --
+    if not drift_notes({"hub_concentration_S": 0.10}):
+        problems.append(
+            "drift_notes missed hub_concentration_S collapsing to 0.10, which is "
+            "the change merchant churn is predicted to make and the reason this "
+            "check exists"
+        )
+
+    # -- 3. an unknown key is not an alarm, and a missing key is not either. --
+    if drift_notes({"some_key_nobody_recorded": 1e9}) or drift_notes({}):
+        problems.append("drift_notes invents findings for keys it has no record of")
+
+    # -- 4. end to end through advise(), including the attachment share, which
+    #       is derived from two keys rather than read from one. --
+    quiet = advise(
+        "projection_weight_histogram",
+        {
+            "cards_seen": 1000,
+            "card_card_max_weight": 39,
+            "cards_with_degree_by_threshold": {"10": 918},
+        },
+        min_weight=10,
+    )
+    if quiet:
+        problems.append(f"advise fired at the tuned attachment share: {quiet}")
+
+    loud = advise(
+        "projection_weight_histogram",
+        {
+            "cards_seen": 1000,
+            "card_card_max_weight": 39,
+            # min_weight now isolates all but 43% of cards, which is what
+            # config.yaml records happening at a threshold of 20.
+            "cards_with_degree_by_threshold": {"10": 432},
+        },
+        min_weight=10,
+    )
+    if not any("min_weight" in message for message in loud):
+        problems.append(
+            "advise did not flag min_weight when attachment fell from 91.8% to "
+            f"43.2%: {loud}"
+        )
+
+    # A threshold the histogram has no row for must not be scored against
+    # whichever probe happens to be nearest.
+    if advise(
+        "projection_weight_histogram",
+        {"cards_seen": 1000, "cards_with_degree_by_threshold": {"10": 918}},
+        min_weight=7,
+    ):
+        problems.append(
+            "advise scored min_weight=7 against the row for a different "
+            "threshold"
+        )
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        "  tuning provenance: stale-tuning advisory fires on the predicted "
+        "churn and is quiet in band"
+    )
+
+
+def check_identity_advice() -> None:
+    """The inert-weight advisory fires, and is quiet when it should be.
+
+    It replaced a check on match_parties' parties_with_multiple_email / _name /
+    _phone, which the query stopped printing when the SumAccum<STRING> that
+    concatenated raw PII values was deleted. `value()` returned None for all
+    three, so the guard never fired and the advice it would have printed named
+    an accumulator that no longer existed. An advisory nobody has ever seen fire
+    is the same failure as pagerank_card's structurally-zero counter, so both
+    branches are exercised here.
+    """
+    from tfgnn.tigergraph.pipeline import advise
+
+    problems: list[str] = []
+    weights = {
+        "Party_Has_Birthdate": 0.5,
+        "Party_Has_IP": 0.3,
+        "Party_Has_Device": 0.6,
+    }
+
+    # Every weighted relation carried evidence: silent.
+    quiet = advise(
+        "match_parties",
+        {
+            "parties_with_at_least_one_match": 46,
+            "weights_used": weights,
+            "scored_relations": {name: 4 for name in weights},
+        },
+    )
+    if quiet:
+        problems.append(f"inert-weight advisory fired with full evidence: {quiet}")
+
+    # Two weighted relations with no evidence: must name both.
+    loud = advise(
+        "match_parties",
+        {
+            "parties_with_at_least_one_match": 46,
+            "weights_used": weights,
+            "scored_relations": {"Party_Has_Birthdate": 18},
+        },
+    )
+    if not any("Party_Has_IP" in m and "Party_Has_Device" in m for m in loud):
+        problems.append(f"inert-weight advisory missed two dead weights: {loud}")
+
+    # A weight deliberately set to 0 is DISABLED, not inert. config.yaml says
+    # "0 disables a signal", so flagging it would flag the documented way to
+    # turn a signal off.
+    if advise(
+        "match_parties",
+        {
+            "parties_with_at_least_one_match": 46,
+            "weights_used": {"Party_Has_IP": 0.0},
+            "scored_relations": {},
+        },
+    ):
+        problems.append("inert-weight advisory flagged a deliberately zero weight")
+
+    # Neither map present: no crash, no false alarm. A query that failed before
+    # printing them must not also produce a misleading advisory.
+    if advise("match_parties", {"parties_with_at_least_one_match": 46}):
+        problems.append("inert-weight advisory fired with no maps in the result")
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        "  identity advice: inert-weight advisory fires on dead weights and is "
+        "quiet otherwise"
+    )
+
+
+def main() -> None:
+    print("static Stage-1 validation")
+    catalogue = check_registry()
+    check_accumulators()
+    check_attributes(schema_attributes())
+    check_reserved_words()
+    check_v1_traversal_targets(schema_vertex_types())
+    check_pipeline(catalogue)
+    check_fold_boundaries()
+    check_tuning_provenance()
+    check_identity_advice()
+    check_contract()
+    print("all static checks passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Failure as failure:
+        print(f"\nFAILED\n{failure}", file=sys.stderr)
+        raise SystemExit(1) from failure

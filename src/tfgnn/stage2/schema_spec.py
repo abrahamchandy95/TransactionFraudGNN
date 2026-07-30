@@ -1,0 +1,408 @@
+"""Stage 2 schema contract: PyG metadata, reverse pairs, and target exclusion.
+
+Mirrors the shape of MulePatternLearner's ``schema/specs.py`` -- typed EdgeSpec
+objects, synthetic reverse expansion, one ``pyg_metadata()`` -- because that
+design puts every schema-specific string in ONE file and lets the sampler, the
+model and the loss all agree without re-deriving anything.
+
+======================================================================
+WHAT STAGE 2 IS, SO THE SET BELOW IS NOT ARBITRARY
+======================================================================
+DECISIONS_LEAK_CONTROL D5, settled 2026-07-29: **self-supervised link
+prediction on Card_Merchant_Transaction**, R-GCN, embeddings joined onto
+transaction rows for XGBoost afterwards. The fraud label NEVER enters the GNN.
+
+That fixes three things this file has to get right:
+  1. the target relation and its reverse,
+  2. every OTHER relation that reconstructs the target (see the exclusion
+     group below -- this is the part that is easy to get wrong and silent),
+  3. which relations may carry messages at all.
+
+======================================================================
+*** EXCLUSION IS PER-EDGE AND TEMPORAL, NOT PER-RELATION ***
+======================================================================
+An earlier version of this file removed five whole relation types from message
+passing. **That was wrong and it must not be reinstated.** It left the R-GCN
+with only party/category relations -- which are measured near-inert on this
+data (7 Same_As edges over 7,918 parties) -- so there was effectively no
+structure to pass messages over. A GNN whose message-passing graph carries no
+information is not a GNN, it is a per-node MLP with extra steps.
+
+Read D3c precisely: *"Excluding a target EDGE without also excluding its
+reverse leaks the edge back in. GraphStorm requires both
+exclude_training_targets and a reverse_edge_types_map for exactly this
+reason."* ``exclude_training_targets`` removes the SPECIFIC EDGES BEING SCORED
+from the message-passing graph of that minibatch. It does not delete relations.
+
+**The mechanism that does the work here is the TIME FILTER.** Every relation in
+this schema carries an event_seq (D3a makes that mandatory, and EdgeSpec
+enforces it below). A batch predicting an edge at seed time ``t`` passes
+messages over edges with ``edge_event_seq < t`` only. That single rule excludes,
+automatically and without enumerating anything:
+
+  * the target edge itself           -- its time is t, not < t
+  * its reverse                      -- same timestamp
+  * Card_Send_Transaction and Transaction_To_Merchant FOR THAT TRANSACTION
+    -- schema.gsql's "Card -> Payment_Transaction -> Merchant" path, whose two
+    edges carry the transaction's own event_seq
+
+while KEEPING every genuinely-past edge, which is the structure the model is
+supposed to learn from. Deleting the relation type would have thrown away the
+other 1,880 transactions on that card as well.
+
+``TARGET_EQUIVALENCE_GROUP`` is therefore NOT a delete list. It is the set of
+relations for which the time filter is LOAD-BEARING rather than merely
+advisable -- the ones that express the same event as the target and would leak
+it if sampled without a temporal constraint. Assert the filter is applied to
+every one of them.
+
+TWO RESIDUAL CASES THE TIME FILTER DOES NOT FULLY CLOSE, both real:
+
+  1. ``Has_Interaction_With_Merchant`` is DEDUPLICATED per pair and carries
+     ``first_event_seq`` / ``last_event_seq``. Filtering on last_event_seq is
+     wrong -- a pair whose last transaction is in the future would vanish
+     entirely, including its legitimate past. Filter on ``first_event_seq < t``
+     to admit the pair, and understand that its ``txn_count`` still summarises
+     the WHOLE build window. Either recompute per-fold counts or drop
+     txn_count from the edge features for the link-prediction arm.
+  2. ``Card_Card`` is derived from the pair relation, so it encodes shared
+     merchants at build granularity, not per-transaction. Its weights cannot
+     be time-filtered at all. On this dataset that is moot -- it is measured
+     degenerate (92% dense, one component of 11,896 plus 628 isolated pairs) --
+     so it is excluded from message passing on UTILITY grounds, not leakage
+     grounds. Those are different arguments and the distinction matters if the
+     projection is ever fixed upstream.
+
+======================================================================
+NODE FEATURES: THE HONEST POSITION
+======================================================================
+D3d requires INDUCTIVE: no learnable per-node ID embeddings, so an unseen
+test-period card is scored by the same function as a 2016 one.
+
+Card and Merchant have NO intrinsic features -- every attribute is either a
+build output (pagerank, c_size, ...) or an aggregate over their own
+transactions. There is no issuing bank, card product or credit limit. So the
+node inputs are the Stage 1 aggregate block (shared byte for byte, which is
+what keeps the comparison honest) plus a ones-vector fallback for entities with
+no history. NOT first_seen_* (calendar proxies: the model would learn "cards
+first seen later are riskier") and NOT fastrp (computed on degenerate
+Card_Card).
+
+Measured caveat to keep in view: on this dataset every card and merchant
+present at test time was already seen in training, so the inductive property
+is real in the CODE but not yet exercised by the DATA. Merchant and card churn
+upstream would change that; until then, do not claim inductive generalisation
+was demonstrated, only that no architecture prevents it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+NodeType = str
+EdgeTriple = tuple[str, str, str]
+
+
+class SchemaSpecError(ValueError):
+    pass
+
+
+# ======================================================================
+# vertices
+# ======================================================================
+CARD = "Card"
+MERCHANT = "Merchant"
+TRANSACTION = "Payment_Transaction"
+CATEGORY = "Merchant_Category"
+PARTY = "Party"
+
+
+@dataclass(frozen=True, slots=True)
+class EdgeSpec:
+    """One relation, with the reverse TigerGraph declares for it.
+
+    ``reverse_name`` is the name in the DATABASE. It is not the same thing as
+    PyG's ``rev_`` convention: PyG generates reverses itself when asked, and
+    conflating the two is how an exclusion silently misses half a pair.
+    ``time_attr`` is mandatory -- D3a: a relation exported without a time
+    attribute is sampled with NO temporal constraint.
+    """
+
+    name: str
+    src: NodeType
+    dst: NodeType
+    reverse_name: str | None
+    undirected: bool
+    time_attr: str
+
+    def __post_init__(self) -> None:
+        if not self.time_attr:
+            raise SchemaSpecError(
+                f"{self.name}: every exported relation must declare a time "
+                "attribute, or the sampler applies no temporal constraint "
+                "(DECISIONS_LEAK_CONTROL D3a)."
+            )
+        if self.undirected and self.reverse_name is not None:
+            raise SchemaSpecError(
+                f"{self.name}: an undirected edge is one object in TigerGraph "
+                "and has no separate reverse to exclude."
+            )
+
+    @property
+    def triple(self) -> EdgeTriple:
+        return (self.src, self.name, self.dst)
+
+    @property
+    def reverse_triple(self) -> EdgeTriple | None:
+        if self.reverse_name is None:
+            return None
+        return (self.dst, self.reverse_name, self.src)
+
+
+# The five DIRECTED relations that declare a REVERSE_EDGE in schema r3, plus
+# the undirected ones Stage 2 can use. Verified against gsql/schema/schema.gsql
+# rather than remembered: reverse names are at :574, :579, :627, :976, :981.
+_SPECS: tuple[EdgeSpec, ...] = (
+    # ---- THE TARGET ----
+    EdgeSpec(
+        name="Card_Merchant_Transaction",
+        src=CARD,
+        dst=MERCHANT,
+        reverse_name="Merchant_Transaction_From_Card",
+        undirected=False,
+        time_attr="edge_event_seq",
+    ),
+    # ---- the transaction-as-vertex path: RECONSTRUCTS THE TARGET ----
+    EdgeSpec(
+        name="Card_Send_Transaction",
+        src=CARD,
+        dst=TRANSACTION,
+        reverse_name="Transaction_From_Card",
+        undirected=False,
+        time_attr="edge_event_seq",
+    ),
+    EdgeSpec(
+        name="Transaction_To_Merchant",
+        src=TRANSACTION,
+        dst=MERCHANT,
+        reverse_name="Merchant_Received_Transaction",
+        undirected=False,
+        time_attr="edge_event_seq",
+    ),
+    # ---- the deduplicated pair graph: ALSO RECONSTRUCTS THE TARGET ----
+    EdgeSpec(
+        name="Has_Interaction_With_Merchant",
+        src=CARD,
+        dst=MERCHANT,
+        reverse_name=None,
+        undirected=True,
+        time_attr="last_event_seq",
+    ),
+    # ---- derived from the above, so transitively reconstructs it ----
+    EdgeSpec(
+        name="Card_Card",
+        src=CARD,
+        dst=CARD,
+        reverse_name=None,
+        undirected=True,
+        time_attr="last_event_seq",
+    ),
+    # ---- SAFE to message-pass over: no card-merchant event in them ----
+    EdgeSpec(
+        name="Party_Has_Card",
+        src=PARTY,
+        dst=CARD,
+        reverse_name="Card_Belongs_To_Party",
+        undirected=False,
+        time_attr="edge_event_seq",
+    ),
+    EdgeSpec(
+        name="Party_Is_Merchant",
+        src=PARTY,
+        dst=MERCHANT,
+        reverse_name="Merchant_Owned_By_Party",
+        undirected=False,
+        time_attr="edge_event_seq",
+    ),
+    EdgeSpec(
+        name="Merchant_Assigned",
+        src=MERCHANT,
+        dst=CATEGORY,
+        reverse_name=None,
+        undirected=True,
+        time_attr="edge_event_seq",
+    ),
+)
+
+_BY_NAME: dict[str, EdgeSpec] = {spec.name: spec for spec in _SPECS}
+
+#: The link-prediction target.
+TARGET_RELATION = "Card_Merchant_Transaction"
+
+#: Relations expressing the SAME EVENT as the target. NOT a delete list -- see
+#: the module docstring. These are the relations for which the sampler's
+#: ``edge_event_seq < seed_event_seq`` filter is LOAD-BEARING: sampled without
+#: it, any one of them hands the model the answer. Everything here must be
+#: asserted time-filtered before training starts.
+#:
+#: A model that scores ~1.0 with a flat loss curve is the signature of this
+#: filter being absent on one of these relations.
+TARGET_EQUIVALENCE_GROUP: frozenset[str] = frozenset(
+    {
+        "Card_Merchant_Transaction",
+        "Card_Send_Transaction",
+        "Transaction_To_Merchant",
+        "Has_Interaction_With_Merchant",
+    }
+)
+
+#: Excluded from message passing on UTILITY grounds, not leakage grounds, and
+#: the difference matters. Card_Card is derived per-BUILD rather than per-event,
+#: so its weights cannot be time-filtered at all -- but on this dataset it is
+#: also measured degenerate (92% dense, 628 of 629 components are isolated
+#: pairs), so it carries nothing worth the risk. If the projection is fixed
+#: upstream (merchant churn would do it: S = 2.72 -> ~0.10), revisit this as a
+#: leakage question, because the utility argument will no longer hold.
+NOT_TIME_FILTERABLE: frozenset[str] = frozenset({"Card_Card"})
+
+
+def spec(name: str) -> EdgeSpec:
+    found = _BY_NAME.get(name)
+    if found is None:
+        raise SchemaSpecError(
+            f"unknown relation {name!r}; known: {sorted(_BY_NAME)}"
+        )
+    return found
+
+
+def all_specs() -> tuple[EdgeSpec, ...]:
+    return _SPECS
+
+
+def exclusion_pairs() -> tuple[tuple[EdgeTriple, EdgeTriple | None], ...]:
+    """The ``(type, reverse_type)`` pairs to drop, per D3c.
+
+    Returned as PAIRS rather than a flat list on purpose: the pairing is the
+    invariant. Excluding a directed edge without its reverse leaks the edge
+    straight back in, and a flat list makes that mistake unreviewable.
+    """
+    return tuple(
+        (item.triple, item.reverse_triple)
+        for item in _SPECS
+        if item.name in TARGET_EQUIVALENCE_GROUP
+    )
+
+
+def message_passing_specs() -> tuple[EdgeSpec, ...]:
+    """Relations the R-GCN may pass messages over. The one sanctioned source.
+
+    Keeps the transaction-as-vertex path -- Card -> Payment_Transaction ->
+    Merchant -- because that is where the structure AND the features are:
+    Payment_Transaction carries amount, error and is_online, and Stage 1
+    measured is_online alone at 25% of total gain. Card and Merchant have no
+    intrinsic features at all, so without transaction nodes the graph is nearly
+    featureless and D3d's no-ID-embedding rule leaves nothing to initialise
+    from.
+
+    Only ``NOT_TIME_FILTERABLE`` relations are withheld, and on utility grounds.
+    The target's own edges are excluded PER BATCH by the sampler's time filter,
+    not here -- see the module docstring.
+
+    *** THE SAMPLER MUST ENFORCE edge_event_seq < seed_event_seq ON EVERY
+    RELATION IN TARGET_EQUIVALENCE_GROUP. *** Without it this set hands the
+    model the answer, and the failure is silent in the loss curve.
+    ``assert_time_filtered`` exists to be called before training.
+    """
+    return tuple(item for item in _SPECS if item.name not in NOT_TIME_FILTERABLE)
+
+
+def assert_time_filtered(filtered: set[str]) -> None:
+    """Fail before training if a leak-critical relation is sampled untimed.
+
+    ``filtered`` is the set of relation names the sampler actually applies
+    ``edge_event_seq < seed_event_seq`` to. Call this from the training entry
+    point with the sampler's own record of what it filtered -- not with a
+    hand-written list, which would assert only that someone typed the names
+    twice.
+    """
+    passing = {item.name for item in message_passing_specs()}
+    unguarded = sorted((TARGET_EQUIVALENCE_GROUP & passing) - filtered)
+    if unguarded:
+        raise SchemaSpecError(
+            f"these relations are in the message-passing set but are NOT "
+            f"time-filtered: {unguarded}. Each one expresses the same event as "
+            f"{TARGET_RELATION}, so an untimed sample hands the model the "
+            "answer and the loss curve will look excellent (D3a, D3c)."
+        )
+
+
+def pyg_metadata() -> tuple[list[NodeType], list[EdgeTriple]]:
+    """PyG's ``metadata`` tuple: node types, then edge triples.
+
+    There is no ``include_target`` flag. An earlier version had one, because the
+    target was deleted from message passing and the loss needed it added back.
+    Now the target relation is present by construction -- excluded per batch by
+    the time filter, not by relation surgery -- so the loss and the convolutions
+    read the SAME metadata. One source, no flag to get wrong.
+    """
+    specs = list(message_passing_specs())
+
+    triples: list[EdgeTriple] = []
+    for item in specs:
+        triples.append(item.triple)
+        reverse = item.reverse_triple
+        if reverse is not None:
+            triples.append(reverse)
+        elif item.undirected and item.src != item.dst:
+            # An undirected TigerGraph edge is ONE object, but PyG needs both
+            # directions present to pass messages both ways. Emitting the
+            # mirrored triple here is not the same as a database reverse and
+            # must not be fed to exclusion_pairs().
+            triples.append((item.dst, item.name, item.src))
+
+    node_types = sorted({t for item in specs for t in (item.src, item.dst)})
+    return node_types, triples
+
+
+def _assert_contract() -> None:
+    """Run at import. A schema drift should fail here, not mid-training."""
+    for name in TARGET_EQUIVALENCE_GROUP:
+        _ = spec(name)
+    if TARGET_RELATION not in TARGET_EQUIVALENCE_GROUP:
+        raise SchemaSpecError(
+            "the target relation must be in its own equivalence group"
+        )
+    surviving = {item.name for item in message_passing_specs()}
+    # Target-equivalent relations ARE expected here: they are time-filtered per
+    # batch, not deleted. PAST edges of the target type are legitimate history
+    # and standard in temporal link prediction; only the edges being SCORED are
+    # withheld, by the time filter. What must not survive is a relation whose
+    # time filter cannot be applied at all.
+    if surviving & NOT_TIME_FILTERABLE:
+        raise SchemaSpecError(
+            f"message_passing_specs includes relations that cannot be "
+            f"time-filtered: {sorted(surviving & NOT_TIME_FILTERABLE)}. Their "
+            "weights are per-build, not per-event, so no sampler filter can "
+            "make them cutoff-correct."
+        )
+    if not TARGET_EQUIVALENCE_GROUP & surviving:
+        raise SchemaSpecError(
+            "no target-equivalent relation survives into message passing, so "
+            "the R-GCN has no structure expressing card-merchant activity. "
+            "That was a real bug once; do not reintroduce it by widening "
+            "NOT_TIME_FILTERABLE."
+        )
+    # Every directed spec must name a reverse, or D3c's pairing is impossible.
+    for item in _SPECS:
+        if not item.undirected and item.reverse_name is None:
+            raise SchemaSpecError(
+                f"{item.name} is directed but declares no reverse; D3c's "
+                "(type, reverse_type) exclusion cannot be formed"
+            )
+    _, triples = pyg_metadata()
+    if len(triples) != len(set(triples)):
+        duplicates = sorted({t for t in triples if triples.count(t) > 1})
+        raise SchemaSpecError(f"duplicate edge triples in metadata: {duplicates}")
+
+
+_assert_contract()

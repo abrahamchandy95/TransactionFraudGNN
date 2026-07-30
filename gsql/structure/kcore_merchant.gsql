@@ -1,0 +1,137 @@
+/*
+======================================================================
+gsql/structure/kcore_merchant.gsql
+======================================================================
+Coreness of every merchant in Merchant_Merchant. Writes Merchant.core_number.
+
+WHY IT IS NOT DEGREE
+A merchant with degree 5 might be the centre of a star: five merchants that share
+nothing with each other. A card in a 5-core sits in a group where EVERY
+member has at least five connections inside that same group. Degree
+cannot tell those apart, and c_size cannot either, because both merchants may
+sit in the same component. Collusion rings are dense subgraphs, so
+coreness is close to a direct measurement of the thing you are hunting.
+
+HOW IT WORKS, AND WHAT IT COSTS
+Peel: repeatedly delete every vertex whose degree WITHIN THE SURVIVORS is
+below k, then raise k. A vertex deleted while establishing the k-core has
+coreness k-1.
+
+Cost is max_core outer rounds times however many inner peel rounds each
+takes, and every round recomputes degrees over the survivors. This is the
+most pass-heavy query in the repo. max_core caps it; merchants still standing
+at the cap get core_number = max_core and vertices_at_cap counts them. If
+that count is large the cap is truncating a real distribution and the
+feature is censored, so raise it and pay for it.
+
+
+======================================================================
+V1, A SHRINKING TARGET SET, AND WHY THIS ONE NEEDS A FLAG
+======================================================================
+This query declared SYNTAX V1 and then wrote
+
+    FROM Remaining:s -(Merchant_Merchant:e)- Remaining:t     <-- V2 only
+
+which TigerGraph rejects: "The query specifies V1 syntax but uses V2
+here." In V1 the right-hand side of an edge pattern must be a vertex TYPE.
+
+louvain_* and wcc_* fix this by restating membership as `t.seen == TRUE`,
+because their target set is FIXED. That does not work here. `Remaining`
+SHRINKS on every peel round, so there is no static predicate that
+describes it -- which is the whole point of the algorithm.
+
+So membership becomes an explicit OrAccum, `@alive`: set TRUE for every
+seen vertex before the loop, and set FALSE at the exact moment a vertex is
+peeled, in the same POST-ACCUM that assigns its core_number. `t.@alive`
+then reproduces `Remaining` precisely, round by round, and
+`Remaining MINUS low` still drives the source set as before.
+
+An unseen vertex keeps @alive FALSE (OrAccum's default), so it can never
+be traversed into -- which is the same exclusion the old code got from
+`Remaining` being derived from `Seen`.
+======================================================================
+
+min_weight MUST EQUAL the value passed to merchant_merchant_with_weights,
+wcc_merchant, louvain_merchant, pagerank_merchant and fastrp_merchant. A different edge
+set here is a different graph.
+
+SCHEMA DELTA REQUIRED: see gsql/schema/schema_change_graph_features.gsql
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY kcore_merchant(
+    STRING build_id,
+    INT    min_weight = 0,
+    INT    max_core = 50
+) SYNTAX V1 {
+
+  SumAccum<INT> @deg;
+  /* membership in Remaining, which no predicate can express: the
+     set shrinks every peel round. See the note in the header. */
+  OrAccum      @alive;
+  SumAccum<INT> @@peeled_this_round, @@assigned, @@at_cap, @@merchants_unseen;
+  MapAccum<INT, SumAccum<INT>> @@core_histogram;
+  MaxAccum<INT> @@max_core_found;
+
+  Seen = SELECT m FROM Merchant:m WHERE m.seen == TRUE
+         POST-ACCUM m.@alive = TRUE;
+  Remaining = Seen;
+
+  INT k = 1;
+  WHILE Remaining.size() > 0 AND k <= max_core DO
+
+      @@peeled_this_round = 1;
+      WHILE @@peeled_this_round > 0 DO
+          @@peeled_this_round = 0;
+
+          /* degrees must be recomputed over the SURVIVORS each round.
+             Assigning 0 to a SumAccum resets it. */
+          rst = SELECT v FROM Remaining:v POST-ACCUM v.@deg = 0;
+
+          dg = SELECT s FROM Remaining:s -(Merchant_Merchant:e)- Merchant:t
+               WHERE t.@alive == TRUE AND e.weight >= min_weight
+               ACCUM s.@deg += 1;
+
+          low = SELECT v FROM Remaining:v
+                WHERE v.@deg < k
+                POST-ACCUM
+                  v.core_number = k - 1,
+                  /* leaves Remaining now, so it must stop being a
+                     legal traversal target in the SAME statement */
+                  v.@alive = FALSE,
+                  @@core_histogram += ((k - 1) -> 1),
+                  @@max_core_found += (k - 1),
+                  @@assigned += 1,
+                  @@peeled_this_round += 1;
+
+          Remaining = Remaining MINUS low;
+      END;
+
+      k = k + 1;
+  END;
+
+  /* whatever survived the cap */
+  cap = SELECT v FROM Remaining:v
+        POST-ACCUM
+          v.core_number = max_core,
+          @@core_histogram += (max_core -> 1),
+          @@at_cap += 1,
+          @@assigned += 1;
+
+  unseen = SELECT m FROM Merchant:m WHERE m.seen == FALSE
+           POST-ACCUM @@merchants_unseen += 1;
+
+  /* vertices_at_cap large means the distribution is censored at max_core
+     and core_number is not a faithful feature for those merchants. */
+  PRINT @@assigned       AS merchants_assigned_a_core_number,
+        @@at_cap         AS vertices_at_cap,
+        @@max_core_found AS max_core_number_found,
+        max_core         AS max_core_cap_used,
+        @@merchants_unseen   AS merchants_unseen_excluded,
+        min_weight       AS min_weight_used,
+        build_id         AS build_id;
+
+  PRINT @@core_histogram AS core_number_histogram;
+}

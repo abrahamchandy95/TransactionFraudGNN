@@ -1,0 +1,593 @@
+=== re-tune: min_weight=10, louvain=true. Fact table reused. ===
+Wed Jul 29 14:39:18 IST 2026
+
+--- [1/3] feature build, both snapshots ---
+reading the build plan from derive_build_plan (read-only)
+  merging build b_val into b_train: both fit at cutoff 24384423 (val_boundary=24384423), so their features are identical
+total_transactions        27,019,580
+split                     rows            frauds     first_event_seq
+  0                       24,384,422      34,050     1
+  1                       1,360,549       2,144      24,384,423
+  2                       1,274,609       1,963      25,744,972
+builds
+  b_train            cutoff=24,384,423   (val_boundary=24384423)  serves splits [0, 1]
+  b_test             cutoff=25,744,972   (test_boundary=25744972)  serves splits [2]
+[000] sync  validate    assert_cardinality
+      note    run once per load. Any failing gate stops the pipeline.
+    gate ok   min_event_seq_MUST_BE_1: min_event_seq_MUST_BE_1=1
+    gate ok   max_event_seq_MUST_EQUAL_transaction_count: 27,019,580 vs transaction_count=27,019,580
+    gate ok   sum_gap_MUST_BE_ZERO: sum_gap_MUST_BE_ZERO=0
+    gate ok   zero_event_seq_MUST_BE_ZERO: zero_event_seq_MUST_BE_ZERO=0
+    gate ok   transactions_without_exactly_one_card_MUST_BE_ZERO: transactions_without_exactly_one_card_MUST_BE_ZERO=0
+    gate ok   transactions_without_exactly_one_merchant_MUST_BE_ZERO: transactions_without_exactly_one_merchant_MUST_BE_ZERO=0
+    gate ok   transactions_missing_card_number_MUST_BE_ZERO: transactions_missing_card_number_MUST_BE_ZERO=0
+    gate ok   transactions_missing_merchant_id_MUST_BE_ZERO: transactions_missing_merchant_id_MUST_BE_ZERO=0
+    gate ok   is_fraud_outside_0_1_MUST_BE_ZERO: is_fraud_outside_0_1_MUST_BE_ZERO=0
+    gate ok   split_id_out_of_range_MUST_BE_ZERO: split_id_out_of_range_MUST_BE_ZERO=0
+    gate ok   causal_fold_inconsistent_with_split_MUST_BE_ZERO: causal_fold_inconsistent_with_split_MUST_BE_ZERO=0
+      done in 3.5s
+[001] sync  reset       reset_build
+      done in 73.6s
+[002] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[003] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.2s
+[004] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=24384423, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.2s
+[005] async identity    match_parties
+      params  cutoff_event_seq=24384423, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=16842769.RESTPP_1_1.1785316241984.N
+detached status=running
+detached status=success
+      done in 15.9s
+[006] async identity    stamp_same_as_provenance
+      params  build_id=b_train, cutoff_event_seq=24384423, pii_high_connections_limit=25000
+detached request_id=16842770.RESTPP_1_1.1785316257871.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[007] async identity    unify_parties
+      params  build_id=b_train, cutoff_event_seq=24384423, print_results=False
+detached request_id=16777234.RESTPP_1_1.1785316258524.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[008] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=24384423, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[009] async identity    resolved_entity_stats
+      params  build_id=b_train, cutoff_event_seq=24384423
+detached request_id=16777235.RESTPP_1_1.1785316259420.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 16.0s
+[010] async identity    stamp_resolved_entity_keys
+      params  build_id=b_train, cutoff_event_seq=24384423, drop_conflicts=False
+detached request_id=16777237.RESTPP_1_1.1785316275448.N
+detached status=success
+      done in 0.7s
+[011] async topology    build_interaction_edges
+      params  build_id=b_train, cutoff_event_seq=24384423, num_of_source_batches=10
+detached request_id=16842775.RESTPP_1_1.1785316276126.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 24,384,422 of 27,019,580 transactions under the cutoff
+      done in 61.6s
+[012] async topology    card_merchant_degree_stats
+      params  build_id=b_train
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=16973852.RESTPP_1_1.1785316337721.N
+detached status=running
+detached status=success
+      done in 16.0s
+[013] sync  topology    projection_density_check
+      params  build_id=b_train, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.462. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 24.353. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.3s
+[014] async projection  card_card_with_weights
+      params  build_id=b_train, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16908318.RESTPP_1_1.1785316353963.N
+detached status=running
+detached status=success
+      done in 61.6s
+[015] async projection  merchant_merchant_with_weights
+      params  build_id=b_train, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=16777251.RESTPP_1_1.1785316415592.N
+detached status=running
+detached status=success
+      done in 16.0s
+[016] async community   wcc_card
+      params  build_id=b_train, min_weight=10.0, print_results=False
+detached request_id=16842790.RESTPP_1_1.1785316431613.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 11,896 of 13,152 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 46.5s
+[017] async community   wcc_merchant
+      params  build_id=b_train, min_weight=10.0, print_results=False
+detached request_id=16842794.RESTPP_1_1.1785316478138.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 508 of 508 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.7s
+[018] async community   community_stats
+      params  build_id=b_train, cutoff_event_seq=24384423
+detached request_id=16777258.RESTPP_1_1.1785316478817.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 31.1s
+[019] async centrality  pagerank_card
+      params  build_id=b_train, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=16842798.RESTPP_1_1.1785316509964.N
+detached status=running
+detached status=success
+      done in 762.8s
+[020] async centrality  pagerank_merchant
+      params  build_id=b_train, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=25.RESTPP_1_1.1785317272742.N
+detached status=running
+detached status=success
+      done in 16.0s
+[021] async community   louvain_card
+      params  build_id=b_train, min_weight=10, max_iteration=20
+detached request_id=196635.RESTPP_1_1.1785317288704.N
+detached status=running
+detached status=success
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,205.9s
+[022] async community   louvain_merchant
+      params  build_id=b_train, min_weight=10, max_iteration=20
+detached request_id=131192.RESTPP_1_1.1785318494580.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.039. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 16.1s
+[023] async aggregates  card_transaction_stats
+      params  build_id=b_train, cutoff_event_seq=24384423
+detached request_id=121.RESTPP_1_1.1785318510673.N
+detached status=running
+detached status=success
+      done in 16.1s
+[024] async aggregates  merchant_transaction_stats
+      params  build_id=b_train, cutoff_event_seq=24384423
+detached request_id=65660.RESTPP_1_1.1785318526755.N
+detached status=running
+detached status=success
+      done in 15.9s
+[025] async aggregates  merchant_category_stats
+      params  build_id=b_train, cutoff_event_seq=24384423
+detached request_id=125.RESTPP_1_1.1785318542654.N
+detached status=running
+detached status=success
+      done in 46.7s
+  exporting dimension tables for build b_train
+    export_card_features                       14,363 rows -> export_card_features.parquet
+    export_merchant_features                      639 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                     630 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,918 rows -> export_resolved_entity_features.parquet
+[026] sync  reset       reset_build
+      done in 102.0s
+[027] sync  reset       reset_identity
+      params  dry_run=False
+      done in 0.3s
+[028] sync  reset       reset_identity
+      params  dry_run=True
+      note    verification pass; every count must be 0
+      done in 0.3s
+[029] sync  identity    measure_pii_degrees
+      params  cutoff_event_seq=25744972, candidate_low_limit=100, candidate_high_limit=25000
+      note    read degree_one_per_relation: a relation that is almost all degree 1 has a weight parameter that does nothing
+      done in 1.5s
+[030] async identity    match_parties
+      params  cutoff_event_seq=25744972, birthdate_weight=0.5, street_address_weight=0.2, email_weight=0.5, name_weight=0.2, phone_weight=0.5, identity_document_weight=0.6, device_weight=0.6, ip_weight=0.3, num_of_source_batches=10, num_of_target_batches=1, threshold=1.0, pii_low_connections_limit=100, pii_high_connections_limit=25000
+detached request_id=196747.RESTPP_1_1.1785318712792.N
+detached status=running
+detached status=success
+      done in 16.3s
+[031] async identity    stamp_same_as_provenance
+      params  build_id=b_test, cutoff_event_seq=25744972, pii_high_connections_limit=25000
+detached request_id=131213.RESTPP_1_1.1785318729076.N
+detached status=success
+    gate ok   same_as_edges_with_no_shared_pii_MUST_BE_ZERO: same_as_edges_with_no_shared_pii_MUST_BE_ZERO=0
+      done in 0.7s
+[032] async identity    unify_parties
+      params  build_id=b_test, cutoff_event_seq=25744972, print_results=False
+detached request_id=65678.RESTPP_1_1.1785318729746.N
+detached status=success
+    gate ok   same_as_edges_unstamped_MUST_BE_ZERO: same_as_edges_unstamped_MUST_BE_ZERO=0
+      done in 0.7s
+[033] sync  identity    assert_resolved_entity
+      params  cutoff_event_seq=25744972, max_member_count=50, max_component_fraction=0.05
+    gate ok   ABORT_largest_entity_over_max_member_count: ABORT_largest_entity_over_max_member_count=False
+    gate ok   ABORT_largest_entity_over_max_fraction: ABORT_largest_entity_over_max_fraction=False
+      done in 0.2s
+[034] async identity    resolved_entity_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=65679.RESTPP_1_1.1785318730657.N
+detached status=running
+detached status=success
+    gate ok   same_as_unstamped_MUST_BE_ZERO: same_as_unstamped_MUST_BE_ZERO=0
+      done in 15.9s
+[035] async identity    stamp_resolved_entity_keys
+      params  build_id=b_test, cutoff_event_seq=25744972, drop_conflicts=False
+detached request_id=131217.RESTPP_1_1.1785318746584.N
+detached status=success
+      done in 0.7s
+[036] async topology    build_interaction_edges
+      params  build_id=b_test, cutoff_event_seq=25744972, num_of_source_batches=10
+detached request_id=65682.RESTPP_1_1.1785318747333.N
+detached status=running
+detached status=success
+    gate ok   transactions_under_cutoff_MUST_BE_BELOW_TOTAL: 25,744,971 of 27,019,580 transactions under the cutoff
+      done in 46.5s
+[037] async topology    card_merchant_degree_stats
+      params  build_id=b_test
+      note    the only query that sets Card.seen / Merchant.seen
+detached request_id=131222.RESTPP_1_1.1785318793804.N
+detached status=running
+detached status=success
+      done in 16.0s
+[038] sync  topology    projection_density_check
+      params  build_id=b_test, top_k=25
+      note    set max_merchant_degree / max_card_degree from top_merchants_by_degree, not from a guess
+    ADVISORY card_card_saturation_hint is 3.505. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+    ADVISORY merchant_merchant_saturation_hint is 24.996. Above 0.3 the projection may be near-complete, which would make c_size a constant and the whole community family a global mean on every row. Measure the real edge count before committing to these columns.
+      done in 0.4s
+[039] async projection  card_card_with_weights
+      params  build_id=b_test, min_edge_weight=1, max_merchant_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=196760.RESTPP_1_1.1785318810176.N
+detached status=running
+detached status=success
+      done in 61.8s
+[040] async projection  merchant_merchant_with_weights
+      params  build_id=b_test, min_edge_weight=1, max_card_degree=5000, min_interaction_txn_count=1, num_of_source_batches=1
+detached request_id=196765.RESTPP_1_1.1785318871940.N
+detached status=running
+detached status=success
+      done in 16.2s
+[041] async community   wcc_card
+      params  build_id=b_test, min_weight=10.0, print_results=False
+detached request_id=159.RESTPP_1_1.1785318888103.N
+detached status=running
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 12,368 of 13,396 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 61.8s
+[042] async community   wcc_merchant
+      params  build_id=b_test, min_weight=10.0, print_results=False
+detached request_id=164.RESTPP_1_1.1785318949861.N
+detached status=success
+    gate ok   component_size_histogram_MUST_HAVE_NO_KEY_1: no size-1 component
+    ADVISORY one component holds 508 of 508 members. The projection saturated, c_size is effectively a constant, and a constant feature is a column of noise that absorbs regularisation budget. Raise structure.min_weight or projection.min_interaction_txn_count, or enable louvain.
+      done in 0.7s
+[043] async community   community_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=196773.RESTPP_1_1.1785318950583.N
+detached status=running
+detached status=success
+    gate ok   MIXED_communities_MUST_BE_ZERO: MIXED_communities_MUST_BE_ZERO=0
+      done in 31.2s
+[044] async centrality  pagerank_card
+      params  build_id=b_test, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=168.RESTPP_1_1.1785318981779.N
+detached status=running
+detached status=success
+      done in 640.7s
+[045] async centrality  pagerank_merchant
+      params  build_id=b_test, min_weight=10.0, max_change=0.001, maximum_iteration=25, damping=0.85, print_results=False
+detached request_id=196825.RESTPP_1_1.1785319622503.N
+detached status=running
+detached status=success
+      done in 16.0s
+[046] async community   louvain_card
+      params  build_id=b_test, min_weight=10, max_iteration=20
+detached request_id=131291.RESTPP_1_1.1785319638510.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.269. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 1,160.7s
+[047] async community   louvain_merchant
+      params  build_id=b_test, min_weight=10, max_iteration=20
+detached request_id=309.RESTPP_1_1.1785320799194.N
+detached status=running
+detached status=success
+    ADVISORY modularity Q = 0.040. Below ~0.3 there is no real community structure to find and louvain_size is close to noise.
+    ADVISORY Louvain did not settle; the partition is not comparable
+      done in 15.9s
+[048] async aggregates  card_transaction_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=196919.RESTPP_1_1.1785320815092.N
+detached status=running
+detached status=success
+      done in 16.0s
+[049] async aggregates  merchant_transaction_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=313.RESTPP_1_1.1785320831074.N
+detached status=running
+detached status=success
+      done in 15.9s
+[050] async aggregates  merchant_category_stats
+      params  build_id=b_test, cutoff_event_seq=25744972
+detached request_id=65852.RESTPP_1_1.1785320846991.N
+detached status=running
+detached status=success
+      done in 46.5s
+  exporting dimension tables for build b_test
+    export_card_features                       14,453 rows -> export_card_features.parquet
+    export_merchant_features                      639 rows -> export_merchant_features.parquet
+    export_category_features                       10 rows -> export_category_features.parquet
+    export_community_features                     516 rows -> export_community_features.parquet
+    export_resolved_entity_features             7,968 rows -> export_resolved_entity_features.parquet
+
+completed 51 calls
+manifest: artifacts/stage1/feature_pipeline_manifest_retune.json
+dimension tables exported for: b_test, b_train
+next: python -m tfgnn.tigergraph.export   (fact table)
+then: python -m tfgnn.tigergraph.assemble (join into the matrix)
+
+--- [2/3] assemble (fact table reused, dimensions rebuilt) ---
+builds found: 2
+  b_test             cutoff=25,744,972   serves splits [2]
+  b_train            cutoff=24,384,423   serves splits [0, 1]
+  part-000000-1-200001.parquet -> part-000000.parquet     200,000 rows
+  part-000001-200001-400001.parquet -> part-000001.parquet     200,000 rows
+  part-000002-400001-600001.parquet -> part-000002.parquet     200,000 rows
+  part-000003-600001-800001.parquet -> part-000003.parquet     200,000 rows
+  part-000004-800001-1000001.parquet -> part-000004.parquet     200,000 rows
+  part-000005-1000001-1200001.parquet -> part-000005.parquet     200,000 rows
+  part-000006-1200001-1400001.parquet -> part-000006.parquet     200,000 rows
+  part-000007-1400001-1600001.parquet -> part-000007.parquet     200,000 rows
+  part-000008-1600001-1800001.parquet -> part-000008.parquet     200,000 rows
+  part-000009-1800001-2000001.parquet -> part-000009.parquet     200,000 rows
+  part-000010-2000001-2200001.parquet -> part-000010.parquet     200,000 rows
+  part-000011-2200001-2400001.parquet -> part-000011.parquet     200,000 rows
+  part-000012-2400001-2600001.parquet -> part-000012.parquet     200,000 rows
+  part-000013-2600001-2800001.parquet -> part-000013.parquet     200,000 rows
+  part-000014-2800001-3000001.parquet -> part-000014.parquet     200,000 rows
+  part-000015-3000001-3200001.parquet -> part-000015.parquet     200,000 rows
+  part-000016-3200001-3400001.parquet -> part-000016.parquet     200,000 rows
+  part-000017-3400001-3600001.parquet -> part-000017.parquet     200,000 rows
+  part-000018-3600001-3800001.parquet -> part-000018.parquet     200,000 rows
+  part-000019-3800001-4000001.parquet -> part-000019.parquet     200,000 rows
+  part-000020-4000001-4200001.parquet -> part-000020.parquet     200,000 rows
+  part-000021-4200001-4400001.parquet -> part-000021.parquet     200,000 rows
+  part-000022-4400001-4600001.parquet -> part-000022.parquet     200,000 rows
+  part-000023-4600001-4800001.parquet -> part-000023.parquet     200,000 rows
+  part-000024-4800001-5000001.parquet -> part-000024.parquet     200,000 rows
+  part-000025-5000001-5200001.parquet -> part-000025.parquet     200,000 rows
+  part-000026-5200001-5400001.parquet -> part-000026.parquet     200,000 rows
+  part-000027-5400001-5600001.parquet -> part-000027.parquet     200,000 rows
+  part-000028-5600001-5800001.parquet -> part-000028.parquet     200,000 rows
+  part-000029-5800001-6000001.parquet -> part-000029.parquet     200,000 rows
+  part-000030-6000001-6200001.parquet -> part-000030.parquet     200,000 rows
+  part-000031-6200001-6400001.parquet -> part-000031.parquet     200,000 rows
+  part-000032-6400001-6600001.parquet -> part-000032.parquet     200,000 rows
+  part-000033-6600001-6800001.parquet -> part-000033.parquet     200,000 rows
+  part-000034-6800001-7000001.parquet -> part-000034.parquet     200,000 rows
+  part-000035-7000001-7200001.parquet -> part-000035.parquet     200,000 rows
+  part-000036-7200001-7400001.parquet -> part-000036.parquet     200,000 rows
+  part-000037-7400001-7600001.parquet -> part-000037.parquet     200,000 rows
+  part-000038-7600001-7800001.parquet -> part-000038.parquet     200,000 rows
+  part-000039-7800001-8000001.parquet -> part-000039.parquet     200,000 rows
+  part-000040-8000001-8200001.parquet -> part-000040.parquet     200,000 rows
+  part-000041-8200001-8400001.parquet -> part-000041.parquet     200,000 rows
+  part-000042-8400001-8600001.parquet -> part-000042.parquet     200,000 rows
+  part-000043-8600001-8800001.parquet -> part-000043.parquet     200,000 rows
+  part-000044-8800001-9000001.parquet -> part-000044.parquet     200,000 rows
+  part-000045-9000001-9200001.parquet -> part-000045.parquet     200,000 rows
+  part-000046-9200001-9400001.parquet -> part-000046.parquet     200,000 rows
+  part-000047-9400001-9600001.parquet -> part-000047.parquet     200,000 rows
+  part-000048-9600001-9800001.parquet -> part-000048.parquet     200,000 rows
+  part-000049-9800001-10000001.parquet -> part-000049.parquet     200,000 rows
+  part-000050-10000001-10200001.parquet -> part-000050.parquet     200,000 rows
+  part-000051-10200001-10400001.parquet -> part-000051.parquet     200,000 rows
+  part-000052-10400001-10600001.parquet -> part-000052.parquet     200,000 rows
+  part-000053-10600001-10800001.parquet -> part-000053.parquet     200,000 rows
+  part-000054-10800001-11000001.parquet -> part-000054.parquet     200,000 rows
+  part-000055-11000001-11200001.parquet -> part-000055.parquet     200,000 rows
+  part-000056-11200001-11400001.parquet -> part-000056.parquet     200,000 rows
+  part-000057-11400001-11600001.parquet -> part-000057.parquet     200,000 rows
+  part-000058-11600001-11800001.parquet -> part-000058.parquet     200,000 rows
+  part-000059-11800001-12000001.parquet -> part-000059.parquet     200,000 rows
+  part-000060-12000001-12200001.parquet -> part-000060.parquet     200,000 rows
+  part-000061-12200001-12400001.parquet -> part-000061.parquet     200,000 rows
+  part-000062-12400001-12600001.parquet -> part-000062.parquet     200,000 rows
+  part-000063-12600001-12800001.parquet -> part-000063.parquet     200,000 rows
+  part-000064-12800001-13000001.parquet -> part-000064.parquet     200,000 rows
+  part-000065-13000001-13200001.parquet -> part-000065.parquet     200,000 rows
+  part-000066-13200001-13400001.parquet -> part-000066.parquet     200,000 rows
+  part-000067-13400001-13600001.parquet -> part-000067.parquet     200,000 rows
+  part-000068-13600001-13800001.parquet -> part-000068.parquet     200,000 rows
+  part-000069-13800001-14000001.parquet -> part-000069.parquet     200,000 rows
+  part-000070-14000001-14200001.parquet -> part-000070.parquet     200,000 rows
+  part-000071-14200001-14400001.parquet -> part-000071.parquet     200,000 rows
+  part-000072-14400001-14600001.parquet -> part-000072.parquet     200,000 rows
+  part-000073-14600001-14800001.parquet -> part-000073.parquet     200,000 rows
+  part-000074-14800001-15000001.parquet -> part-000074.parquet     200,000 rows
+  part-000075-15000001-15200001.parquet -> part-000075.parquet     200,000 rows
+  part-000076-15200001-15400001.parquet -> part-000076.parquet     200,000 rows
+  part-000077-15400001-15600001.parquet -> part-000077.parquet     200,000 rows
+  part-000078-15600001-15800001.parquet -> part-000078.parquet     200,000 rows
+  part-000079-15800001-16000001.parquet -> part-000079.parquet     200,000 rows
+  part-000080-16000001-16200001.parquet -> part-000080.parquet     200,000 rows
+  part-000081-16200001-16400001.parquet -> part-000081.parquet     200,000 rows
+  part-000082-16400001-16600001.parquet -> part-000082.parquet     200,000 rows
+  part-000083-16600001-16800001.parquet -> part-000083.parquet     200,000 rows
+  part-000084-16800001-17000001.parquet -> part-000084.parquet     200,000 rows
+  part-000085-17000001-17200001.parquet -> part-000085.parquet     200,000 rows
+  part-000086-17200001-17400001.parquet -> part-000086.parquet     200,000 rows
+  part-000087-17400001-17600001.parquet -> part-000087.parquet     200,000 rows
+  part-000088-17600001-17800001.parquet -> part-000088.parquet     200,000 rows
+  part-000089-17800001-18000001.parquet -> part-000089.parquet     200,000 rows
+  part-000090-18000001-18200001.parquet -> part-000090.parquet     200,000 rows
+  part-000091-18200001-18400001.parquet -> part-000091.parquet     200,000 rows
+  part-000092-18400001-18600001.parquet -> part-000092.parquet     200,000 rows
+  part-000093-18600001-18800001.parquet -> part-000093.parquet     200,000 rows
+  part-000094-18800001-19000001.parquet -> part-000094.parquet     200,000 rows
+  part-000095-19000001-19200001.parquet -> part-000095.parquet     200,000 rows
+  part-000096-19200001-19400001.parquet -> part-000096.parquet     200,000 rows
+  part-000097-19400001-19600001.parquet -> part-000097.parquet     200,000 rows
+  part-000098-19600001-19800001.parquet -> part-000098.parquet     200,000 rows
+  part-000099-19800001-20000001.parquet -> part-000099.parquet     200,000 rows
+  part-000100-20000001-20200001.parquet -> part-000100.parquet     200,000 rows
+  part-000101-20200001-20400001.parquet -> part-000101.parquet     200,000 rows
+  part-000102-20400001-20600001.parquet -> part-000102.parquet     200,000 rows
+  part-000103-20600001-20800001.parquet -> part-000103.parquet     200,000 rows
+  part-000104-20800001-21000001.parquet -> part-000104.parquet     200,000 rows
+  part-000105-21000001-21200001.parquet -> part-000105.parquet     200,000 rows
+  part-000106-21200001-21400001.parquet -> part-000106.parquet     200,000 rows
+  part-000107-21400001-21600001.parquet -> part-000107.parquet     200,000 rows
+  part-000108-21600001-21800001.parquet -> part-000108.parquet     200,000 rows
+  part-000109-21800001-22000001.parquet -> part-000109.parquet     200,000 rows
+  part-000110-22000001-22200001.parquet -> part-000110.parquet     200,000 rows
+  part-000111-22200001-22400001.parquet -> part-000111.parquet     200,000 rows
+  part-000112-22400001-22600001.parquet -> part-000112.parquet     200,000 rows
+  part-000113-22600001-22800001.parquet -> part-000113.parquet     200,000 rows
+  part-000114-22800001-23000001.parquet -> part-000114.parquet     200,000 rows
+  part-000115-23000001-23200001.parquet -> part-000115.parquet     200,000 rows
+  part-000116-23200001-23400001.parquet -> part-000116.parquet     200,000 rows
+  part-000117-23400001-23600001.parquet -> part-000117.parquet     200,000 rows
+  part-000118-23600001-23800001.parquet -> part-000118.parquet     200,000 rows
+  part-000119-23800001-24000001.parquet -> part-000119.parquet     200,000 rows
+  part-000120-24000001-24200001.parquet -> part-000120.parquet     200,000 rows
+  part-000121-24200001-24400001.parquet -> part-000121.parquet     200,000 rows
+  part-000122-24400001-24600001.parquet -> part-000122.parquet     200,000 rows
+  part-000123-24600001-24800001.parquet -> part-000123.parquet     200,000 rows
+  part-000124-24800001-25000001.parquet -> part-000124.parquet     200,000 rows
+  part-000125-25000001-25200001.parquet -> part-000125.parquet     200,000 rows
+  part-000126-25200001-25400001.parquet -> part-000126.parquet     200,000 rows
+  part-000127-25400001-25600001.parquet -> part-000127.parquet     200,000 rows
+  part-000128-25600001-25800001.parquet -> part-000128.parquet     200,000 rows
+  part-000129-25800001-26000001.parquet -> part-000129.parquet     200,000 rows
+  part-000130-26000001-26200001.parquet -> part-000130.parquet     200,000 rows
+  part-000131-26200001-26400001.parquet -> part-000131.parquet     200,000 rows
+  part-000132-26400001-26600001.parquet -> part-000132.parquet     200,000 rows
+  part-000133-26600001-26800001.parquet -> part-000133.parquet     200,000 rows
+  part-000134-26800001-27000001.parquet -> part-000134.parquet     200,000 rows
+  part-000135-27000001-27019581.parquet -> part-000135.parquet      19,580 rows
+
+assembled 27,019,580 rows -> /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/data/stage1/matrix
+  split 0:   24,384,422 rows,   34,050 frauds
+  split 1:    1,360,549 rows,    2,144 frauds
+  split 2:    1,274,609 rows,    1,963 frauds
+
+columns that are NaN on every row (the producing query did not run, which is expected for anything you disabled):
+  card_core_number
+  card_max_amount_in_interval
+  card_max_txn_count_in_interval
+  mer_core_number
+  mre_max_pair_score
+
+6 columns hold ONE value on every row. A constant is not a weak feature, it is a column of noise that absorbs regularisation budget; the trainer drops them:
+  cat_min_txn_amount                       = 0.5
+  mcom_max_amount                          = 4629.9501953125
+  mcom_member_count                        = 508.0
+  mcom_min_amount                          = 0.5
+  mer_c_size                               = 508.0
+  mre_member_count                         = 1.0
+
+highest null fractions:
+  mre_max_pair_score                       1.0000
+  card_max_txn_count_in_interval           1.0000
+  card_core_number                         1.0000
+  mer_core_number                          1.0000
+  card_max_amount_in_interval              1.0000
+  cre_max_pair_score                       0.9986
+  mre_member_count                         0.6497
+  mre_distinct_pii_count                   0.6497
+
+--- [3/3] three arms ---
+reading 136 assembled parts from /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/data/stage1/matrix
+feature snapshots behind this matrix:
+  b_test: cutoff=25744972 (test_boundary=25744972) serves splits [2]
+  b_train: cutoff=24384423 (val_boundary=24384423) serves splits [0, 1]
+  5 feature columns are NaN on every row (their producing query did not run):
+    card_core_number
+    card_max_amount_in_interval
+    card_max_txn_count_in_interval
+    mer_core_number
+    mre_max_pair_score
+  highest partial null fractions:
+    cre_max_pair_score                       0.9986
+    mre_connected_merchant_count             0.6497
+    mre_connected_card_count                 0.6497
+    mre_distinct_pii_count                   0.6497
+    mre_member_count                         0.6497
+    card_c_size                              0.0300
+    ccom_txn_count                           0.0300
+    ccom_member_count                        0.0300
+split summary (split_id from TigerGraph):
+  train split_id=0 rows=  24,384,422 fraud=  34,050 (0.1396%)
+  val   split_id=1 rows=   1,360,549 fraud=   2,144 (0.1576%)
+  test  split_id=2 rows=   1,274,609 fraud=   1,963 (0.1540%)
+  event_seq starts in order: [('train', 1), ('val', 24384423), ('test', 25744972)]
+
+=== raw ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw] training-set null fractions (passed to XGBoost as NaN):
+    te_mer_cat                               0.1000
+[raw] features=19 best_iteration=38
+  AUCPR train=0.187407 val=0.210728 test=0.200051 [0.182821, 0.220578]
+  test ROC-AUC=0.895814 F1@0.9756=0.279705 (9,133,215 rows/s)
+
+=== raw_plus_aggregates ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw_plus_aggregates] training-set null fractions (passed to XGBoost as NaN):
+    te_mer_cat                               0.1000
+  [raw_plus_aggregates] dropping 3 uninformative columns, 34 remain:
+    all-NaN on train (2): card_max_amount_in_interval, card_max_txn_count_in_interval
+      the producing query did not run, or the entity was never seen
+    constant on train (1): cat_min_txn_amount
+      one value for every training row, so no split can use it
+[raw_plus_aggregates] features=34 best_iteration=90
+  AUCPR train=0.331527 val=0.228237 test=0.202679 [0.187652, 0.221672]
+  test ROC-AUC=0.867976 F1@0.9821=0.271407 (5,218,321 rows/s)
+
+=== raw_plus_graph ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw_plus_graph] training-set null fractions (passed to XGBoost as NaN):
+    cre_max_pair_score                       0.9987
+    mre_connected_merchant_count             0.6496
+    mre_connected_card_count                 0.6496
+    mre_distinct_pii_count                   0.6496
+    mre_member_count                         0.6496
+    te_mer_cat                               0.1000
+  [raw_plus_graph] dropping 14 uninformative columns, 59 remain:
+    all-NaN on train (5): card_max_amount_in_interval, card_max_txn_count_in_interval, card_core_number, mer_core_number, mre_max_pair_score
+      the producing query did not run, or the entity was never seen
+    constant on train (9): cat_min_txn_amount, mer_c_size, mcom_member_count, mcom_txn_count, mcom_total_amount, mcom_max_amount, mcom_min_amount, mcom_avg_amount, mre_member_count
+      one value for every training row, so no split can use it
+[raw_plus_graph] features=59 best_iteration=113
+  AUCPR train=0.394943 val=0.206006 test=0.174472 [0.157077, 0.191908]
+  test ROC-AUC=0.831582 F1@0.9777=0.238862 (3,736,410 rows/s)
+
+=== test AUCPR ===
+  raw                    0.200051  (19 features)  95% [0.182821, 0.220578]
+  raw_plus_aggregates    0.202679  (34 features)  95% [0.187652, 0.221672]
+  raw_plus_graph         0.174472  (59 features)  95% [0.157077, 0.191908]
+
+=== lifts (paired bootstrap on the difference) ===
+  raw -> raw_plus_aggregates: +0.002628  95% [-0.009008, +0.013273]  P(better)=0.615
+    interval includes zero: this difference is not distinguishable from noise at this prevalence
+  raw_plus_aggregates -> raw_plus_graph: -0.028207  95% [-0.036522, -0.018939]  P(better)=0.000
+  raw -> raw_plus_graph: -0.025579  95% [-0.038314, -0.011699]  P(better)=0.000
+
+wrote /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/artifacts/stage1/stage1_comparison.json
+
+=== re-tune complete ===
+Wed Jul 29 16:30:13 IST 2026

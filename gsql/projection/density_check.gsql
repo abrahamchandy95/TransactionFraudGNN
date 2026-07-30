@@ -1,0 +1,159 @@
+/*
+======================================================================
+02_projection_density_check — RUN THIS BEFORE THE PROJECTIONS
+======================================================================
+r2 asks for this and it does not exist yet:
+
+  "BEFORE BUILDING EITHER PROJECTION, two counting queries that can
+   delete this whole stage:
+     1. Merchant degree distribution. The projection is roughly the sum
+        over merchants of (degree choose 2), so one hub serving 100k
+        cards contributes about five billion candidate pairs alone.
+     2. Distinct edges against possible pairs. As that ratio approaches
+        1 the projection is complete, plain WCC returns one giant
+        component, c_size becomes a constant, and the community feature
+        family degenerates into a global mean on every row."
+
+It is the cheapest query in the folder and it is the one that can
+cancel the most work. Run it first, on the smoke set, then on full.
+
+READING THE OUTPUT
+  card_card_candidate_pairs      sum over merchants of (deg choose 2).
+                                 Upper bound on Card_Card size at
+                                 min_edge_weight = 1. If this is
+                                 billions, do not run 04 unset.
+  card_pairs_possible            seen_cards choose 2.
+  saturation_hint                candidates / possible. Approaching 1
+                                 means the projection is near-complete
+                                 and c_size is about to become a
+                                 constant. It over-counts because
+                                 candidates double-count pairs sharing
+                                 several merchants, so treat >0.3 as
+                                 "measure the real edge count before
+                                 committing" rather than as a verdict.
+  top_merchants_by_degree        the hubs. Set max_merchant_degree in
+                                 04 from this list, not from a guess.
+  max_merchant_reach_share       the biggest hub's share of all seen
+                                 cards. 0.490 on the 2026-07-30 load.
+  hub_concentration_S            sum over merchants of (reach share)^2.
+                                 2.72 on the same load. THE STAGE 2
+                                 FAN-OUT CAPS ARE TUNED TO THIS NUMBER,
+                                 so the pipeline compares it against
+                                 tuning_provenance.py and says so when
+                                 the graph has moved. Churn is predicted
+                                 to take it to ~0.10.
+
+DOUBLE, not INT, on every candidate counter: 100k choose 2 is 5e9 and
+INT tops out near 2.1e9. An overflowed counter here reads as a small
+number, which is the wrong direction to be wrong in.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY projection_density_check(
+    STRING build_id,
+    INT    top_k = 25
+) FOR GRAPH TF_GNN {
+
+  TYPEDEF TUPLE<STRING id, INT degree> DegreeEntry;
+
+  SumAccum<INT>    @deg;
+  SumAccum<INT>    @repeat_deg;
+
+  HeapAccum<DegreeEntry>(top_k, degree DESC) @@top_merchants;
+  HeapAccum<DegreeEntry>(top_k, degree DESC) @@top_cards;
+
+  SumAccum<DOUBLE> @@cc_candidates, @@mm_candidates;
+  SumAccum<DOUBLE> @@seen_cards, @@seen_merchants;
+  SumAccum<DOUBLE> @@interaction_edges, @@repeat_interaction_edges;
+  MaxAccum<INT>    @@max_merchant_degree, @@max_card_degree;
+
+  /* HUB CONCENTRATION, and it is here because two hand-tuned constants
+     depend on it and neither could read it.
+
+     src/tfgnn/stage2/fanout.py sets every `Merchant ->` fan-out cap to 8
+     from a MEASUREMENT this query was the natural home for and did not
+     report: one merchant reaching 49% of all cards, and
+         S = sum over merchants of (reach share)^2 = 2.72
+     Merchant churn is PREDICTED to take S to about 0.10, which would make
+     those caps needlessly tight. structure.min_weight = 10 was picked
+     against the same degree distribution.
+
+     Both numbers lived only in a module docstring, so nothing could tell
+     that the graph had moved out from under them. S is now an output, and
+     tuning_provenance.py holds the value it was tuned at so the pipeline
+     can compare the two and say so.
+
+     sum(deg^2) / seen_cards^2 is exactly sum((deg/seen_cards)^2). It is
+     accumulated as the numerator and divided below rather than inside the
+     POST-ACCUM, which is how cc_saturation is already computed here: the
+     divisor is not final until the `cards` block has run. */
+  SumAccum<DOUBLE> @@merchant_degree_sq;
+
+  x = SELECT c
+      FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+      WHERE e.build_id == build_id
+      ACCUM c.@deg += 1,
+            m.@deg += 1,
+            @@interaction_edges += 1,
+            IF e.txn_count >= 2 THEN
+              c.@repeat_deg += 1, m.@repeat_deg += 1,
+              @@repeat_interaction_edges += 1
+            END;
+
+  cards = SELECT c FROM Card:c WHERE c.@deg > 0
+          POST-ACCUM
+            @@seen_cards += 1,
+            @@max_card_degree += c.@deg,
+            @@top_cards += DegreeEntry(c.card_number, c.@deg),
+            /* a card's merchants pair up into Merchant_Merchant edges */
+            @@mm_candidates += (1.0 * c.@deg * (c.@deg - 1)) / 2.0;
+
+  merchants = SELECT m FROM Merchant:m WHERE m.@deg > 0
+              POST-ACCUM
+                @@seen_merchants += 1,
+                @@max_merchant_degree += m.@deg,
+                @@top_merchants += DegreeEntry(m.id, m.@deg),
+                @@merchant_degree_sq += 1.0 * m.@deg * m.@deg,
+                /* a merchant's cards pair up into Card_Card edges */
+                @@cc_candidates += (1.0 * m.@deg * (m.@deg - 1)) / 2.0;
+
+  DOUBLE card_pairs_possible     = (@@seen_cards * (@@seen_cards - 1)) / 2.0;
+  DOUBLE merchant_pairs_possible = (@@seen_merchants * (@@seen_merchants - 1)) / 2.0;
+  DOUBLE cc_saturation = 0;
+  DOUBLE mm_saturation = 0;
+  IF card_pairs_possible > 0 THEN
+      cc_saturation = @@cc_candidates / card_pairs_possible;
+  END;
+  IF merchant_pairs_possible > 0 THEN
+      mm_saturation = @@mm_candidates / merchant_pairs_possible;
+  END;
+
+  DOUBLE hub_concentration = 0;
+  DOUBLE max_reach_share   = 0;
+  IF @@seen_cards > 0 THEN
+      hub_concentration = @@merchant_degree_sq / (@@seen_cards * @@seen_cards);
+      max_reach_share   = (1.0 * @@max_merchant_degree) / @@seen_cards;
+  END;
+
+  PRINT @@seen_cards               AS cards_with_interactions,
+        @@seen_merchants           AS merchants_with_interactions,
+        @@interaction_edges        AS interaction_edges,
+        @@repeat_interaction_edges AS interaction_edges_txn_count_ge_2,
+        @@max_card_degree          AS max_card_degree,
+        @@max_merchant_degree      AS max_merchant_degree,
+        @@cc_candidates            AS card_card_candidate_pairs,
+        card_pairs_possible        AS card_pairs_possible,
+        cc_saturation              AS card_card_saturation_hint,
+        @@mm_candidates            AS merchant_merchant_candidate_pairs,
+        merchant_pairs_possible    AS merchant_pairs_possible,
+        mm_saturation              AS merchant_merchant_saturation_hint,
+        /* the two numbers the Stage 2 fan-out caps and structure.min_weight
+           were tuned against. 0.490 and 2.72 on the 2026-07-30 load. */
+        max_reach_share            AS max_merchant_reach_share,
+        hub_concentration          AS hub_concentration_S;
+
+  PRINT @@top_merchants AS top_merchants_by_degree;
+  PRINT @@top_cards     AS top_cards_by_degree;
+}

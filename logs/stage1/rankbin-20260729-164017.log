@@ -1,0 +1,374 @@
+=== rank+bin experiment ===
+Wed Jul 29 16:40:17 IST 2026
+entity_rank_bins = 32
+min_weight       = 10
+louvain          = True
+max_depth        = 8
+
+--- [1/2] re-assemble ---
+builds found: 2
+  [b_test] rank+bin per-entity features into 32 bins
+  resolved_entity: 7,968 entities
+    cre_member_count                         3 ->    2 distinct  (0 missing)
+    cre_distinct_pii_count                 109 ->   29 distinct  (0 missing)
+    cre_connected_card_count                 5 ->    4 distinct  (0 missing)
+    cre_connected_merchant_count             5 ->    2 distinct  (0 missing)
+    cre_max_pair_score                       3 ->    3 distinct  (7,963 missing)
+  card: 14,453 entities
+    card_pagerank                       12,173 ->   32 distinct  (1,057 missing)
+    card_c_size                              2 ->    2 distinct  (1,057 missing)
+    card_cc_degree                       1,619 ->   27 distinct  (0 missing)
+    card_louvain_size                       13 ->    9 distinct  (0 missing)
+    card_core_number                         0 ->    0 distinct  (14,453 missing)
+    card_distinct_merchant_count            73 ->   29 distinct  (0 missing)
+    card_repeated_merchant_count            47 ->   26 distinct  (0 missing)
+    card_txn_count                       4,772 ->   32 distinct  (0 missing)
+    card_total_amount                   14,450 ->   32 distinct  (0 missing)
+    card_max_txn_amount                 13,644 ->   32 distinct  (0 missing)
+    card_min_txn_amount                  1,099 ->   32 distinct  (0 missing)
+    card_avg_txn_amount                 14,453 ->   32 distinct  (0 missing)
+    card_max_amount_in_interval              0 ->    0 distinct  (14,453 missing)
+    card_max_txn_count_in_interval           0 ->    0 distinct  (14,453 missing)
+  merchant: 639 entities
+    mer_pagerank                           508 ->   32 distinct  (131 missing)
+    mer_c_size                               1 ->    1 distinct  (131 missing)
+    mer_cc_degree                          302 ->   27 distinct  (0 missing)
+    mer_louvain_size                        14 ->   12 distinct  (0 missing)
+    mer_core_number                          0 ->    0 distinct  (639 missing)
+    mer_distinct_card_count                409 ->   32 distinct  (0 missing)
+    mer_repeated_card_count                378 ->   29 distinct  (0 missing)
+    mer_txn_count                          552 ->   32 distinct  (0 missing)
+    mer_total_amount                       639 ->   32 distinct  (0 missing)
+    mer_max_txn_amount                     553 ->   30 distinct  (0 missing)
+    mer_min_txn_amount                     333 ->   24 distinct  (0 missing)
+    mer_avg_txn_amount                     639 ->   32 distinct  (0 missing)
+  category: 10 entities
+    cat_distinct_merchant_count              9 ->    9 distinct  (0 missing)
+    cat_txn_count                           10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_total_amount                        10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_max_txn_amount                      10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_min_txn_amount                       1 ->    1 distinct  (0 missing)
+    cat_avg_txn_amount                      10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+  card_community: 515 entities
+    ccom_member_count                        2 ->    2 distinct  (0 missing)
+    ccom_txn_count                         472 ->   32 distinct  (0 missing)
+    ccom_total_amount                      515 ->   32 distinct  (0 missing)
+    ccom_max_amount                        511 ->   32 distinct  (0 missing)
+    ccom_min_amount                        290 ->   32 distinct  (0 missing)
+    ccom_avg_amount                        515 ->   32 distinct  (0 missing)
+  merchant_community: 1 entities
+    mcom_member_count                        1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_txn_count                           1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_total_amount                        1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_max_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_min_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_avg_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+  b_test             cutoff=25,744,972   serves splits [2]
+  [b_train] rank+bin per-entity features into 32 bins
+  resolved_entity: 7,918 entities
+    cre_member_count                         3 ->    2 distinct  (0 missing)
+    cre_distinct_pii_count                 109 ->   29 distinct  (0 missing)
+    cre_connected_card_count                 5 ->    4 distinct  (0 missing)
+    cre_connected_merchant_count             5 ->    2 distinct  (0 missing)
+    cre_max_pair_score                       3 ->    3 distinct  (7,913 missing)
+  card: 14,363 entities
+    card_pagerank                       11,649 ->   30 distinct  (1,211 missing)
+    card_c_size                              2 ->    2 distinct  (1,211 missing)
+    card_cc_degree                       1,361 ->   25 distinct  (0 missing)
+    card_louvain_size                       11 ->    9 distinct  (0 missing)
+    card_core_number                         0 ->    0 distinct  (14,363 missing)
+    card_distinct_merchant_count            72 ->   30 distinct  (0 missing)
+    card_repeated_merchant_count            45 ->   26 distinct  (0 missing)
+    card_txn_count                       4,599 ->   32 distinct  (0 missing)
+    card_total_amount                   14,362 ->   32 distinct  (0 missing)
+    card_max_txn_amount                 13,547 ->   32 distinct  (0 missing)
+    card_min_txn_amount                  1,099 ->   32 distinct  (0 missing)
+    card_avg_txn_amount                 14,363 ->   32 distinct  (0 missing)
+    card_max_amount_in_interval              0 ->    0 distinct  (14,363 missing)
+    card_max_txn_count_in_interval           0 ->    0 distinct  (14,363 missing)
+  merchant: 639 entities
+    mer_pagerank                           507 ->   32 distinct  (131 missing)
+    mer_c_size                               1 ->    1 distinct  (131 missing)
+    mer_cc_degree                          297 ->   27 distinct  (0 missing)
+    mer_louvain_size                        14 ->   12 distinct  (0 missing)
+    mer_core_number                          0 ->    0 distinct  (639 missing)
+    mer_distinct_card_count                412 ->   32 distinct  (0 missing)
+    mer_repeated_card_count                375 ->   29 distinct  (0 missing)
+    mer_txn_count                          558 ->   32 distinct  (0 missing)
+    mer_total_amount                       639 ->   32 distinct  (0 missing)
+    mer_max_txn_amount                     550 ->   30 distinct  (0 missing)
+    mer_min_txn_amount                     340 ->   23 distinct  (0 missing)
+    mer_avg_txn_amount                     639 ->   32 distinct  (0 missing)
+  category: 10 entities
+    cat_distinct_merchant_count              9 ->    9 distinct  (0 missing)
+    cat_txn_count                           10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_total_amount                        10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_max_txn_amount                      10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    cat_min_txn_amount                       1 ->    1 distinct  (0 missing)
+    cat_avg_txn_amount                      10 ->   10 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+  card_community: 629 entities
+    ccom_member_count                        2 ->    2 distinct  (0 missing)
+    ccom_txn_count                         565 ->   32 distinct  (0 missing)
+    ccom_total_amount                      629 ->   32 distinct  (0 missing)
+    ccom_max_amount                        623 ->   32 distinct  (0 missing)
+    ccom_min_amount                        334 ->   32 distinct  (0 missing)
+    ccom_avg_amount                        629 ->   32 distinct  (0 missing)
+  merchant_community: 1 entities
+    mcom_member_count                        1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_txn_count                           1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_total_amount                        1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_max_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_min_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+    mcom_avg_amount                          1 ->    1 distinct  (0 missing)  <-- STILL KEYS THE TABLE
+  b_train            cutoff=24,384,423   serves splits [0, 1]
+  part-000000-1-200001.parquet -> part-000000.parquet     200,000 rows
+  part-000001-200001-400001.parquet -> part-000001.parquet     200,000 rows
+  part-000002-400001-600001.parquet -> part-000002.parquet     200,000 rows
+  part-000003-600001-800001.parquet -> part-000003.parquet     200,000 rows
+  part-000004-800001-1000001.parquet -> part-000004.parquet     200,000 rows
+  part-000005-1000001-1200001.parquet -> part-000005.parquet     200,000 rows
+  part-000006-1200001-1400001.parquet -> part-000006.parquet     200,000 rows
+  part-000007-1400001-1600001.parquet -> part-000007.parquet     200,000 rows
+  part-000008-1600001-1800001.parquet -> part-000008.parquet     200,000 rows
+  part-000009-1800001-2000001.parquet -> part-000009.parquet     200,000 rows
+  part-000010-2000001-2200001.parquet -> part-000010.parquet     200,000 rows
+  part-000011-2200001-2400001.parquet -> part-000011.parquet     200,000 rows
+  part-000012-2400001-2600001.parquet -> part-000012.parquet     200,000 rows
+  part-000013-2600001-2800001.parquet -> part-000013.parquet     200,000 rows
+  part-000014-2800001-3000001.parquet -> part-000014.parquet     200,000 rows
+  part-000015-3000001-3200001.parquet -> part-000015.parquet     200,000 rows
+  part-000016-3200001-3400001.parquet -> part-000016.parquet     200,000 rows
+  part-000017-3400001-3600001.parquet -> part-000017.parquet     200,000 rows
+  part-000018-3600001-3800001.parquet -> part-000018.parquet     200,000 rows
+  part-000019-3800001-4000001.parquet -> part-000019.parquet     200,000 rows
+  part-000020-4000001-4200001.parquet -> part-000020.parquet     200,000 rows
+  part-000021-4200001-4400001.parquet -> part-000021.parquet     200,000 rows
+  part-000022-4400001-4600001.parquet -> part-000022.parquet     200,000 rows
+  part-000023-4600001-4800001.parquet -> part-000023.parquet     200,000 rows
+  part-000024-4800001-5000001.parquet -> part-000024.parquet     200,000 rows
+  part-000025-5000001-5200001.parquet -> part-000025.parquet     200,000 rows
+  part-000026-5200001-5400001.parquet -> part-000026.parquet     200,000 rows
+  part-000027-5400001-5600001.parquet -> part-000027.parquet     200,000 rows
+  part-000028-5600001-5800001.parquet -> part-000028.parquet     200,000 rows
+  part-000029-5800001-6000001.parquet -> part-000029.parquet     200,000 rows
+  part-000030-6000001-6200001.parquet -> part-000030.parquet     200,000 rows
+  part-000031-6200001-6400001.parquet -> part-000031.parquet     200,000 rows
+  part-000032-6400001-6600001.parquet -> part-000032.parquet     200,000 rows
+  part-000033-6600001-6800001.parquet -> part-000033.parquet     200,000 rows
+  part-000034-6800001-7000001.parquet -> part-000034.parquet     200,000 rows
+  part-000035-7000001-7200001.parquet -> part-000035.parquet     200,000 rows
+  part-000036-7200001-7400001.parquet -> part-000036.parquet     200,000 rows
+  part-000037-7400001-7600001.parquet -> part-000037.parquet     200,000 rows
+  part-000038-7600001-7800001.parquet -> part-000038.parquet     200,000 rows
+  part-000039-7800001-8000001.parquet -> part-000039.parquet     200,000 rows
+  part-000040-8000001-8200001.parquet -> part-000040.parquet     200,000 rows
+  part-000041-8200001-8400001.parquet -> part-000041.parquet     200,000 rows
+  part-000042-8400001-8600001.parquet -> part-000042.parquet     200,000 rows
+  part-000043-8600001-8800001.parquet -> part-000043.parquet     200,000 rows
+  part-000044-8800001-9000001.parquet -> part-000044.parquet     200,000 rows
+  part-000045-9000001-9200001.parquet -> part-000045.parquet     200,000 rows
+  part-000046-9200001-9400001.parquet -> part-000046.parquet     200,000 rows
+  part-000047-9400001-9600001.parquet -> part-000047.parquet     200,000 rows
+  part-000048-9600001-9800001.parquet -> part-000048.parquet     200,000 rows
+  part-000049-9800001-10000001.parquet -> part-000049.parquet     200,000 rows
+  part-000050-10000001-10200001.parquet -> part-000050.parquet     200,000 rows
+  part-000051-10200001-10400001.parquet -> part-000051.parquet     200,000 rows
+  part-000052-10400001-10600001.parquet -> part-000052.parquet     200,000 rows
+  part-000053-10600001-10800001.parquet -> part-000053.parquet     200,000 rows
+  part-000054-10800001-11000001.parquet -> part-000054.parquet     200,000 rows
+  part-000055-11000001-11200001.parquet -> part-000055.parquet     200,000 rows
+  part-000056-11200001-11400001.parquet -> part-000056.parquet     200,000 rows
+  part-000057-11400001-11600001.parquet -> part-000057.parquet     200,000 rows
+  part-000058-11600001-11800001.parquet -> part-000058.parquet     200,000 rows
+  part-000059-11800001-12000001.parquet -> part-000059.parquet     200,000 rows
+  part-000060-12000001-12200001.parquet -> part-000060.parquet     200,000 rows
+  part-000061-12200001-12400001.parquet -> part-000061.parquet     200,000 rows
+  part-000062-12400001-12600001.parquet -> part-000062.parquet     200,000 rows
+  part-000063-12600001-12800001.parquet -> part-000063.parquet     200,000 rows
+  part-000064-12800001-13000001.parquet -> part-000064.parquet     200,000 rows
+  part-000065-13000001-13200001.parquet -> part-000065.parquet     200,000 rows
+  part-000066-13200001-13400001.parquet -> part-000066.parquet     200,000 rows
+  part-000067-13400001-13600001.parquet -> part-000067.parquet     200,000 rows
+  part-000068-13600001-13800001.parquet -> part-000068.parquet     200,000 rows
+  part-000069-13800001-14000001.parquet -> part-000069.parquet     200,000 rows
+  part-000070-14000001-14200001.parquet -> part-000070.parquet     200,000 rows
+  part-000071-14200001-14400001.parquet -> part-000071.parquet     200,000 rows
+  part-000072-14400001-14600001.parquet -> part-000072.parquet     200,000 rows
+  part-000073-14600001-14800001.parquet -> part-000073.parquet     200,000 rows
+  part-000074-14800001-15000001.parquet -> part-000074.parquet     200,000 rows
+  part-000075-15000001-15200001.parquet -> part-000075.parquet     200,000 rows
+  part-000076-15200001-15400001.parquet -> part-000076.parquet     200,000 rows
+  part-000077-15400001-15600001.parquet -> part-000077.parquet     200,000 rows
+  part-000078-15600001-15800001.parquet -> part-000078.parquet     200,000 rows
+  part-000079-15800001-16000001.parquet -> part-000079.parquet     200,000 rows
+  part-000080-16000001-16200001.parquet -> part-000080.parquet     200,000 rows
+  part-000081-16200001-16400001.parquet -> part-000081.parquet     200,000 rows
+  part-000082-16400001-16600001.parquet -> part-000082.parquet     200,000 rows
+  part-000083-16600001-16800001.parquet -> part-000083.parquet     200,000 rows
+  part-000084-16800001-17000001.parquet -> part-000084.parquet     200,000 rows
+  part-000085-17000001-17200001.parquet -> part-000085.parquet     200,000 rows
+  part-000086-17200001-17400001.parquet -> part-000086.parquet     200,000 rows
+  part-000087-17400001-17600001.parquet -> part-000087.parquet     200,000 rows
+  part-000088-17600001-17800001.parquet -> part-000088.parquet     200,000 rows
+  part-000089-17800001-18000001.parquet -> part-000089.parquet     200,000 rows
+  part-000090-18000001-18200001.parquet -> part-000090.parquet     200,000 rows
+  part-000091-18200001-18400001.parquet -> part-000091.parquet     200,000 rows
+  part-000092-18400001-18600001.parquet -> part-000092.parquet     200,000 rows
+  part-000093-18600001-18800001.parquet -> part-000093.parquet     200,000 rows
+  part-000094-18800001-19000001.parquet -> part-000094.parquet     200,000 rows
+  part-000095-19000001-19200001.parquet -> part-000095.parquet     200,000 rows
+  part-000096-19200001-19400001.parquet -> part-000096.parquet     200,000 rows
+  part-000097-19400001-19600001.parquet -> part-000097.parquet     200,000 rows
+  part-000098-19600001-19800001.parquet -> part-000098.parquet     200,000 rows
+  part-000099-19800001-20000001.parquet -> part-000099.parquet     200,000 rows
+  part-000100-20000001-20200001.parquet -> part-000100.parquet     200,000 rows
+  part-000101-20200001-20400001.parquet -> part-000101.parquet     200,000 rows
+  part-000102-20400001-20600001.parquet -> part-000102.parquet     200,000 rows
+  part-000103-20600001-20800001.parquet -> part-000103.parquet     200,000 rows
+  part-000104-20800001-21000001.parquet -> part-000104.parquet     200,000 rows
+  part-000105-21000001-21200001.parquet -> part-000105.parquet     200,000 rows
+  part-000106-21200001-21400001.parquet -> part-000106.parquet     200,000 rows
+  part-000107-21400001-21600001.parquet -> part-000107.parquet     200,000 rows
+  part-000108-21600001-21800001.parquet -> part-000108.parquet     200,000 rows
+  part-000109-21800001-22000001.parquet -> part-000109.parquet     200,000 rows
+  part-000110-22000001-22200001.parquet -> part-000110.parquet     200,000 rows
+  part-000111-22200001-22400001.parquet -> part-000111.parquet     200,000 rows
+  part-000112-22400001-22600001.parquet -> part-000112.parquet     200,000 rows
+  part-000113-22600001-22800001.parquet -> part-000113.parquet     200,000 rows
+  part-000114-22800001-23000001.parquet -> part-000114.parquet     200,000 rows
+  part-000115-23000001-23200001.parquet -> part-000115.parquet     200,000 rows
+  part-000116-23200001-23400001.parquet -> part-000116.parquet     200,000 rows
+  part-000117-23400001-23600001.parquet -> part-000117.parquet     200,000 rows
+  part-000118-23600001-23800001.parquet -> part-000118.parquet     200,000 rows
+  part-000119-23800001-24000001.parquet -> part-000119.parquet     200,000 rows
+  part-000120-24000001-24200001.parquet -> part-000120.parquet     200,000 rows
+  part-000121-24200001-24400001.parquet -> part-000121.parquet     200,000 rows
+  part-000122-24400001-24600001.parquet -> part-000122.parquet     200,000 rows
+  part-000123-24600001-24800001.parquet -> part-000123.parquet     200,000 rows
+  part-000124-24800001-25000001.parquet -> part-000124.parquet     200,000 rows
+  part-000125-25000001-25200001.parquet -> part-000125.parquet     200,000 rows
+  part-000126-25200001-25400001.parquet -> part-000126.parquet     200,000 rows
+  part-000127-25400001-25600001.parquet -> part-000127.parquet     200,000 rows
+  part-000128-25600001-25800001.parquet -> part-000128.parquet     200,000 rows
+  part-000129-25800001-26000001.parquet -> part-000129.parquet     200,000 rows
+  part-000130-26000001-26200001.parquet -> part-000130.parquet     200,000 rows
+  part-000131-26200001-26400001.parquet -> part-000131.parquet     200,000 rows
+  part-000132-26400001-26600001.parquet -> part-000132.parquet     200,000 rows
+  part-000133-26600001-26800001.parquet -> part-000133.parquet     200,000 rows
+  part-000134-26800001-27000001.parquet -> part-000134.parquet     200,000 rows
+  part-000135-27000001-27019581.parquet -> part-000135.parquet      19,580 rows
+
+assembled 27,019,580 rows -> /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/data/stage1/matrix
+  split 0:   24,384,422 rows,   34,050 frauds
+  split 1:    1,360,549 rows,    2,144 frauds
+  split 2:    1,274,609 rows,    1,963 frauds
+
+columns that are NaN on every row (the producing query did not run, which is expected for anything you disabled):
+  card_core_number
+  card_max_amount_in_interval
+  card_max_txn_count_in_interval
+  mer_core_number
+  mre_max_pair_score
+
+10 columns hold ONE value on every row. A constant is not a weak feature, it is a column of noise that absorbs regularisation budget; the trainer drops them:
+  cat_min_txn_amount                       = 17.0
+  mcom_avg_amount                          = 31.0
+  mcom_max_amount                          = 31.0
+  mcom_member_count                        = 31.0
+  mcom_min_amount                          = 31.0
+  mcom_total_amount                        = 31.0
+  mcom_txn_count                           = 31.0
+  mer_c_size                               = 16.0
+  mre_connected_merchant_count             = 31.0
+  mre_member_count                         = 15.0
+
+highest null fractions:
+  mre_max_pair_score                       1.0000
+  card_max_txn_count_in_interval           1.0000
+  card_core_number                         1.0000
+  mer_core_number                          1.0000
+  card_max_amount_in_interval              1.0000
+  cre_max_pair_score                       0.9986
+  mre_member_count                         0.6497
+  mre_distinct_pii_count                   0.6497
+
+--- [2/2] three arms ---
+reading 136 assembled parts from /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/data/stage1/matrix
+feature snapshots behind this matrix:
+  b_test: cutoff=25744972 (test_boundary=25744972) serves splits [2]
+  b_train: cutoff=24384423 (val_boundary=24384423) serves splits [0, 1]
+  5 feature columns are NaN on every row (their producing query did not run):
+    card_core_number
+    card_max_amount_in_interval
+    card_max_txn_count_in_interval
+    mer_core_number
+    mre_max_pair_score
+  highest partial null fractions:
+    cre_max_pair_score                       0.9986
+    mre_connected_merchant_count             0.6497
+    mre_connected_card_count                 0.6497
+    mre_distinct_pii_count                   0.6497
+    mre_member_count                         0.6497
+    card_c_size                              0.0300
+    ccom_txn_count                           0.0300
+    ccom_member_count                        0.0300
+split summary (split_id from TigerGraph):
+  train split_id=0 rows=  24,384,422 fraud=  34,050 (0.1396%)
+  val   split_id=1 rows=   1,360,549 fraud=   2,144 (0.1576%)
+  test  split_id=2 rows=   1,274,609 fraud=   1,963 (0.1540%)
+  event_seq starts in order: [('train', 1), ('val', 24384423), ('test', 25744972)]
+
+=== raw ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw] training-set null fractions (passed to XGBoost as NaN):
+    te_mer_cat                               0.1000
+[raw] features=19 best_iteration=38
+  AUCPR train=0.187407 val=0.210728 test=0.200051 [0.182821, 0.220578]
+  test ROC-AUC=0.895814 F1@0.9756=0.279705 (9,223,826 rows/s)
+
+=== raw_plus_aggregates ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw_plus_aggregates] training-set null fractions (passed to XGBoost as NaN):
+    te_mer_cat                               0.1000
+  [raw_plus_aggregates] dropping 3 uninformative columns, 34 remain:
+    all-NaN on train (2): card_max_amount_in_interval, card_max_txn_count_in_interval
+      the producing query did not run, or the entity was never seen
+    constant on train (1): cat_min_txn_amount
+      one value for every training row, so no split can use it
+[raw_plus_aggregates] features=34 best_iteration=123
+  AUCPR train=0.350883 val=0.237763 test=0.220488 [0.202607, 0.241580]
+  test ROC-AUC=0.870421 F1@0.9815=0.287404 (4,286,238 rows/s)
+
+=== raw_plus_graph ===
+    te_mer_cat: 2,438,443 of 24,384,422 training rows (10.0%) are in the first block and have no history to encode from; they stay NaN. Raise features.target_encode.n_folds to shrink that share.
+  [raw_plus_graph] training-set null fractions (passed to XGBoost as NaN):
+    cre_max_pair_score                       0.9987
+    mre_connected_merchant_count             0.6496
+    mre_connected_card_count                 0.6496
+    mre_distinct_pii_count                   0.6496
+    mre_member_count                         0.6496
+    te_mer_cat                               0.1000
+  [raw_plus_graph] dropping 15 uninformative columns, 58 remain:
+    all-NaN on train (5): card_max_amount_in_interval, card_max_txn_count_in_interval, card_core_number, mer_core_number, mre_max_pair_score
+      the producing query did not run, or the entity was never seen
+    constant on train (10): cat_min_txn_amount, mer_c_size, mcom_member_count, mcom_txn_count, mcom_total_amount, mcom_max_amount, mcom_min_amount, mcom_avg_amount, mre_member_count, mre_connected_merchant_count
+      one value for every training row, so no split can use it
+[raw_plus_graph] features=58 best_iteration=123
+  AUCPR train=0.405240 val=0.208107 test=0.191902 [0.173886, 0.208800]
+  test ROC-AUC=0.829464 F1@0.9818=0.251936 (3,513,803 rows/s)
+
+=== test AUCPR ===
+  raw                    0.200051  (19 features)  95% [0.182821, 0.220578]
+  raw_plus_aggregates    0.220488  (34 features)  95% [0.202607, 0.241580]
+  raw_plus_graph         0.191902  (58 features)  95% [0.173886, 0.208800]
+
+=== lifts (paired bootstrap on the difference) ===
+  raw -> raw_plus_aggregates: +0.020438  95% [+0.007536, +0.029146]  P(better)=1.000
+  raw_plus_aggregates -> raw_plus_graph: -0.028586  95% [-0.035538, -0.019325]  P(better)=0.000
+  raw -> raw_plus_graph: -0.008148  95% [-0.021138, +0.004406]  P(better)=0.100
+    interval includes zero: this difference is not distinguishable from noise at this prevalence
+
+wrote /Users/abrahamchandy/Documents/Work/companies/2026/TigerGraph/TransactionFraudGNN/artifacts/stage1/stage1_comparison.json
+
+=== complete ===
+Wed Jul 29 17:14:51 IST 2026

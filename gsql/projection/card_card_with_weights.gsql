@@ -1,0 +1,123 @@
+/*
+======================================================================
+04_card_card_with_weights — rewrite of the kit's edge builder
+======================================================================
+Same algorithm. Four changes, all of them because of something in the
+r2 notes or something the kit gets away with only on a small graph.
+
+1. GRAPH AND EDGE NAMES
+   Transaction_Fraud -> TF_GNN. Card_Card is kit-exact (one attribute,
+   weight INT), so the positional INSERT survives unchanged, per r2's
+   naming rule: keep the kit's shape where the kit's query runs.
+
+2. MapAccum VALUE TYPE IS NOW AN EXPLICIT SumAccum<INT>
+   The kit declares MapAccum<VERTEX<Card>, INT> and does
+   c.@edge_weight += (cd -> 1) once per shared merchant, intending the
+   weight to be the number of shared merchants. With a declared
+   SumAccum<INT> value that is unambiguous. VERIFY ON THE SMOKE SET
+   ANYWAY: if the kit's primitive-valued map was replacing rather than
+   summing, every Card_Card weight in the kit's own output is 1,
+   min_edge_weight has never done anything, and tg_wcc_card_weight_
+   based has been sweeping ten thresholds over a constant. Cheap to
+   check, expensive to assume: count DISTINCT weight values.
+
+3. BUILD GUARD ON THE INTERACTION EDGE
+   e.build_id == build_id. Belt and braces on top of the cutoff.
+   Has_Interaction_With_Merchant is already cutoff-correct, so this
+   catches the other failure: a leftover edge from a previous build
+   that 00_reset_build did not clear. r2 makes build_id load-bearing
+   rather than decorative for exactly this reason.
+
+4. DEGREE CAP ON THE MERCHANT
+   This is the change that decides whether the query returns.
+   The kit collects every card at a merchant into SetAccum @cards and
+   then, for each card, iterates that whole set. Cost is the sum over
+   merchants of degree squared. r2: "one hub serving 100k cards
+   contributes about five billion candidate pairs alone." Batching
+   does not help; r2 is explicit that batching bounds accumulators and
+   releases state but "does NOT bound a hub". The lever for a hub is a
+   degree cap.
+   SET max_merchant_degree FROM 02's top_merchants_by_degree OUTPUT.
+   Do not leave it at the default. Whatever you use goes in the run
+   manifest, because it changes the graph.
+
+min_interaction_txn_count is the other available lever: a card-merchant
+pair seen once is weak evidence of co-location. Raising it to 2 both
+shrinks the projection and makes it mean something stronger. It also
+changes the graph, so it is a manifest field too.
+======================================================================
+*/
+
+/*
+======================================================================
+`batch` IS A RESERVED WORD IN GSQL
+======================================================================
+This query used `batch` as its vertex-set variable and would not parse:
+`sample` is reserved too. Renamed to `card_batch`. Nothing else changed.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY card_card_with_weights(
+    STRING build_id,
+    INT    min_edge_weight = 1,
+    INT    max_merchant_degree = 5000,
+    INT    min_interaction_txn_count = 1,
+    INT    num_of_source_batches = 1
+) FOR GRAPH TF_GNN {
+
+  SetAccum<VERTEX<Card>>                @cards;
+  MapAccum<VERTEX<Card>, SumAccum<INT>> @edge_weight;
+
+  SumAccum<INT> @@inserted, @@suppressed_below_min_weight, @@hub_merchants_skipped;
+
+  hubs = SELECT m FROM Merchant:m
+         WHERE m.seen == TRUE
+           AND m.outdegree("Has_Interaction_With_Merchant") > max_merchant_degree
+         POST-ACCUM @@hub_merchants_skipped += 1;
+
+  /* collect the cards at each non-hub merchant */
+  merchants = SELECT m
+      FROM Merchant:m -(Has_Interaction_With_Merchant:e)- Card:c
+      WHERE e.build_id == build_id
+        AND e.txn_count >= min_interaction_txn_count
+        AND m.outdegree("Has_Interaction_With_Merchant") <= max_merchant_degree
+      ACCUM m.@cards += c;
+
+  FOREACH i IN RANGE[0, num_of_source_batches-1] DO
+
+      card_batch = SELECT c
+          FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+          WHERE getvid(c) % num_of_source_batches == i
+            AND e.build_id == build_id
+            AND e.txn_count >= min_interaction_txn_count
+            AND m.outdegree("Has_Interaction_With_Merchant") <= max_merchant_degree
+          ACCUM
+            FOREACH cd IN m.@cards DO
+              IF getvid(c) < getvid(cd) THEN
+                c.@edge_weight += (cd -> 1)
+              END
+            END;
+
+      ins = SELECT c FROM card_batch:c
+          POST-ACCUM
+            FOREACH (cd, w) IN c.@edge_weight DO
+              IF w >= min_edge_weight THEN
+                INSERT INTO Card_Card VALUES (c, cd, w),
+                @@inserted += 1
+              ELSE
+                @@suppressed_below_min_weight += 1
+              END
+            END,
+            c.@edge_weight.clear();
+  END;
+
+  PRINT @@inserted                    AS card_card_edges_inserted,
+        @@suppressed_below_min_weight AS pairs_below_min_edge_weight,
+        @@hub_merchants_skipped       AS hub_merchants_skipped,
+        min_edge_weight               AS min_edge_weight_used,
+        max_merchant_degree           AS max_merchant_degree_used,
+        min_interaction_txn_count     AS min_interaction_txn_count_used,
+        build_id                      AS build_id;
+}

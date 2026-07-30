@@ -1,0 +1,223 @@
+/*
+======================================================================
+export_card_features / export_merchant_features — REVISED
+======================================================================
+One row per card (merchant) that this build actually saw. Returned over
+REST so pyTigerGraph pulls them straight into a DataFrame. 14.5k cards
+and 640 merchants, so both tables are tiny regardless of transaction
+count.
+
+======================================================================
+THE CHANGE: FIVE COLUMNS THAT WERE COMPUTED AND THROWN AWAY
+======================================================================
+Added to both: cc_degree, louvain_id, louvain_size, core_number, re_id.
+
+Before this edit, nothing in the repo could reach them:
+
+    Card.louvain_id / louvain_size   written by louvain_card,
+                                     read by permutation_control only
+    Card.core_number                 written by kcore_card,
+                                     read by permutation_control only
+    Card.re_id                       written by
+                                     stamp_resolved_entity_keys,
+                                     read by NOTHING
+
+So louvain_card, louvain_merchant, kcore_card, kcore_merchant and the
+entire six-query identity chain produced attributes that could not enter
+a model. schema.gsql line 5244 lists louvain_size and core_number among
+the things that "can be claimed as graph lift". They cannot be claimed as
+anything until they are in an export.
+
+export_resolved_entity_features' own header (line 2708) spelled out the
+fix and it was never applied: "export_card_features add Cards.re_id;
+export_merchant_features add Merchants.re_id. Without those, this table
+has nothing to join to and the export succeeds while producing an
+unreachable file."
+
+EXPORT THEM EVEN WHEN THE PRODUCING QUERY DID NOT RUN. If you skip
+louvain_card, louvain_size comes back as -1 for every row and the
+assembler maps it to NaN. That is correct behaviour and it is better than
+a column that appears and disappears between builds, because a
+concatenated feature matrix with a shifting column set is the failure
+that produced this note in the first place.
+
+======================================================================
+THREE RULES THAT DID NOT CHANGE
+======================================================================
+seen == TRUE ONLY. An unseen card has no history under this cutoff, so
+every number is -1. Returning it hands the model a row of sentinels whose
+presence correlates with "appears later in time". Absent from this table
+means NaN after the join, which is what you want. DO NOT left-join and
+fillna(0).
+
+build_id IS IN THE PROJECTION, not just the filter. The assembler asserts
+that the build_id on a feature row equals the build assigned to the
+transaction consuming it. That assertion is the only thing standing
+between you and assembling every row's features from whichever build ran
+last.
+
+c_id, louvain_id AND re_id ARE JOIN KEYS, NEVER FEATURES. All three are
+getvid propagated to a group minimum, so the same group carries a
+different number after any reload. c_size, louvain_size and the
+Resolved_Entity attributes are the features. Drop the three id columns
+before the model sees the matrix.
+
+======================================================================
+THE OLD HEADER SAID "NINE COLUMNS". IT EMITTED 13.
+======================================================================
+Now 19 on the card side and 17 on the merchant side. Count them if you
+are naming columns positionally anywhere downstream.
+
+distinct_location_count IS NOT ON THE MERCHANT SIDE, AND THAT IS A CHOICE
+RATHER THAN A CONSTRAINT. This block used to say "the schema's Merchant
+block never declared it". CHECKED 2026-07-30 AND THAT IS FALSE: schema r3
+declares `distinct_location_count INT DEFAULT -1` on Merchant, and
+tf_gnn_loader_v2's schema declares it identically -- the two schemas match
+on all 22 vertices and 31 edges. What is true is that NOTHING POPULATES
+IT: the loader's Merchant job skips the column and
+card_merchant_degree_stats prints max_locations_per_merchant instead of
+storing it, so it sits at -1.
+
+Leaving it unwritten is deliberate. PhantomLedger gives each merchant
+exactly one location -- `merchant.location` is a single GeoAreaId and churn
+mints a new record inheriting one -- so the column would be a constant on
+every row, and a constant is not a weak feature but a column of noise that
+absorbs regularisation budget. Populating it needs the loader's job, the
+degree-stats write and this projection in one commit, and it only earns
+that if the generator ever gives one merchant several places.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY export_card_features(STRING build_id) FOR GRAPH TF_GNN {
+
+  SumAccum<INT> @@rows;
+
+  /* ---- NO CARDHOLDER COORDINATES HERE ANY MORE ----
+     This query used to walk Party_Has_Street_Address, pick one address by
+     lexicographic max, and export home_lat / home_lon for assemble to
+     haversine against the merchant's pair. All of that is deleted, and
+     the deletion is the fix rather than a tidy-up.
+
+     Street_Address holds ONE lat/lon per party, and tf_gnn_loader_v2
+     makes that the party's LATEST tenure. Once PhantomLedger's
+     relocation-2026-07 has most of the roster moving at least once,
+     exporting it measured every pre-move transaction against a home the
+     cardholder had not moved to yet -- a future address for a past
+     transaction, and the lexicographic pick had nothing to do with which
+     home was current anyway.
+
+     card_home_distance now picks the tenure live at the build cutoff off
+     the timestamped Party_Has_Std_Postcode edges and writes the distance
+     onto Has_Interaction_With_Merchant. export_pair_features exports
+     that. So the quantity is computed ONCE, by the query that holds the
+     cutoff, and this file no longer carries a second traversal that had
+     to agree with it. */
+
+  Cards = SELECT c FROM Card:c
+          WHERE c.build_id == build_id AND c.seen == TRUE
+          POST-ACCUM @@rows += 1;
+
+  PRINT Cards[
+      Cards.card_number,                 /* join key: transaction.card_number */
+      Cards.build_id,                    /* assert against the consuming row  */
+
+      /* ---- graph features ---- */
+      Cards.pagerank,
+      Cards.c_size,
+      Cards.cc_degree,
+      Cards.louvain_size,
+      Cards.core_number,
+
+      /* ---- interaction degree ---- */
+      Cards.distinct_merchant_count,
+      Cards.repeated_merchant_count,
+
+      /* ---- non-graph aggregates. shared byte for byte with any
+              no-graph arm, which is what makes the comparison honest. ---- */
+      Cards.txn_count,
+      Cards.total_amount,
+      Cards.max_txn_amount,
+      Cards.min_txn_amount,
+      Cards.avg_txn_amount,
+      Cards.max_amount_in_interval,
+      Cards.max_txn_count_in_interval,
+
+      /* ---- join keys only. NOT features. Drop before training. ---- */
+      Cards.c_id,
+      Cards.louvain_id,
+      Cards.re_id
+  ] AS card_features;
+
+  PRINT @@rows AS rows_returned, build_id AS build_id;
+}
+
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY export_merchant_features(STRING build_id) FOR GRAPH TF_GNN {
+
+  SumAccum<INT> @@rows;
+
+  /* ---- NO MERCHANT COORDINATES HERE ANY MORE, BUT THE GATE STAYS ----
+     loc_lat / loc_lon are gone for the same reason home_lat / home_lon
+     are: the distance is computed once by card_home_distance and exported
+     by export_pair_features, so this file no longer carries the second
+     half of a pair of numbers that had to agree.
+
+     THE COUNT IS NOT GONE. Merchant_Location is 1:1 with Merchant today
+     -- measured 2026-07-30: 640 merchants, 0 with more than one, and
+     PhantomLedger's merchant.location is a single GeoAreaId, with churn
+     minting a NEW record inheriting a location rather than adding a
+     second. Everything about the distance feature rests on that, so it
+     stays a MUST_BE_ZERO gate here as well as in
+     card_merchant_degree_stats and card_home_distance. Three gates on one
+     fact is deliberate: they fire at different points, and this is the
+     one guarding the export.
+
+     If it fires, the fix is NOT to pick a location. Which STORE a
+     transaction happened at is not in the graph at all, so the answer is
+     to restore Transaction_At_Location and read the transaction's own --
+     a 27M-row reload, which is why the gate stops the build. */
+  SumAccum<INT> @@multi_location_merchants;
+  SumAccum<INT> @loc_count;
+
+  located = SELECT m
+      FROM Merchant:m -(Merchant_Has_Location:e)- Merchant_Location:l
+      WHERE l.has_coordinates == TRUE
+      ACCUM m.@loc_count += 1
+      POST-ACCUM
+        CASE WHEN m.@loc_count > 1 THEN @@multi_location_merchants += 1 END;
+
+  Merchants = SELECT m FROM Merchant:m
+              WHERE m.build_id == build_id AND m.seen == TRUE
+              POST-ACCUM @@rows += 1;
+
+  PRINT Merchants[
+      Merchants.id,                      /* join key: transaction.merchant_id */
+      Merchants.build_id,
+
+      Merchants.pagerank,
+      Merchants.c_size,
+      Merchants.cc_degree,
+      Merchants.louvain_size,
+      Merchants.core_number,
+
+      Merchants.distinct_card_count,
+      Merchants.repeated_card_count,
+
+      Merchants.txn_count,
+      Merchants.total_amount,
+      Merchants.max_txn_amount,
+      Merchants.min_txn_amount,
+      Merchants.avg_txn_amount,
+
+      Merchants.c_id,
+      Merchants.louvain_id,
+      Merchants.re_id
+  ] AS merchant_features;
+
+  PRINT @@rows AS rows_returned, build_id AS build_id,
+        @@multi_location_merchants AS merchants_with_multiple_locations_MUST_BE_ZERO;
+}

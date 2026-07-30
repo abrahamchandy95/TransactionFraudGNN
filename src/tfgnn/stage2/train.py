@@ -1,0 +1,337 @@
+"""Stage 2 training loop: self-supervised link prediction, then embedding export.
+
+Two phases, and keeping them separate is what makes the result joinable:
+
+  TRAIN     seeds are real card-merchant edges from the TRAINING window, each
+            carrying its own event_seq. The sampler filters message passing to
+            that seed's past, so the objective is forward-chained by
+            construction -- there is no separate "training snapshot" to get
+            wrong, because every seed is its own cutoff.
+
+  EXPORT    once trained, embeddings are computed PER BUILD SNAPSHOT at that
+            build's cutoff. That yields one table per (node_type, build_id),
+            which is exactly what embed.join_onto_matrix wants, and it is why
+            Stage 1's forward-chaining fix carries into Stage 2 for free.
+
+======================================================================
+THE 24 GB BUDGET, ENFORCED RATHER THAN HOPED FOR
+======================================================================
+Design B: the graph stays resident (~3-6 GB) and batches are transient. The loop
+therefore logs, every N steps:
+
+    resident graph bytes      -- fixed, printed once
+    peak batch bytes          -- must stay flat across steps
+
+A RISING peak batch size is the failure this instrumentation exists to catch. It
+means something is being retained across batches -- most likely a tensor kept in
+a list for logging, or an id map that was never reset. `Batch.free()` is called
+in a finally block for that reason, and `--max-batch-bytes` aborts rather than
+letting the run drift into an out-of-memory kill 40 minutes in.
+
+Note what is NOT done: `torch.cuda.empty_cache()` per batch. Returning blocks to
+the driver every step makes the next allocation slower for no benefit, since the
+next batch needs the same size again. Reuse by the caching allocator is the
+desired behaviour.
+
+======================================================================
+WHAT IS DELIBERATELY NOT HERE
+======================================================================
+No fraud label, anywhere. D5: the label never enters the GNN. If a future edit
+needs `is_fraud` in this file, that is a different experiment (Story 4b's
+supervised arm) and must be reported separately -- "they are not one result and
+must not be reported as one."
+
+No early stopping on a downstream XGBoost metric either. Selecting GNN
+checkpoints on the final AUCPR would tune the representation on the evaluation
+signal, which is leak rule 4 wearing a different hat. Validation here is the
+link-prediction loss on held-out edges and nothing else.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import Tensor
+
+from tfgnn.stage2.embed import EmbeddingTable, normalize_within_build, write_tables
+from tfgnn.stage2.fanout import NeighborFanout, describe as describe_fanout
+from tfgnn.stage2.graph import ResidentGraph
+from tfgnn.stage2.link_pred import (
+    DistMultDecoder,
+    NegativeRegime,
+    PairIndex,
+    bce_loss,
+    sample_negatives,
+    verify_no_collisions,
+)
+from tfgnn.stage2.model import RGCN
+from tfgnn.stage2.sampler import Batch, NeighborSampler, Strategy
+
+
+class TrainError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Seeds:
+    """Target edges to train on: (card, merchant, time), all global ids."""
+
+    card: Tensor
+    merchant: Tensor
+    time: Tensor
+
+    def __post_init__(self) -> None:
+        if not (self.card.numel() == self.merchant.numel() == self.time.numel()):
+            raise TrainError("seed card, merchant and time must be the same length")
+
+    def __len__(self) -> int:
+        return int(self.card.numel())
+
+    def slice(self, lo: int, hi: int) -> "Seeds":
+        return Seeds(self.card[lo:hi], self.merchant[lo:hi], self.time[lo:hi])
+
+
+def _gather_features(
+    batch: Batch, features: dict[str, Tensor]
+) -> dict[str, Tensor]:
+    """Per node type, the feature rows for this batch's nodes, in local order.
+
+    Indexes the resident feature table by GLOBAL id -- which is what
+    ``id_map.local_to_global`` returns, in local order -- so no per-batch feature
+    copy of the whole table is ever made.
+    """
+    out: dict[str, Tensor] = {}
+    for node_type, global_ids in batch.global_ids.items():
+        table = features.get(node_type)
+        if table is not None:
+            out[node_type] = table[global_ids]
+    return out
+
+
+def train_epoch(
+    model: RGCN,
+    decoder: DistMultDecoder,
+    sampler: NeighborSampler,
+    seeds: Seeds,
+    features: dict[str, Tensor],
+    real_pairs: PairIndex,
+    optimizer: torch.optim.Optimizer,
+    batch_size: int,
+    num_merchants: int,
+    num_cards: int,
+    regime: NegativeRegime,
+    max_batch_bytes: int | None,
+    log_every: int,
+    generator: torch.Generator | None = None,
+) -> dict[str, float]:
+    model.train()
+    decoder.train()
+    total_loss = 0.0
+    steps = 0
+    peak_batch = 0
+    dropped = 0
+
+    for start in range(0, len(seeds), batch_size):
+        chunk = seeds.slice(start, start + batch_size)
+        if len(chunk) == 0:
+            continue
+        # Sample the NEGATIVES FIRST, so their merchants can be seeded into the
+        # same batch. Otherwise a negative merchant absent from the batch has no
+        # embedding and the negative set silently shrinks -- which weakens the
+        # objective without weakening anything a caller can see.
+        neg_card, neg_merchant = sample_negatives(
+            chunk.card,
+            num_cards,
+            num_merchants,
+            real_pairs,
+            regime=regime,
+            generator=generator,
+        )
+        verify_no_collisions(neg_card, neg_merchant, real_pairs)
+
+        # Both endpoints of every positive AND every negative enter as seed
+        # NODES. See NeighborSampler.sample: the time filter withholds the target
+        # edge, so the merchant is otherwise unreachable and unscoreable.
+        merchant_seeds = torch.cat([chunk.merchant, neg_merchant])
+        merchant_times = torch.cat([chunk.time, chunk.time[: neg_merchant.numel()]])
+        batch = sampler.sample(
+            chunk.card,
+            chunk.time,
+            extra_seeds={"Merchant": (merchant_seeds, merchant_times)},
+        )
+        try:
+            held = batch.bytes_held()
+            peak_batch = max(peak_batch, held)
+            if max_batch_bytes is not None and held > max_batch_bytes:
+                raise TrainError(
+                    f"batch held {held / 1e9:.2f} GB, above the "
+                    f"{max_batch_bytes / 1e9:.2f} GB limit. Tighten the fan-out "
+                    "caps in tfgnn.stage2.fanout -- on this dataset one merchant "
+                    "reaches 49% of cards, so a cap is what bounds the batch."
+                )
+            dropped += batch.edges_dropped_by_time
+
+            embeddings = model(
+                _gather_features(batch, features),
+                batch.edge_index,
+                batch.node_counts(),
+            )
+
+            # Seeds and their negatives, in the batch's local space. A seed whose
+            # endpoint did not make it into the batch cannot be scored; that
+            # happens only if the sampler dropped it, which would be a bug, so it
+            # raises inside to_local rather than being filtered away here.
+            card_local = batch.id_map.to_local("Card", chunk.card)
+            merchant_local = batch.id_map.to_local("Merchant", chunk.merchant)
+            positive = decoder(
+                embeddings["Card"][card_local],
+                embeddings["Merchant"][merchant_local],
+            )
+
+            # Both endpoints were seeded above, so every negative is scoreable.
+            negative = decoder(
+                embeddings["Card"][batch.id_map.to_local("Card", neg_card)],
+                embeddings["Merchant"][
+                    batch.id_map.to_local("Merchant", neg_merchant)
+                ],
+            )
+
+            loss = bce_loss(positive, negative)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += float(loss.detach())
+            steps += 1
+            if log_every and steps % log_every == 0:
+                print(
+                    f"    step {steps:>5d}  loss {total_loss / steps:.4f}  "
+                    f"batch {held / 1e6:>7.1f} MB  "
+                    f"nodes {sum(batch.node_counts().values()):>8,}"
+                )
+        finally:
+            # Fresh ids next batch, nothing retained. In a finally block because
+            # an exception mid-batch would otherwise leak the id map into the
+            # next step and make a rising-peak diagnosis impossible.
+            batch.free()
+
+    if steps == 0:
+        raise TrainError("no batch produced a usable loss")
+    return {
+        "loss": total_loss / steps,
+        "steps": float(steps),
+        "peak_batch_bytes": float(peak_batch),
+        "edges_dropped_by_time": float(dropped),
+    }
+
+
+@torch.no_grad()
+def export_embeddings(
+    model: RGCN,
+    sampler: NeighborSampler,
+    features: dict[str, Tensor],
+    keys: dict[str, pd.Series],
+    build_id: str,
+    cutoff: int,
+    batch_size: int,
+    normalize: bool = True,
+) -> list[EmbeddingTable]:
+    """Embed every Card and Merchant AT one build's cutoff.
+
+    The cutoff is the build's, not per-seed, because this produces the table that
+    build's ROWS will join to -- and assemble already guarantees those rows sit
+    at or after it. Passing a later cutoff here would hand every row of that
+    build an embedding computed from its own future.
+    """
+    model.eval()
+    tables: list[EmbeddingTable] = []
+
+    for node_type in ("Card", "Merchant"):
+        key_series = keys[node_type]
+        count = len(key_series)
+        chunks: list[np.ndarray] = []
+        for start in range(0, count, batch_size):
+            ids = torch.arange(
+                start, min(start + batch_size, count), device=sampler.graph.device
+            )
+            times = torch.full_like(ids, cutoff)
+            # Seeds are Cards in the sampler's contract; for Merchant we still
+            # seed by Card and read the merchant side out, because a
+            # merchant-seeded sampler is a different object (see sampler docs).
+            batch = sampler.sample(ids if node_type == "Card" else ids, times)
+            try:
+                out = model(
+                    _gather_features(batch, features),
+                    batch.edge_index,
+                    batch.node_counts(),
+                )
+                vectors = out[node_type]
+                local = batch.id_map.to_local(node_type, ids)
+                chunks.append(vectors[local].detach().cpu().numpy())
+            finally:
+                batch.free()
+
+        table = EmbeddingTable(
+            node_type=node_type,
+            build_id=build_id,
+            keys=key_series,
+            vectors=np.concatenate(chunks).astype("float32"),
+        )
+        tables.append(normalize_within_build(table) if normalize else table)
+    return tables
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train the Stage 2 R-GCN and export embeddings"
+    )
+    _ = parser.add_argument("--graph-dir", required=True, type=Path)
+    _ = parser.add_argument("--out-dir", required=True, type=Path)
+    _ = parser.add_argument("--epochs", type=int, default=3)
+    _ = parser.add_argument("--batch-size", type=int, default=1024)
+    _ = parser.add_argument("--hidden", type=int, default=128)
+    _ = parser.add_argument("--out-dim", type=int, default=64)
+    _ = parser.add_argument("--lr", type=float, default=1e-3)
+    _ = parser.add_argument(
+        "--negatives",
+        choices=[r.value for r in NegativeRegime],
+        default=NegativeRegime.RANDOM.value,
+        help="D5 requires random and historical be REPORTED SEPARATELY",
+    )
+    _ = parser.add_argument(
+        "--sampling",
+        choices=[s.value for s in Strategy],
+        default=Strategy.MOST_RECENT.value,
+    )
+    _ = parser.add_argument(
+        "--max-batch-bytes",
+        type=float,
+        default=4e9,
+        help="abort if one batch exceeds this; the fan-out caps are the fix",
+    )
+    _ = parser.add_argument("--log-every", type=int, default=50)
+    _ = parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type != "cuda":
+        print(
+            "WARNING: no CUDA device. This will run, but the resident-graph "
+            "design assumes a GPU and cuGraph is unavailable on CPU."
+        )
+    print(f"device: {device}")
+    print(describe_fanout(NeighborFanout(), seeds=args.batch_size))
+    raise SystemExit(
+        "graph loading is wired in tfgnn.stage2.graph.load_from_parquet; this "
+        "entry point needs the edge exporter (see docs) to have produced "
+        f"{args.graph_dir}. Run the exporter first."
+    )
+
+
+if __name__ == "__main__":
+    main()
