@@ -49,6 +49,11 @@ class Client:
         _ = self.conn.getToken(settings.secret.get_secret_value())
         self._install_default_timeout()
 
+    @property
+    def settings(self) -> Settings:
+        """The resolved settings, for callers that need the same timeouts."""
+        return self._settings
+
     def _install_default_timeout(self) -> None:
         session = cast(object, getattr(self.conn, "_session", None))
         if not isinstance(session, requests.Session):
@@ -134,6 +139,25 @@ class Client:
         print(f"detached request_id={request_id}")
         deadline = time.monotonic() + query_timeout_s + 600.0
         last_status = ""
+        # BACKOFF, not a flat poll_interval_s. The old loop checked status
+        # once and then slept the full interval (15 s by default), so EVERY
+        # detached query that took longer than one status round trip paid a
+        # 15 s floor no matter how fast it really was. Measured on the live
+        # run: card_merchant_degree_stats recorded 16.08 / 15.87 / 15.88 /
+        # 15.97 / 15.91 / 16.10 s across six builds -- FLAT while its input
+        # edge set grew 1.4x, which no compute-bound query does. The control
+        # is wcc_merchant on the same plan: 0.68 / 15.91 / 0.80 / 0.67 /
+        # 0.74 / 0.64 s, one build crossing the line and paying 15.2 s for
+        # it. Roughly eight such calls x six builds was ~10 minutes of pure
+        # client sleep per pipeline.
+        #
+        # Starting at 0.25 s and backing off to poll_interval_s keeps a
+        # genuinely long query's status churn exactly where it was (a 5-hour
+        # PageRank still polls every 15 s) while letting a sub-second query
+        # return in sub-second time. Fixed here rather than by flipping
+        # individual calls to detached=False: this is one place, and it
+        # cannot drift out of step with the call list.
+        poll_wait = min(0.25, poll_s)
 
         while True:
             status_payload = self.conn.checkQueryStatus(request_id)
@@ -165,7 +189,8 @@ class Client:
                     f"{query_timeout_s + 600:.0f}s"
                 )
 
-            time.sleep(poll_s)
+            time.sleep(poll_wait)
+            poll_wait = min(poll_wait * 2.0, poll_s)
 
     def gsql(self, statement: str) -> str | dict[str, Any]:
         """Execute one or more GSQL statements.

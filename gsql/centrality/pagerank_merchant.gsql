@@ -88,7 +88,11 @@ CREATE OR REPLACE QUERY pagerank_merchant(
           ACCUM t.@sum_recvd_score += s.@sum_score * e.weight / s.@sum_total_wt
           POST-ACCUM s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
                      s.@sum_recvd_score = 0,
-                     @@max_diff += abs(s.@sum_score - s.@sum_score');
+                     /* Scale-free delta; see pagerank_card for the argument.
+                        config.pagerank.max_change is shared by all three
+                        PageRank queries and must mean one thing in each. */
+                     @@max_diff += abs(s.@sum_score - s.@sum_score')
+                                   / (1.0 + abs(s.@sum_score'));
   END;
 
   W = SELECT s FROM Active:s

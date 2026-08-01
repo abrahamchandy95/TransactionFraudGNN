@@ -92,7 +92,15 @@ stage1_pipeline:
   # grows with it). resume_from_manifest refuses both cases; the recovery is
   # to re-run the affected build's reset phase from its first call, or
   # recompute the index against --list under the current config.
-  reset_batches: 24
+  # 4, not 24. 24 was over-applied: the wedge it guards against is a
+  # one-transaction delete of a MATERIALIZED PROJECTION, which only exists in
+  # graph_features.source: projection. In bipartite mode nothing builds
+  # Card_Card / Merchant_Merchant, so each extra invocation is a full scan of
+  # every Card, Merchant, Community and Resolved_Entity that deletes nothing --
+  # 24 scans per build x 6 builds of pure overhead. 4 keeps the commit bounded
+  # for the projection arm of the A/B without paying for scans that find
+  # nothing. Raise it again if you switch back to projection mode.
+  reset_batches: 4
 
   # WHERE THE FOLD BOUNDARIES COME FROM. Only read when train_folds > 1.
   #
@@ -295,11 +303,26 @@ stage1_pipeline:
     # txn_count. 1 admits every pair that ever transacted; 2 means the pair
     # came back, which both shrinks the traversed graph and keeps cc_degree
     # distinct from distinct_merchant_count (at 1 they are EQUAL for cards --
-    # see wcc_bipartite's header). SET IT FROM interaction_strength_histogram's
-    # surviving-edges and attachment columns, read together, and record the
-    # measurement in tuning_provenance.py in the same commit. Starts at 1
-    # until that histogram has been read on the regenerated load.
-    min_txn_count: 1
+    # see wcc_bipartite's header).
+    #
+    # MEASURED 2026-08-01 by interaction_strength_histogram on the LIVE graph,
+    # build b_train_f3: 1,376,246 interaction edges over 44,528 seen cards and
+    # 1,000 seen merchants, txn_count 1..210, mean 10.68.
+    #
+    #   min_txn_count  edges kept              cards attached
+    #        1         1,376,246  (100.0%)     44,528  (100.0%)
+    #        2         1,144,283  ( 83.1%)     42,636  ( 95.7%)
+    #        3         1,012,258  ( 73.6%)     40,597  ( 91.2%)
+    #        5           826,791  ( 60.1%)     36,715  ( 82.5%)
+    #       10           537,815  ( 39.1%)     28,831  ( 64.7%)
+    #
+    # 2 is the pick: it drops the 231,963 single-visit pairs -- the coincidence
+    # population this threshold exists to name -- for 4.3% of card attachment,
+    # and it stops cc_degree being a byte-identical copy of
+    # distinct_merchant_count. 10 is where it turns: 61% of edges gone but a
+    # third of cards isolated, and an isolated card exports c_size/pagerank as
+    # NaN, which is not an improvement over a constant.
+    min_txn_count: 2
     # MEASURED, not guessed. projection_weight_histogram on the 93.1M-edge
     # Card_Card projection: weights run 1..39, mean 3.26, and
     #     min_weight  edges kept   cards attached   avg degree
@@ -320,17 +343,25 @@ stage1_pipeline:
     min_weight: 10
 
   pagerank:
+    # RELATIVE, not absolute. All three PageRank queries now accumulate
+    # abs(delta) / (1 + abs(score)), so this is a relative tolerance for large
+    # scores and an absolute one for small ones. It has to be: PageRank scores
+    # here are deliberately unnormalised (total mass = active vertex count), so
+    # the hub merchant sits at O(1e3-1e4) where an absolute 0.001 is finer than
+    # a float32 resolves -- one ULP at 4,096 is 4.9e-4 -- and the loop could
+    # never converge at any iteration budget.
     max_change: 0.001
-    # 150, not 25: pagerank_bipartite's scores are deliberately unnormalized
-    # (its header says why), so the hub merchant's score is O(1e4) and an
-    # ABSOLUTE tolerance of 0.001 needs ~ln(1e7)/ln(1/damping) ~ 99 power
-    # iterations on a bipartite graph (residual decays as damping^k exactly).
-    # At 25 the loop hit iterations_run == iteration_limit on EVERY build --
-    # the query's own header calls that state not comparable across builds,
-    # and the advisory fired permanently. One iteration is 2 passes over the
-    # ~260k interaction edges, so 150 iterations is seconds; the same budget
-    # is harmless in projection mode (both A/B arms keep identical keys).
-    maximum_iteration: 150
+    # 60, not 150 and not 25. Relative error contracts by `damping` per
+    # iteration whatever the magnitude, so convergence needs about
+    # ln(1/max_change)/ln(1/damping) = 43 iterations; 60 is headroom, not a
+    # target. (Under the old ABSOLUTE rule the same graph needed ~99, which is
+    # why this was briefly 150 -- that was buying iterations to work around a
+    # criterion that did not scale.) The loop exits early on convergence, so
+    # this is a ceiling: one iteration is two passes over the ~260k interaction
+    # edges, trivial next to community_stats' transaction pass in the same
+    # build. READ iterations_run AGAINST it -- equality still means the scores
+    # are not comparable across builds.
+    maximum_iteration: 60
     damping: 0.85
 
   # ------------------------------------------------------------------
@@ -355,7 +386,24 @@ stage1_pipeline:
     # Community vertices -- so it revives 2 columns (card_louvain_size,
     # mer_louvain_size) and the 12 ccom_*/mcom_* aggregates stay dead.
     # Read modularity_Q: below ~0.3 there is no real structure to find.
-    louvain: true
+    #
+    # OFF, 2026-08-01, on measured cost AND measured quality. COST: the live
+    # graph carries 1,376,246 Has_Interaction_With_Merchant edges, and
+    # louvain_bipartite walks them twice per iteration with per-vertex MAP
+    # accumulators (heavier per edge than PageRank's float add) for up to 20
+    # iterations, once per build -- and there are 6 builds at train_folds 5.
+    # QUALITY: section 6b measured BOTH sides hitting 20/20 without converging,
+    # at Q = 0.3027 (card) and 0.0389 (merchant). Q at ~0.3 is the line below
+    # which there is no real community structure, and a NON-CONVERGED partition
+    # is not comparable across builds -- so louvain_size would carry exactly
+    # the cross-build drift that made the graph arm negative in the first
+    # place. Paying hours per build for a column that is near-noise AND
+    # incomparable is the worst of both.
+    #
+    # Turning it back on is a real experiment, not a default: raise
+    # louvain_max_iteration until iterations_run < iteration_limit, and read
+    # modularity_Q before trusting the column.
+    louvain: false
     louvain_max_iteration: 20
     kcore: false
     kcore_max_core: 50

@@ -607,6 +607,7 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                     },
                     "centrality",
                     bid,
+                    detached=False,
                 ),
             ]
         )

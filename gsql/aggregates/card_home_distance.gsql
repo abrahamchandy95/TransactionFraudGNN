@@ -243,11 +243,20 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
 
   /* ---- 1a. the latest tenure that had already begun at the cutoff ----
      STRICT inequality, matching every other cutoff in the repo. */
+  /* MATERIALISE THE BATCH FIRST, then seed every card-anchored pattern
+     from it. The residue test used to sit in each multi-hop WHERE, which
+     leaves the engine free to expand the whole pattern and discard 9/10
+     of it afterwards -- ten invocations each doing the full traversal.
+     build_interaction_edges already uses this shape for the same reason;
+     one idiom, and the batch is a real vertex set the expansion starts
+     from rather than a predicate it may or may not push down. */
+  card_batch = SELECT c FROM Card:c
+               WHERE getvid(c) % num_of_source_batches == source_batch;
+
   tenured = SELECT c
-      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+      FROM card_batch:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE getvid(c) % num_of_source_batches == source_batch
-        AND z.has_coordinates == TRUE
+      WHERE z.has_coordinates == TRUE
         AND e2.edge_event_seq < cutoff_event_seq
       ACCUM c.@home_seq += e2.edge_event_seq, c.@tenure_count += 1;
 
@@ -263,10 +272,9 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
      bound. 1a gets away with it only because it compares against a query
      PARAMETER. In ACCUM the alias is always in scope. */
   keyed = SELECT c
-      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+      FROM card_batch:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE getvid(c) % num_of_source_batches == source_batch
-        AND z.has_coordinates == TRUE
+      WHERE z.has_coordinates == TRUE
       ACCUM
         IF e2.edge_event_seq == c.@home_seq THEN
             c.@home_zip += z.id
@@ -282,10 +290,9 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
      after the cutoff reaches this block with no home, and counting it would
      overstate cards_with_home_coordinates. */
   homed = SELECT c
-      FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
+      FROM card_batch:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE getvid(c) % num_of_source_batches == source_batch
-        AND z.has_coordinates == TRUE
+      WHERE z.has_coordinates == TRUE
       ACCUM
         IF e2.edge_event_seq == c.@home_seq AND z.id == c.@home_zip THEN
             c.@home_lat += z.lat, c.@home_lon += z.lon, c.@has_home += TRUE
@@ -317,9 +324,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
 
   /* ---- 4. haversine onto every interaction edge of THIS build ---- */
   written = SELECT c
-      FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
-      WHERE getvid(c) % num_of_source_batches == source_batch
-        AND e.build_id == build_id
+      FROM card_batch:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+      WHERE e.build_id == build_id
       ACCUM
         CASE WHEN c.@has_home AND m.@has_loc THEN
             DOUBLE dlat = (m.@loc_lat - c.@home_lat) * rad,

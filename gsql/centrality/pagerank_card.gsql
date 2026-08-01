@@ -147,7 +147,16 @@ CREATE OR REPLACE QUERY pagerank_card(
           ACCUM t.@sum_recvd_score += s.@sum_score * e.weight / s.@sum_total_wt
           POST-ACCUM s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
                      s.@sum_recvd_score = 0,
-                     @@max_diff += abs(s.@sum_score - s.@sum_score');
+                     /* Scale-free delta: max_change is RELATIVE for large
+                        scores, absolute for small ones. Scores are
+                        unnormalised, so an absolute threshold demands more
+                        precision than a float32 holds at hub magnitudes and
+                        the loop runs to iteration_limit forever. Same change,
+                        same reason, in pagerank_merchant and
+                        pagerank_bipartite -- config.pagerank.max_change is ONE
+                        key shared by all three and must mean one thing. */
+                     @@max_diff += abs(s.@sum_score - s.@sum_score')
+                                   / (1.0 + abs(s.@sum_score'));
   END;
 
   W = SELECT s FROM Active:s

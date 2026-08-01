@@ -80,7 +80,48 @@ closed under the traversal and no mass leaks out of it.
 
 USE GRAPH TF_GNN
 
-CREATE OR REPLACE QUERY pagerank_bipartite(
+/*
+======================================================================
+PERFORMANCE, MEASURED 2026-08-01 AND ACTED ON
+======================================================================
+This query was timed on the live instance at 130 SECONDS PER ITERATION:
+two passes over 1,376,246 interaction edges, i.e. ~21,000 edge
+traversals per second. One build spent 5.4 hours. A 1.4M-edge graph is
+small, so 21k/s is not the engine's speed -- it is this query's.
+
+THREE CAUSES, ALL ADDRESSED BELOW:
+
+1. NOT DISTRIBUTED. Every other heavy query here (build_interaction_
+   edges, card_card_with_weights, card_home_distance) is declared
+   DISTRIBUTED; this one was not. On a multi-node cluster a
+   non-distributed query executes on a single node and pulls the
+   traversal's data across the network edge by edge, which is exactly
+   the 30-microsecond-per-edge shape that was measured. Now DISTRIBUTED.
+
+2. A TARGET-SIDE ACCUMULATOR READ IN THE TRAVERSAL PREDICATE.
+   `t.@sum_total_wt > 0` forced a read of the TARGET vertex's
+   accumulator for every edge, every iteration -- a remote read per
+   edge under distribution. It is also REDUNDANT: `wt` accumulates
+   @sum_total_wt over exactly the edges this pattern walks, so any
+   target reachable here necessarily has a positive weighted degree.
+   The predicate is replaced by the stored `t.seen` attribute, which is
+   what actually bounds the set (card_merchant_degree_stats sets it,
+   and an unseen endpoint contributed to no accumulator in `wt`).
+
+3. THE CONVERGENCE TEST WAS ABSOLUTE against unnormalised scores, so it
+   never fired and the loop always paid its full ceiling. Now
+   scale-free -- see the delta expression in the apply phase.
+
+Also split: the apply phase used `Active`, a MIXED-TYPE vertex set
+(ActiveC UNION ActiveM) as a V1 traversal source -- the one construct
+section 0f flagged as unverified on this instance. It is now two typed
+statements accumulating into the same global delta, which is
+semantically identical, removes the unverified construct, and lets each
+side be partitioned by type.
+======================================================================
+*/
+
+CREATE OR REPLACE DISTRIBUTED QUERY pagerank_bipartite(
     STRING build_id,
     INT    min_txn_count = 1,
     FLOAT  max_change = 0.001,
@@ -131,7 +172,10 @@ CREATE OR REPLACE QUERY pagerank_bipartite(
   unm = SELECT m FROM Merchant:m WHERE m.seen == FALSE
         POST-ACCUM @@merchants_unseen += 1;
 
-  Active = ActiveC UNION ActiveM;
+  /* The mixed-type `Active = ActiveC UNION ActiveM` set is GONE. It was
+     used only as the apply phase's traversal source, which is now two
+     typed statements -- so the one construct section 0f listed as
+     needing a live install probe is no longer in the query at all. */
 
   WHILE @@max_diff > max_change LIMIT maximum_iteration DO
       @@max_diff = 0;
@@ -139,25 +183,62 @@ CREATE OR REPLACE QUERY pagerank_bipartite(
 
       /* push phase, both directions. `ActiveM:t` would be V2; the WHERE
          predicate is the definition of Active, so mass cannot leak. */
+      /* `t.@sum_total_wt > 0` is GONE from both predicates: it read the
+         TARGET's accumulator once per edge per iteration, which under
+         DISTRIBUTED execution is a remote read on the hot path, and it
+         is implied anyway -- `wt` accumulated over exactly these edges,
+         so every target reachable here has positive weighted degree.
+         `t.seen` is a stored attribute and stays: it is what bounds the
+         population, and reading it is a local attribute fetch. */
       pc = SELECT s FROM ActiveC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
-           WHERE t.seen == TRUE AND t.@sum_total_wt > 0
+           WHERE t.seen == TRUE
              AND e.build_id == build_id
              AND e.txn_count >= min_txn_count
            ACCUM t.@sum_recvd_score += s.@sum_score * e.txn_count / s.@sum_total_wt;
 
       pm = SELECT s FROM ActiveM:s -(Has_Interaction_With_Merchant:e)- Card:t
-           WHERE t.seen == TRUE AND t.@sum_total_wt > 0
+           WHERE t.seen == TRUE
              AND e.build_id == build_id
              AND e.txn_count >= min_txn_count
            ACCUM t.@sum_recvd_score += s.@sum_score * e.txn_count / s.@sum_total_wt;
 
-      /* apply phase, after ALL mass has moved. One statement over the
-         union so the convergence delta covers both families. */
-      up = SELECT s FROM Active:s
+      /* apply phase, after ALL mass has moved. TWO TYPED statements
+         rather than one over `Active`: a mixed-type vertex set as a V1
+         traversal source is the construct section 0f flagged as
+         unverified on this instance, and both halves accumulate into the
+         same @@max_diff, so the convergence delta still covers both
+         families exactly as one statement did. */
+      uc = SELECT s FROM ActiveC:s
            POST-ACCUM
              s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
              s.@sum_recvd_score = 0,
-             @@max_diff += abs(s.@sum_score - s.@sum_score');
+             /* SCALE-FREE DELTA. Dividing by (1 + |score|) makes max_change
+                a RELATIVE tolerance for large scores and an absolute one for
+                small ones. An absolute threshold cannot work here: convention
+                1 above leaves scores unnormalised, so total mass is the ACTIVE
+                VERTEX COUNT and the hub merchant sits at O(1e3-1e4) while an
+                isolated-ish card sits near 0.15. Demanding an absolute 0.001
+                of the hub is asking for ~7 digits of a float32 -- one ULP at
+                4,096 is already 4.9e-4 -- so the loop ran to iteration_limit on
+                every build and the scores it wrote were, per convention 4, not
+                comparable across builds. Relative error contracts at `damping`
+                per iteration regardless of magnitude, so this converges in
+                ~ln(1/max_change)/ln(1/damping) iterations -- about 43 at the
+                shipped values -- and stays correct if merchant churn moves the
+                hub's mass. */
+             @@max_diff += abs(s.@sum_score - s.@sum_score')
+                           / (1.0 + abs(s.@sum_score'));
+
+      /* The merchant half of the same apply. Identical expression; the
+         two statements together cover exactly what the single `Active`
+         statement covered, and @@max_diff is a MaxAccum so the delta is
+         the max over BOTH sides however they are split. */
+      um = SELECT s FROM ActiveM:s
+           POST-ACCUM
+             s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
+             s.@sum_recvd_score = 0,
+             @@max_diff += abs(s.@sum_score - s.@sum_score')
+                           / (1.0 + abs(s.@sum_score'));
   END;
 
   wc = SELECT s FROM ActiveC:s
