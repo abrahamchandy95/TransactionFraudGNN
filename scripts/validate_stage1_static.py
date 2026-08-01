@@ -1471,6 +1471,15 @@ _INTENTIONALLY_UNCALLED: dict[str, str] = {
     "export_embedding_features": (
         "exports the fastrp/neighborhood block, which Stage 2 does not consume"
     ),
+    "permutation_control": (
+        "D7's ground-truth leak test -- a degree-stratified reshuffle that "
+        "preserves marginals and destroys structure -- run BY HAND when a "
+        "graph lift needs challenging, never as part of a build. Reachable "
+        "only via --include-optional; no config flag selects it. Read its "
+        "header before trusting a null from it: it takes donor accumulators "
+        "off a bare VERTEX variable, which may not be legal here, and a "
+        "control arm that silently does nothing returns a reassuring null"
+    ),
 }
 
 
@@ -1485,8 +1494,20 @@ def check_no_orphan_queries(catalogue: dict[str, Query]) -> None:
     registered = {q for item in gsql_paths.all_specs() for q in item.queries}
     problems: list[str] = []
     for name in sorted(registered):
+        # THE QUOTED FORM, not the bare name. Every real call site names its
+        # query as a string literal -- QueryCall("x", ...),
+        # run_installed_with_timeout("x", ...), the DIMENSION_TABLES lists --
+        # whereas a bare-substring search also matches the name written in
+        # PROSE. install_gsql's module docstring mentions
+        # ``permutation_control`` while explaining --include-optional, and
+        # that single sentence was enough to make a query nothing calls look
+        # called: the check silently passed on the one query systemprompt's
+        # open items list as never run. A comment is not a caller.
         hits = subprocess.run(
-            ["grep", "-rln", "--include=*.py", "--include=*.sh", name, "src", "scripts"],
+            [
+                "grep", "-rln", "--include=*.py", "--include=*.sh",
+                f'"{name}"', "src", "scripts",
+            ],
             capture_output=True,
             text=True,
             cwd=ROOT,
