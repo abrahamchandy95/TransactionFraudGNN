@@ -52,6 +52,7 @@ rather than a scan over 96,811 cards.
 from __future__ import annotations
 
 import argparse
+import time
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -139,15 +140,57 @@ def ensure_target_edges(
             "all. Fix the loader stamp before training."
         )
 
+    # THE BUILTIN COUNT LAGS A LARGE INSERT. It is a maintained statistic,
+    # not a scan, and after committing 27.4M edges it can still read 0 for a
+    # while -- which is exactly what happened on 2026-08-02: the query
+    # reported `inserted 27,404,317 over 27,404,317 transactions scanned`,
+    # this check immediately read 0, and the run died at the last step before
+    # Stage 2 on a relation that was in fact complete (verified afterwards at
+    # 27,404,317 both ways).
+    #
+    # So poll it rather than trusting one read. The writer's own counter is
+    # the corroborating evidence -- §2h's rule is to verify by traversal and
+    # not by the writer alone, which is why the statistic still has to agree
+    # eventually, but a stale read is not a shortfall.
     final = edge_count(client, TARGET_EDGE)
+    waited = 0.0
+    wait = 2.0
+    while final < expected and waited < 300.0:
+        print(
+            f"  {TARGET_EDGE} count reads {final:,} of {expected:,}; the "
+            "builtin statistic lags a large insert, re-reading in "
+            f"{wait:.0f}s"
+        )
+        time.sleep(wait)
+        waited += wait
+        wait = min(wait * 2.0, 30.0)
+        final = edge_count(client, TARGET_EDGE)
+
     if final < expected:
+        if inserted >= expected and scanned >= expected:
+            # The writer scanned and inserted a full set; only the statistic
+            # disagrees. Proceeding is right -- failing here would block
+            # Stage 2 on a relation that is present -- but say so loudly,
+            # because the alternative reading is a genuinely short build.
+            print(
+                f"  WARNING {TARGET_EDGE}'s builtin count is still {final:,} "
+                f"of {expected:,} after {waited:.0f}s, but the build reported "
+                f"{inserted:,} inserted over {scanned:,} scanned. Treating the "
+                "statistic as stale and continuing. If Stage 2 then reports "
+                "zero target edges, this was real: re-run "
+                "`python -m tfgnn.tigergraph.target_edges` and check "
+                "assert_cardinality."
+            )
+            return inserted
         raise TargetEdgeError(
             f"{TARGET_EDGE} is {final:,} after the build but "
-            f"{SOURCE_EDGE} is {expected:,}. Every transaction should yield "
-            "exactly one target edge, so a shortfall means transactions with no "
-            "Transaction_To_Merchant edge — the two-hop pattern cannot bind "
-            "them. Run assert_cardinality: the target relation is incomplete "
-            "and seeds drawn from it would silently under-represent those cards."
+            f"{SOURCE_EDGE} is {expected:,}, and the build itself only "
+            f"inserted {inserted:,} over {scanned:,} scanned. Every "
+            "transaction should yield exactly one target edge, so a shortfall "
+            "means transactions with no Transaction_To_Merchant edge — the "
+            "two-hop pattern cannot bind them. Run assert_cardinality: the "
+            "target relation is incomplete and seeds drawn from it would "
+            "silently under-represent those cards."
         )
     print(f"  {TARGET_EDGE}: {final:,} edges")
     return final

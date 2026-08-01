@@ -1,39 +1,7 @@
 seed: 42
 
-# ======================================================================
-# stage1_pipeline -- the TigerGraph feature build
-# ======================================================================
 stage1_pipeline:
 
-  # ------------------------------------------------------------------
-  # ONE SNAPSHOT PER SPLIT
-  # ------------------------------------------------------------------
-  # A build is a topology snapshot: Has_Interaction_With_Merchant, both
-  # projections, the communities, and every derived attribute, all fitted
-  # from rows strictly below `cutoff`. Exactly one build exists in the
-  # graph at a time, so each entry here is a full pass that opens with
-  # reset_build.
-  #
-  # `cutoff` accepts:
-  #     val_boundary   first event_seq of split 1. Features from train only.
-  #     test_boundary  first event_seq of split 2. Features from train+val.
-  #     end_of_data    every row, INCLUDING the ones being scored. Available
-  #                    for the kit-parity and permutation arms; it is leak
-  #                    rule 1 for a reported number.
-  #     fold:<k>       first event_seq of causal_fold k, for forward chaining.
-  #     <integer>      a literal rank.
-  #
-  # DECISIONS_LEAK_CONTROL D3 fixes which cutoff each split needs: "Val/test
-  # exports contain topology up to the preceding boundary." So train and val
-  # rows both read features fitted below the val boundary, and test rows read
-  # features fitted below the test boundary.
-  #
-  # b_train and b_val therefore land on the SAME cutoff, which is not an
-  # oversight: with one training snapshot rather than forward-chaining causal
-  # folds, "the end of the training window" and "the start of validation" are
-  # the same rank. merge_identical_cutoffs collapses them into one pass and
-  # says so, rather than computing byte-identical features twice. Point
-  # b_train at fold:<k> to get genuine forward chaining instead.
   builds:
     - build_id: b_train
       cutoff: val_boundary
@@ -47,362 +15,61 @@ stage1_pipeline:
 
   merge_identical_cutoffs: true
 
-  # ------------------------------------------------------------------
-  # FORWARD CHAINING -- the fix for the train/val gap
-  # ------------------------------------------------------------------
-  # 1 = one training snapshot (the old behaviour). >1 replaces the b_train
-  # spec above with this many snapshots, each serving a slice of split 0 and
-  # fitted strictly below that slice.
-  #
-  # WHY. Measured train vs val ROC-AUC, where val sits IMMEDIATELY after
-  # train so drift cannot explain a gap:
-  #
-  #     arm            ROC train   ROC val   train - val
-  #     raw              0.9044     0.8852     +0.019
-  #     aggregates       0.9713     0.8899     +0.081
-  #     graph            0.9870     0.8838     +0.103
-  #
-  # With one snapshot, a TRAINING row sits BELOW the cutoff, so its entity
-  # features are computed over a window CONTAINING ITSELF. Val and test rows
-  # sit above their cutoff and do not. So card_txn_count means one thing in
-  # training and another at serving, and the gap grows with the number of
-  # entity features. The raw arm is flat because fact features are identical
-  # either way -- that is the control that identifies the mechanism.
-  #
-  # COST. `train_folds - 1` builds instead of 1, and fold 0 becomes warm-up:
-  # its rows contribute topology and are never scored, which is what
-  # causal_fold -2 already means in schema r3. At 5 folds that is 4 builds
-  # and 20% of training rows withheld.
-  #
   train_folds: 5
 
-  # How many bounded transactions reset_build is split into: one sync REST
-  # call per source batch, every phase partitioned by getvid residue, the
-  # per-batch counts telescoping to the old single-call print. A
-  # one-transaction reset of a materialized projection is what wedged the
-  # live engine for 17+ hours on 2026-07-31 (deletes commit at the end of a
-  # QUERY; a mass DELETE never reaches an abort checkpoint, and an expired
-  # query commits nothing).
-  #
-  # Re-running a batch is idempotent SEMANTICALLY, but DO NOT change this
-  # value between a crash and its --from-index resume: batches committed
-  # under the old count plus batches resumed under the new one leave every
-  # vertex whose residue is in neither set carrying the PREVIOUS build's
-  # state, and changing it also re-bases every --from-index (the call list
-  # grows with it). resume_from_manifest refuses both cases; the recovery is
-  # to re-run the affected build's reset phase from its first call, or
-  # recompute the index against --list under the current config.
-  # 4, not 24. 24 was over-applied: the wedge it guards against is a
-  # one-transaction delete of a MATERIALIZED PROJECTION, which only exists in
-  # graph_features.source: projection. In bipartite mode nothing builds
-  # Card_Card / Merchant_Merchant, so each extra invocation is a full scan of
-  # every Card, Merchant, Community and Resolved_Entity that deletes nothing --
-  # 24 scans per build x 6 builds of pure overhead. 4 keeps the commit bounded
-  # for the projection arm of the A/B without paying for scans that find
-  # nothing. Raise it again if you switch back to projection mode.
   reset_batches: 4
 
-  # WHERE THE FOLD BOUNDARIES COME FROM. Only read when train_folds > 1.
-  #
-  #   auto         prefer the loader's causal_fold stamps; fall back to
-  #                event_seq when there are fewer than two of them.
-  #   causal_fold  require the loader's stamps. Fails if they are missing.
-  #   event_seq    always derive equal-row boundaries.
-  #
-  # MEASURED 2026-07-30: the loader stamps every training row causal_fold = -2,
-  # so there are no folds to read and `auto` resolves to event_seq. That is
-  # what produced the +0.0286 graph lift. event_seq is a dense rank, so equal
-  # width IS equal rows and no quantile has to be estimated.
-  #
-  # `auto` is the default because a loader that assigns real folds knows things
-  # event_seq cannot see -- it can keep a fraud burst inside one fold instead of
-  # cutting it in half. It flips over on its own the run after the loader is
-  # fixed, and the manifest's cutoff_source records which authority was used, so
-  # the change is visible rather than silent.
-  #
-  # SET THIS TO event_seq TO REPRODUCE AN ARCHIVED RUN against regenerated data
-  # that has real folds. Same train_folds with different boundaries is a
-  # different experiment, and the archived numbers are not comparable to it.
   fold_source: auto
 
-  # Any query that reports a failing invariant in its own output keys stops
-  # the run. Set false only to survey a broken load; never for a reported run.
   enforce_gates: true
 
-  # Dimension tables are exported at the end of each build, because the next
-  # build's reset_build destroys them.
   export_dimensions: true
 
-  # ------------------------------------------------------------------
-  # identity / entity resolution
-  # ------------------------------------------------------------------
-  # Chain order is fixed in code and three steps are load-bearing:
-  #   measure_pii_degrees -> match_parties -> stamp_same_as_provenance
-  #   -> unify_parties -> assert_resolved_entity -> resolved_entity_stats
-  #   -> stamp_resolved_entity_keys
-  #
-  # SET THE TWO LIMITS FROM measure_pii_degrees' FIRST RUN, not from these
-  # defaults. They are the kit's 100 / 25000 and were never calibrated to
-  # this data. Read degree_one_per_relation first: a relation that is almost
-  # all degree 1 can never produce a match, so its weight does nothing.
-  #
-  # SET threshold FROM match_parties' score_histogram_tenths, not by adding
-  # up the weights below: two parties sharing two distinct values of the same
-  # exact PII type contribute that weight twice.
   identity:
     enabled: true
     threshold: 1.0
     pii_low_connections_limit: 100
     pii_high_connections_limit: 25000
 
-    # exact-match weights
     birthdate_weight: 0.5
     street_address_weight: 0.2
-    # PRE-HASHED, NOT Jaro-Winkler scaled. This line used to claim the latter
-    # and it is wrong: the instance has no string-similarity function at all
-    # (jaroWinklerDistance, levenshtein, editDistance, jaccard_similarity all
-    # probed and absent), and the comparison was redundant anyway because these
-    # three are reached through a _Hash vertex that already made the decision.
-    # So they fire at FULL value on a collision rather than scaling a [0,1]
-    # score. email and phone collide only on identical values; name collides on
-    # a soundex pair, so "Welch" and "Walsh" match -- which is why it is the
-    # weakest of the three and the highest-volume one.
     email_weight: 0.5
     name_weight: 0.2
     phone_weight: 0.5
-    # fraud PII the kit ships no weight for. 0 disables the signal.
-    # device_weight and ip_weight are DELETED, not zeroed: a shared device
-    # or IP is several PEOPLE on one endpoint (a household, a fraud ring),
-    # not one person with two records, so it must never argue for a merge.
-    # That sharing is Stage 2 message-passing structure now -- the derived
-    # Party_Shares_Device / Party_Shares_IP relations in export_relation_edges.
     identity_document_weight: 0.6
 
-    # Partitions the SOURCE parties, which bounds @party_list on each PII
-    # vertex -- what stops one shared birthdate accumulating the whole roster
-    # onto a single value. There is no target-batch key: it existed, shipped at
-    # 1, and was therefore a loop running once plus an always-true predicate in
-    # the two hottest traversals. See fact 0 in match_parties.gsql's header
-    # before adding a second axis back.
     num_of_source_batches: 10
 
-    # assert_resolved_entity aborts the build above either bound. The
-    # ABSOLUTE one matters more: 50 records is a chain, not a person, and 50
-    # out of 8,000 passes any fraction test. Read
-    # worst_hub_per_relation_in_largest_entity before tightening anything --
-    # a big number on Party_Has_Identity_Document can be synthetic identity,
-    # where the merge is correct rather than a bug.
     max_member_count: 50
     max_component_fraction: 0.05
 
-    # false takes the lower re_id when two parties resolved to different
-    # entities hold the same card. Run once with false and READ
-    # cards_with_conflicting_re_id: if it is large you are assigning
-    # thousands of cards to a coin flip, and true (export as NaN) is honest.
     drop_conflicts: false
 
-  # ------------------------------------------------------------------
-  # topology
-  # ------------------------------------------------------------------
   topology:
-    # ONE REST INVOCATION PER BATCH now (2026-08-01), so this bounds the
-    # COMMIT as well as the accumulators: build_interaction_edges is the
-    # query whose write set grows with every forward-chaining fold, and
-    # inserts commit at the end of a QUERY, so the old internal FOREACH
-    # still landed each fold's whole edge set in one transaction. Six
-    # MapAccums keyed by merchant live on each Card; batching bounds that
-    # to 1/N of the cards at a time. The build-level gates live in
-    # verify_interaction_build, which runs after the last batch.
     interaction_batches: 10
 
-  # ------------------------------------------------------------------
-  # graph features: which substrate the structural columns come from
-  # ------------------------------------------------------------------
-  # pagerank, c_id/c_size/cc_degree and louvain_* can be computed two ways:
-  #
-  #   bipartite    wcc_bipartite / pagerank_bipartite / louvain_bipartite run
-  #                DIRECTLY on Has_Interaction_With_Merchant, thresholded on
-  #                e.txn_count >= structure.min_txn_count. Cost is linear in
-  #                interaction edges. No materialization, no degree caps, and
-  #                cutoff-correctness is inherited from the interaction edge
-  #                (it is THE CUTOFF GUARD, schema.gsql).
-  #
-  #   projection   materialize Card_Card / Merchant_Merchant, then run the
-  #                per-side readers on them. Cost is sum-over-hubs of degree
-  #                squared: on the regenerated load (one merchant reaching
-  #                ~51% of 96,811 cards) that is billions of candidate pairs,
-  #                which is WHY this mode exists only for the A/B comparison
-  #                against bipartite and is deleted once that comparison
-  #                passes. See docs/STAGE1_RUNBOOK.md for the A/B protocol.
   graph_features:
     source: bipartite
 
-  # ------------------------------------------------------------------
-  # projections (graph_features.source: projection ONLY)
-  # ------------------------------------------------------------------
-  # SET THE DEGREE CAPS FROM projection_density_check's
-  # top_merchants_by_degree AND top_cards_by_degree, which the pipeline runs
-  # and prints immediately before these. The cost of the projection is the
-  # sum over merchants of (degree choose 2), so one hub serving 100k cards
-  # contributes about five billion candidate pairs on its own. Batching does
-  # not bound a hub; only the cap does.
-  #
-  # Both caps change the graph, so both belong in any run write-up.
   projection:
     min_edge_weight: 1
     max_merchant_degree: 5000
     max_card_degree: 5000
-    # A card-merchant pair seen once is weak evidence of co-location. 2 both
-    # shrinks the projection and makes an edge mean something stronger.
     min_interaction_txn_count: 1
-    # card_card_with_weights now runs ONE REST INVOCATION PER BATCH, each an
-    # independently committed graph-update transaction (sync, not detached).
-    # Raising this bounds both the per-call accumulator memory AND the commit
-    # size, and a crash resumes at --from-index instead of redoing the pass.
-    # It changes transaction boundaries, never the produced graph. Batching
-    # still does NOT bound a hub -- only max_merchant_degree does.
-    #
-    # 24 rather than 1 for the regenerated load: at 1 the single invocation
-    # holds every batch's @edge_weight map at once (order 1e8 entries) and
-    # commits the whole projection in one transaction -- the exact failure the
-    # per-batch hardening exists to prevent, and the shape of the reset_build
-    # that wedged the live engine for 8+ hours on 2026-07-31.
-    #
-    # DO NOT change this value between a crash and its --from-index resume:
-    # batches partition cards by getvid(c) % N, so completed batches cover
-    # residues mod N_old and resumed ones mod N_new, leaving cards in NEITHER
-    # set with no pairs and no gate that notices. A changed N means re-running
-    # the build's whole projection phase from its first batch.
     num_of_source_batches: 24
     density_top_k: 25
-    # The pairing-cost budget the configured max_merchant_degree must price
-    # under: sum over merchants with deg <= cap of deg*(deg-1)/2, computed
-    # exactly by projection_density_check (the builder SKIPS merchants above
-    # the cap, so this is the real cost, not an estimate). Over budget stops
-    # the build at the density check -- BEFORE the builders run -- via
-    # ABORT_capped_candidate_pairs_over_budget. The runbook's arm-A criterion
-    # is ~5e8; 0 disarms. Only read in projection mode.
     pair_budget: 500000000.0
 
-  # ------------------------------------------------------------------
-  # structure: ONE threshold per mode, shared
-  # ------------------------------------------------------------------
-  # Projection mode: wcc_*, pagerank_*, louvain_* and kcore_* all take a
-  # min_weight and every one of their headers says it MUST equal the others'.
-  # Bipartite mode: wcc_bipartite, pagerank_bipartite and louvain_bipartite
-  # take min_txn_count under the same rule. Different values mean c_size and
-  # pagerank describe different graphs and no reader can tell, so each is a
-  # single key here and there is no way to set them apart.
-  #
-  # Note the type split on min_weight: wcc_* and pagerank_* declare it FLOAT,
-  # louvain_* and kcore_* declare it INT. The pipeline refuses to start with a
-  # fractional value while either optional family is enabled. min_txn_count is
-  # INT in every bipartite reader -- the split does not carry over.
   structure:
-    # The bipartite readers' threshold on Has_Interaction_With_Merchant's
-    # txn_count. 1 admits every pair that ever transacted; 2 means the pair
-    # came back, which both shrinks the traversed graph and keeps cc_degree
-    # distinct from distinct_merchant_count (at 1 they are EQUAL for cards --
-    # see wcc_bipartite's header).
-    #
-    # MEASURED 2026-08-01 by interaction_strength_histogram on the LIVE graph,
-    # build b_train_f3: 1,376,246 interaction edges over 44,528 seen cards and
-    # 1,000 seen merchants, txn_count 1..210, mean 10.68.
-    #
-    #   min_txn_count  edges kept              cards attached
-    #        1         1,376,246  (100.0%)     44,528  (100.0%)
-    #        2         1,144,283  ( 83.1%)     42,636  ( 95.7%)
-    #        3         1,012,258  ( 73.6%)     40,597  ( 91.2%)
-    #        5           826,791  ( 60.1%)     36,715  ( 82.5%)
-    #       10           537,815  ( 39.1%)     28,831  ( 64.7%)
-    #
-    # 2 is the pick: it drops the 231,963 single-visit pairs -- the coincidence
-    # population this threshold exists to name -- for 4.3% of card attachment,
-    # and it stops cc_degree being a byte-identical copy of
-    # distinct_merchant_count. 10 is where it turns: 61% of edges gone but a
-    # third of cards isolated, and an isolated card exports c_size/pagerank as
-    # NaN, which is not an improvement over a constant.
     min_txn_count: 2
-    # MEASURED, not guessed. projection_weight_histogram on the 93.1M-edge
-    # Card_Card projection: weights run 1..39, mean 3.26, and
-    #     min_weight  edges kept   cards attached   avg degree
-    #        2        73,275,959    99.9%             10,152
-    #        6        12,533,787    98.8%              1,755
-    #       10         1,340,618    91.8%                202
-    #       20            15,181    43.2%                  5
-    #
-    # NO THRESHOLD RESCUES WCC. Connectivity needs avg degree ~ln(n) = 9.5, so
-    # everything up to 10 stays one giant component and c_size stays constant;
-    # 20 finally fragments it but isolates 57% of cards, trading a constant for
-    # NaN. Max weight is 39, so there is no room above that.
-    #
-    # 10 is chosen for a different reason: it removes 69x the edges while
-    # keeping 91.8% of cards attached, which makes louvain and pagerank
-    # tractable and stops them being dominated by chance co-occurrence. Expect
-    # c_size to remain constant and be dropped by the trainer, as before.
     min_weight: 10
 
   pagerank:
-    # RELATIVE, not absolute. All three PageRank queries now accumulate
-    # abs(delta) / (1 + abs(score)), so this is a relative tolerance for large
-    # scores and an absolute one for small ones. It has to be: PageRank scores
-    # here are deliberately unnormalised (total mass = active vertex count), so
-    # the hub merchant sits at O(1e3-1e4) where an absolute 0.001 is finer than
-    # a float32 resolves -- one ULP at 4,096 is 4.9e-4 -- and the loop could
-    # never converge at any iteration budget.
     max_change: 0.001
-    # 60, not 150 and not 25. Relative error contracts by `damping` per
-    # iteration whatever the magnitude, so convergence needs about
-    # ln(1/max_change)/ln(1/damping) = 43 iterations; 60 is headroom, not a
-    # target. (Under the old ABSOLUTE rule the same graph needed ~99, which is
-    # why this was briefly 150 -- that was buying iterations to work around a
-    # criterion that did not scale.) The loop exits early on convergence, so
-    # this is a ceiling: one iteration is two passes over the ~260k interaction
-    # edges, trivial next to community_stats' transaction pass in the same
-    # build. READ iterations_run AGAINST it -- equality still means the scores
-    # are not comparable across builds.
     maximum_iteration: 60
     damping: 0.85
 
-  # ------------------------------------------------------------------
-  # optional families
-  # ------------------------------------------------------------------
-  # Off by default. export_card_features projects louvain_size and
-  # core_number regardless, so leaving these off exports -1 -> NaN rather
-  # than dropping columns; a feature matrix whose column set shifts between
-  # builds is worse than a column of NaN.
-  #
-  # louvain is the answer when wcc_card reports one giant component: it still
-  # partitions a dense graph, where raising min_weight is a retreat.
-  # kcore measures density rather than reachability, which is closer to what
-  # a collusion ring actually is.
-  # card_interval_max is the heaviest query in the repo and its own header
-  # recommends computing those two columns in pandas instead.
   optional:
-    # ON, because the histogram shows thresholding cannot fragment this
-    # projection and louvain still partitions a dense graph by modularity.
-    # NOTE what this does and does not buy: louvain writes louvain_id and
-    # louvain_size on Card and Merchant only -- it deliberately does NOT create
-    # Community vertices -- so it revives 2 columns (card_louvain_size,
-    # mer_louvain_size) and the 12 ccom_*/mcom_* aggregates stay dead.
-    # Read modularity_Q: below ~0.3 there is no real structure to find.
-    #
-    # OFF, 2026-08-01, on measured cost AND measured quality. COST: the live
-    # graph carries 1,376,246 Has_Interaction_With_Merchant edges, and
-    # louvain_bipartite walks them twice per iteration with per-vertex MAP
-    # accumulators (heavier per edge than PageRank's float add) for up to 20
-    # iterations, once per build -- and there are 6 builds at train_folds 5.
-    # QUALITY: section 6b measured BOTH sides hitting 20/20 without converging,
-    # at Q = 0.3027 (card) and 0.0389 (merchant). Q at ~0.3 is the line below
-    # which there is no real community structure, and a NON-CONVERGED partition
-    # is not comparable across builds -- so louvain_size would carry exactly
-    # the cross-build drift that made the graph arm negative in the first
-    # place. Paying hours per build for a column that is near-noise AND
-    # incomparable is the worst of both.
-    #
-    # Turning it back on is a real experiment, not a default: raise
-    # louvain_max_iteration until iterations_run < iteration_limit, and read
-    # modularity_Q before trusting the column.
     louvain: false
     louvain_max_iteration: 20
     kcore: false
@@ -412,13 +79,8 @@ stage1_pipeline:
     card_interval_heap_capacity: 5000
     card_interval_batches: 20
 
-# ======================================================================
-# export and assembly
-# ======================================================================
 tigergraph_export:
   output_dir: data/stage1/export
-  # event_seq is dense from 1, so a page is a contiguous slice of known
-  # size. rows_returned must equal the page width except on the last page.
   fact_page_rows: 200000
   min_page_rows: 1000
   timeout_s: 86400
@@ -430,43 +92,12 @@ assemble:
   matrix_dir: data/stage1/matrix
   overwrite: true
 
-  # ------------------------------------------------------------------
-  # THE OVERFITTING FIX. Read src/tfgnn/entity_scale.py before changing.
-  # ------------------------------------------------------------------
-  # Percentile-rank every per-entity feature WITHIN its build, then quantise
-  # into this many bins. 0 disables and reproduces the raw-value matrix.
-  #
-  # It fixes two MEASURED failures with one transform:
-  #
-  #  1. Cross-snapshot scale drift. cc_degree spans 371-14,347 in b_train but
-  #     0-14,434 in b_test; the projection fragments into 629 components vs
-  #     515. A rank is comparable across snapshots; a raw value is not.
-  #
-  #  2. Entity fingerprinting. card_avg_txn_amount alone takes 14,363
-  #     distinct values over 14,363 cards -- one continuous column is a
-  #     PRIMARY KEY for the card dimension, and a card's vector repeats
-  #     across all ~1,880 of its rows. Train ROC-AUC ran 0.904 -> 0.971 ->
-  #     0.983 as the entity blocks were added while test FELL 0.896 -> 0.868
-  #     -> 0.829.
-  #
-  # RANKING ALONE WOULD NOT FIX 2: a rank of 14,363 distinct values still has
-  # 14,363 distinct values. Rank for comparability, bin for capacity.
-  #
-  # 32 puts ~449 cards, 247 resolved entities and 20 merchants per bin, so no
-  # single split isolates an entity. Lower it to regularise harder; the cost
-  # is resolution on the transferable part of the signal. A dimension smaller
-  # than this (10 categories) is unaffected by construction.
   entity_rank_bins: 32
 
-# ======================================================================
-# training
-# ======================================================================
 data:
   matrix_dir: data/stage1/matrix
   require_all_feature_columns: true
 
-# split_id from TigerGraph: 0 train, 1 val, 2 test, -1 unset. A row at -1
-# stops the run rather than defaulting to train.
 split:
   train_id: 0
   val_id: 1
@@ -477,21 +108,6 @@ features:
   is_online: true
   time_components: [year, month, day, hour, dayofweek]
   onehot: [use_chip, error]
-  # Forward-chaining, ordered by event_seq: block k is encoded from blocks
-  # 0..k-1 only. Shuffled k-fold would let block 1 use block 5's labels,
-  # which on a temporal problem is anti-causal. Block 0 has no history and
-  # stays NaN; more folds shrinks that share.
-  # merchant_id ADDED: measured, per-merchant fraud rate TRANSFERS across the
-  # temporal split -- r=0.80 overall, r=0.914 among the 420 purely-physical
-  # merchants, with a 7.6x separation between top and bottom quintile over
-  # 85.6% of rows. The model was already reaching that signal by fingerprinting
-  # the merchant through 5 aggregate columns; a forward-chaining encoding is the
-  # same information obtained leak-free, and it needs no new query.
-  #
-  # NEVER ADD card_number HERE. Per-CARD fraud rate does NOT transfer: r=0.057,
-  # because card fraud is a compromise event -- 29.9% of cards have train fraud
-  # and only 2.7% have test fraud. Encoding it would be pure memorisation
-  # wearing the costume of a legitimate technique.
   target_encode:
     columns: [mer_cat, merchant_id]
     smoothing: 20.0
@@ -514,9 +130,5 @@ model:
 stage1:
   output_dir: artifacts/stage1
   evaluation:
-    # At ~0.1% positives a single-point AUCPR difference is not
-    # interpretable, so every reported difference carries a paired interval.
-    # Cost is roughly one linear pass per resample per arm. Set 0 to skip
-    # while iterating; do not report a number without it.
     bootstrap_resamples: 200
     bootstrap_level: 0.95
