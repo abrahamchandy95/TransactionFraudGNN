@@ -10,7 +10,7 @@ WHAT STAGE 1 ALREADY DOES, SO THE DIFFERENCE IS CLEAR
 ======================================================================
 Stage 1's 25 graph columns are HAND-SPECIFIED scalar summaries: pagerank,
 cc_degree, community size, distance from home. A human chose what about a
-neighbourhood matters and a GSQL traversal computed it.
+neighborhood matters and a GSQL traversal computed it.
 
 Stage 2 replaces that choice with a LEARNED one: `out_dim` floats per entity,
 where the R-GCN decided what to encode. The join mechanics are identical -- both

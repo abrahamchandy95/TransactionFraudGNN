@@ -37,6 +37,26 @@ converts "remember to re-measure" into something the run says out loud.
 
 WHEN YOU RE-TUNE, EDIT THIS FILE IN THE SAME COMMIT. A stale record is worse
 than none, because it reads as a passing check.
+
+BIPARTITE MODE (graph_features.source: bipartite)
+-------------------------------------------------
+``cards_attached_share_at_min_weight`` and ``card_card_max_weight`` describe
+the MATERIALIZED projection and die with it after the A/B. Their bipartite
+analogs -- ``cards_attached_share_at_min_txn_count`` and
+``interaction_max_txn_count``, reported by ``interaction_strength_histogram``
+-- have NO Observation yet, on this module's own rule: record measured facts
+only. Read both off the run rather than recomputing them: the pipeline prints
+them and records them under ``tuning_inputs`` on the
+``interaction_strength_histogram`` record in the feature-pipeline manifest,
+the attachment share already divided by ``cards_seen`` at the CONFIGURED
+threshold. The Observations get added in the same commit that reads the
+histogram on the regenerated load and picks ``structure.min_txn_count``. Until
+then ``drift_notes`` ignores them, which is silence-by-design, not a wired-up
+check.
+
+``hub_concentration_S`` and ``max_merchant_reach_share`` survive both modes
+unchanged: projection_density_check still produces them and the Stage-2
+fan-out caps still depend on them.
 """
 
 from __future__ import annotations

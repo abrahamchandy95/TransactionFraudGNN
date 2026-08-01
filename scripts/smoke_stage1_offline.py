@@ -96,6 +96,59 @@ def _assert_entity_binning(export_root: Path, bins: int) -> None:
                     )
 
 
+def _assert_tuning_inputs_recorded(manifest_path: Path, *, bipartite: bool) -> None:
+    """The tuning-provenance inputs reach the MANIFEST, not just the console.
+
+    An attachment share is derived -- a count out of ``cards_seen`` -- so it
+    appears in no query output. §0f's threshold pick has to cite the bipartite
+    pair (``interaction_max_txn_count`` and
+    ``cards_attached_share_at_min_txn_count``), and the share used to be
+    computed inside ``advise()`` and dropped, which turned that citation into a
+    hand recomputation from two other keys. Asserted per mode, because each
+    mode runs only its own histogram.
+    """
+    import json
+
+    query = (
+        "interaction_strength_histogram" if bipartite else "projection_weight_histogram"
+    )
+    wanted = (
+        {"interaction_max_txn_count", "cards_attached_share_at_min_txn_count"}
+        if bipartite
+        else {"cards_attached_share_at_min_weight"}
+    )
+    share_key = (
+        "cards_attached_share_at_min_txn_count"
+        if bipartite
+        else "cards_attached_share_at_min_weight"
+    )
+
+    payload = cast(
+        dict[str, Any], json.loads(manifest_path.read_text(encoding="utf-8"))
+    )
+    histograms = [
+        cast(dict[str, Any], record)
+        for record in cast(list[Any], payload["records"])
+        if cast(dict[str, Any], record).get("query") == query
+    ]
+    if not histograms:
+        raise AssertionError(f"{manifest_path.name} has no {query} record")
+    for record in histograms:
+        recorded = cast(dict[str, Any], record.get("tuning_inputs") or {})
+        missing = sorted(wanted - set(recorded))
+        if missing:
+            raise AssertionError(
+                f"{query} record in {manifest_path.name} does not carry "
+                f"{missing}; the A/B would have to recompute them by hand"
+            )
+        share = float(cast(float, recorded[share_key]))
+        if not 0.0 < share <= 1.0:
+            raise AssertionError(
+                f"{share_key} is {share}, which is not a share of cards_seen"
+            )
+    print(f"  manifest carries the {query} tuning inputs")
+
+
 def _assert_inductive_reach(tmp_root: Path) -> None:
     """inductive_reach against a matrix with KNOWN churn.
 
@@ -331,13 +384,25 @@ def _vertex_payload(
 
 
 class FakeGraph:
-    """A synthetic TF_GNN instance with just enough behaviour to drive Stage 1."""
+    """A synthetic TF_GNN instance with just enough behaviour to drive Stage 1.
+
+    ``bipartite`` mirrors graph_features.source: it decides which community
+    shape the export answers with. In bipartite mode a component spans both
+    types, so cards AND merchants share community ids and the community rows
+    carry entity_family "bipartite" -- which is what exercises assemble's
+    both-frames mapping rather than the per-family split.
+    """
 
     graphname = "TF_GNN"
 
-    def __init__(self, seed: int = 7) -> None:
+    def __init__(self, seed: int = 7, bipartite: bool = False) -> None:
         rng = np.random.default_rng(seed)
         self.rng = rng
+        self.bipartite = bipartite
+        # Instance-level, NOT class-level: two FakeGraphs exist in one smoke
+        # run (one per graph_features source), and a shared class dict would
+        # let the first pass's registrations silently serve the second.
+        self._cutoffs: dict[str, int] = {}
         n = TRANSACTIONS
 
         self.event_seq = np.arange(1, n + 1, dtype="int64")
@@ -602,13 +667,58 @@ class FakeGraph:
         ]
 
     def _q_build_interaction_edges(self, params: dict[str, object]) -> list[object]:
+        # Per-invocation batched: SLICE keys only, no gate key -- the gates
+        # live in verify_interaction_build, and the slices must sum to its
+        # recount or the equality gate there is being faked rather than
+        # exercised.
+        cutoff = int(cast(int, params["cutoff_event_seq"]))
+        batch = int(cast(int, params.get("source_batch", 0)))
+        batches = int(cast(int, params.get("num_of_source_batches", 1)))
+        under = int((self.event_seq < cutoff).sum())
+        slice_count = under // batches + (1 if batch < under % batches else 0)
+        return [
+            {
+                "interaction_edges_inserted_in_batch": 900 // batches,
+                "transactions_under_cutoff_in_batch": slice_count,
+                "cutoff_used": cutoff,
+                "source_batch": batch,
+                "source_batch_count": batches,
+            }
+        ]
+
+    def _q_verify_interaction_build(self, params: dict[str, object]) -> list[object]:
+        # The independent recount. The equality gate holds by construction
+        # here because the txn sum is derived from the same fake event_seq
+        # array the writer slices -- which is the contract the REAL pair
+        # (writer batches + verifier) must satisfy on the instance.
         cutoff = int(cast(int, params["cutoff_event_seq"]))
         under = int((self.event_seq < cutoff).sum())
         return [
             {
-                "interaction_edges_inserted": 900,
                 "transactions_under_cutoff_MUST_BE_BELOW_TOTAL": under,
+                "transactions_under_cutoff": under,
+                "interaction_txn_sum_MUST_EQUAL_transactions_under_cutoff": under,
+                "interaction_edges_for_build": 900,
                 "cutoff_used": cutoff,
+            }
+        ]
+
+    def _q_reset_build(self, params: dict[str, object]) -> list[object]:
+        # Batched reset: per-slice counts plus source_batch_count, which the
+        # pipeline's expect_present names as the stale-endpoint tripwire.
+        batch = int(cast(int, params.get("source_batch", 0)))
+        batches = int(cast(int, params.get("num_of_source_batches", 1)))
+        return [
+            {
+                "card_card_edges_deleted": 0,
+                "merchant_merchant_edges_deleted": 0,
+                "interaction_edges_deleted": 900 // batches,
+                "community_vertices_deleted": 0,
+                "cards_reset": CARDS // batches,
+                "merchants_reset": MERCHANTS // batches,
+                "merchant_categories_reset": 0,
+                "source_batch": batch,
+                "source_batch_count": batches,
             }
         ]
 
@@ -630,7 +740,15 @@ class FakeGraph:
         ]
 
     def _q_projection_density_check(self, params: dict[str, object]) -> list[object]:
-        del params
+        probe_cap = int(cast(int, params.get("probe_cap", 0)))
+        pair_budget = float(cast(float, params.get("pair_budget", 0.0)))
+        capped = 39_000.0 if probe_cap > 0 else 0.0
+        # Armed only in projection mode (the pipeline passes 0/0.0 in
+        # bipartite mode). Under budget here so the smoke passes; the gate
+        # machinery still EVALUATES the ABORT_* key on every projection-mode
+        # smoke run, which is what keeps an inverted condition or a dropped
+        # print from shipping green.
+        over_budget = 1 if (probe_cap > 0 and 0 < pair_budget < capped) else 0
         return [
             {
                 "cards_with_interactions": CARDS - 12,
@@ -646,6 +764,13 @@ class FakeGraph:
                 # nobody has seen work.
                 "max_merchant_reach_share": 0.49,
                 "hub_concentration_S": 2.72,
+            },
+            {
+                "card_card_candidate_pairs_at_cap": capped,
+                "merchants_excluded_by_cap": 1 if probe_cap > 0 else 0,
+                "probe_cap_used": probe_cap,
+                "pair_budget_used": pair_budget,
+                "ABORT_capped_candidate_pairs_over_budget": over_budget,
             },
             {"top_merchants_by_degree": []},
         ]
@@ -712,13 +837,103 @@ class FakeGraph:
 
     def _q_community_stats(self, params: dict[str, object]) -> list[object]:
         del params
+        if self.bipartite:
+            return [
+                {
+                    "card_communities": 0,
+                    "merchant_communities": 0,
+                    "bipartite_communities": COMMUNITIES,
+                    "mode_mixture_communities_MUST_BE_ZERO": 0,
+                    "communities_with_no_txns_under_cutoff": 0,
+                }
+            ]
         return [
             {
                 "card_communities": COMMUNITIES,
                 "merchant_communities": 3,
-                "MIXED_communities_MUST_BE_ZERO": 0,
+                "bipartite_communities": 0,
+                "mode_mixture_communities_MUST_BE_ZERO": 0,
                 "communities_with_no_txns_under_cutoff": 1,
             }
+        ]
+
+    # -- bipartite feature path (graph_features.source: bipartite) ---------
+
+    def _q_interaction_strength_histogram(
+        self, params: dict[str, object]
+    ) -> list[object]:
+        probe = int(cast(int, params["probe_e"]))
+        seen_cards = CARDS - 12
+        return [
+            {
+                "interaction_edges": 900.0,
+                "interaction_min_txn_count": 1,
+                "interaction_max_txn_count": 34,
+                "interaction_avg_txn_count": 4.2,
+                "cards_seen": seen_cards,
+                "merchants_seen": MERCHANTS,
+                "build_id": params["build_id"],
+            },
+            {"interaction_txn_count_bands": {"1": 480, "2": 190, "3": 90, "4": 80, "5": 60}},
+            {
+                # Keyed by the probe the pipeline passed, same contract as
+                # projection_weight_histogram: attachment is read at the
+                # threshold in force. Non-empty at the probe, so the
+                # zero-surviving advisory stays quiet on a passing run.
+                "surviving_edges_by_threshold": {str(probe): 620.0},
+                "cards_attached_by_threshold": {str(probe): int(round(0.93 * seen_cards))},
+                "merchants_attached_by_threshold": {str(probe): MERCHANTS - 2},
+            },
+        ]
+
+    def _q_wcc_bipartite(self, params: dict[str, object]) -> list[object]:
+        del params
+        return [
+            {
+                "component_count": COMMUNITIES,
+                "cards_in_components": CARDS - 30,
+                "merchants_in_components": MERCHANTS - 4,
+                "cards_isolated_at_threshold": 18,
+                "merchants_isolated_at_threshold": 4,
+                "cards_unseen_excluded": 12,
+                "merchants_unseen_excluded": 0,
+                "largest_component_size": 96,
+            },
+            # Sizes count cards + merchants; a bipartite component is >= 2 by
+            # construction (one card + one merchant), so no key 1 and no key
+            # that could be a singleton.
+            {"component_size_histogram_MUST_HAVE_NO_KEY_1": {"96": 1, "48": 2, "16": 2}},
+        ]
+
+    def _q_pagerank_bipartite(self, params: dict[str, object]) -> list[object]:
+        return [
+            {
+                "cards_scored": CARDS - 30,
+                "merchants_scored": MERCHANTS - 4,
+                "cards_seen_but_isolated_left_at_sentinel": 18,
+                "merchants_seen_but_isolated_left_at_sentinel": 4,
+                "cards_unseen_excluded": 12,
+                "merchants_unseen_excluded": 0,
+                "iterations_run": 11,
+                "iteration_limit": params["maximum_iteration"],
+                "final_max_change": 0.0007,
+            }
+        ]
+
+    def _q_louvain_bipartite(self, params: dict[str, object]) -> list[object]:
+        return [
+            {
+                "louvain_community_count": 9,
+                "largest_community_size": 70,
+                # Above the 0.3 advisory line so a passing smoke run is quiet;
+                # the firing branch is a pipeline advisory, not a gate.
+                "modularity_Q": 0.41,
+                "iterations_run": 7,
+                "iteration_limit": params["max_iteration"],
+                "cards_unseen_excluded": 12,
+                "merchants_unseen_excluded": 0,
+            },
+            {"louvain_size_histogram": {"70": 1, "20": 4, "10": 4}},
         ]
 
     def _q_pagerank_card(self, params: dict[str, object]) -> list[object]:
@@ -875,7 +1090,13 @@ class FakeGraph:
                     "max_txn_amount": float(amounts.max()),
                     "min_txn_amount": float(amounts.min()),
                     "avg_txn_amount": float(amounts.mean()),
-                    "c_id": 1000 + merchant % 3,
+                    # In bipartite mode a component spans both types, so
+                    # merchants share the cards' community id space.
+                    "c_id": (
+                        int(merchant % COMMUNITIES)
+                        if self.bipartite
+                        else 1000 + merchant % 3
+                    ),
                     "louvain_id": -1,
                     "re_id": -1,
                 }
@@ -919,12 +1140,20 @@ class FakeGraph:
             mask = under & np.isin(self.card_index, members)
             count = int(mask.sum())
             amounts = self.amount[mask]
+            merchant_members = (
+                np.flatnonzero(np.arange(MERCHANTS) % COMMUNITIES == community)
+                if self.bipartite
+                else np.array([], dtype="int64")
+            )
             rows.append(
                 {
                     "cid": community,
                     "build_id": build_id,
-                    "entity_family": "card",
-                    "member_count": int(members.size),
+                    # A bipartite community holds both types; its aggregates
+                    # still follow CARD membership only (community_stats'
+                    # double-count rule), which is exactly what `mask` counts.
+                    "entity_family": "bipartite" if self.bipartite else "card",
+                    "member_count": int(members.size + merchant_members.size),
                     "txn_count": count if count else -1,
                     "total_amount": float(amounts.sum()) if count else -1.0,
                     "max_amount": float(amounts.max()) if count else -1.0,
@@ -932,6 +1161,11 @@ class FakeGraph:
                     "avg_amount": float(amounts.mean()) if count else -1.0,
                 }
             )
+        if self.bipartite:
+            # No single-family rows: every component in a bipartite build has
+            # one card end and one merchant end by construction, and a mixed
+            # population would trip mode_mixture_communities_MUST_BE_ZERO.
+            return _vertex_payload("Comms", COMMUNITY_DIM_COLUMNS, rows, build_id)
         for offset in range(3):
             merchants = np.flatnonzero(np.arange(MERCHANTS) % 3 == offset)
             mask = under & np.isin(self.merchant_index, merchants)
@@ -1009,9 +1243,8 @@ class FakeGraph:
             {"rows_returned": len(rows), "build_id": build_id},
         ]
 
-    # The exporter passes build_id only, so the fake needs the cutoff behind it.
-    _cutoffs: dict[str, int] = {}
-
+    # The exporter passes build_id only, so the fake needs the cutoff behind
+    # it. The dict itself is created per-instance in __init__.
     def register(self, build_id: str, cutoff: int) -> None:
         self._cutoffs[build_id] = cutoff
 
@@ -1044,7 +1277,8 @@ def main() -> None:
             }
         )
 
-        graph = FakeGraph()
+        configured_source = plan["graph_features"]["source"]
+        graph = FakeGraph(bipartite=configured_source == "bipartite")
         client = cast(Client, graph)
 
         print("--- 1. build plan -------------------------------------------")
@@ -1078,6 +1312,9 @@ def main() -> None:
             export_module.export_dimensions(
                 client, build, workspace / "export", export_plan
             )
+        _assert_tuning_inputs_recorded(
+            workspace / "manifest.json", bipartite=configured_source == "bipartite"
+        )
 
         print("\n--- 3. fact export ------------------------------------------")
         manifest = export_module.export_fact(
@@ -1132,8 +1369,55 @@ def main() -> None:
         partitions = train_xgboost.load_partitions(smoke_config)
         _ = train_xgboost.run_all(smoke_config, partitions)
 
+        print("\n--- 6. the other graph_features source ----------------------")
+        # The A/B's other arm, through pipeline calls + dimension export +
+        # assembly. Training it is the live A/B's job, not the smoke's; what
+        # this pass proves is that the mode branch emits a runnable call plan,
+        # its gates and advisories parse, and assemble handles the other
+        # community family shape.
+        other_source = "projection" if configured_source == "bipartite" else "bipartite"
+        other_plan = cast(Any, dict(plan))
+        other_plan["graph_features"] = {"source": other_source}
+        other_graph = FakeGraph(bipartite=other_source == "bipartite")
+        other_client = cast(Client, other_graph)
+        for build in builds:
+            other_graph.register(build.build_id, build.cutoff_event_seq)
+        other_root = workspace / "export-other"
+        other_runner = pipeline_module.Runner(
+            client=other_client,
+            plan=other_plan,
+            export_plan=export_plan,
+            facts=facts,
+            output_root=other_root,
+            manifest_path=workspace / "manifest-other.json",
+        )
+        index = 0
+        for build in builds:
+            for call in pipeline_module.build_calls(other_plan, build):
+                index += 1
+                other_runner.run_call(index, call, build)
+            export_module.export_dimensions(
+                other_client, build, other_root, export_plan
+            )
+        _assert_tuning_inputs_recorded(
+            workspace / "manifest-other.json", bipartite=other_source == "bipartite"
+        )
+        _ = export_module.export_fact(other_client, facts, other_root, export_plan)
+        _ = assemble_module.assemble(
+            {
+                "export_dir": str(other_root),
+                "matrix_dir": str(workspace / "matrix-other"),
+                "overwrite": True,
+                "entity_rank_bins": 8,
+            }
+        )
+        print(f"  {other_source} mode: pipeline, export and assembly all pass")
+
         print("\nSMOKE TEST PASSED")
-        print(f"  queries exercised: {len(set(graph.calls))}")
+        print(
+            f"  queries exercised: "
+            f"{len(set(graph.calls) | set(other_graph.calls))} across both modes"
+        )
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 

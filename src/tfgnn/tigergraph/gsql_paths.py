@@ -48,7 +48,7 @@ GROUPS
              `optional.louvain: true`. The three no flag reaches -- both
              hierarchical WCC sweeps and permutation_control -- still need
              --include-optional.
-``stage2``   fastrp and the neighbourhood aggregates. A 1-hop mean is one
+``stage2``   fastrp and the neighborhood aggregates. A 1-hop mean is one
              GNN layer with weights fixed at 1/degree; putting either in the
              baseline would mean Stage 2's lift stops meaning "the GNN
              helped".
@@ -95,6 +95,9 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         CORE,
     ),
     # ---- phase 1: clear derived state ----
+    # reset_build is per-invocation batched (stage1_pipeline.reset_batches):
+    # a one-transaction reset of a materialized projection is what wedged the
+    # live engine for 17+ hours on 2026-07-31.
     ScriptSpec("reset_build", "lifecycle/reset_build.gsql", ("reset_build",), CORE),
     ScriptSpec(
         "reset_identity", "identity/reset_identity.gsql", ("reset_identity",), CORE
@@ -143,6 +146,16 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         ("build_interaction_edges",),
         CORE,
     ),
+    # Read-only. Holds the build-level gates the batched writer can no longer
+    # print (per-batch counters are slices): the cutoff-bound check, and
+    # sum(txn_count) over this build's edges == transactions under the cutoff,
+    # which catches a residue-partition hole no batch can see from inside.
+    ScriptSpec(
+        "verify_interaction_build",
+        "topology/verify_interaction_build.gsql",
+        ("verify_interaction_build",),
+        CORE,
+    ),
     ScriptSpec(
         "card_merchant_degree_stats",
         "topology/card_merchant_degree_stats.gsql",
@@ -164,7 +177,19 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         ("projection_density_check",),
         CORE,
     ),
-    # ---- phase 4: projections ----
+    # Prices the structure.min_txn_count sweep for the bipartite feature path
+    # (graph_features.source: bipartite). Reads only Has_Interaction_With_
+    # Merchant, so unlike weight_histogram it runs BEFORE every reader that
+    # depends on the answer. CORE for the same reason weight_histogram is:
+    # the pipeline calls it, and an OPTIONAL script is not installed without
+    # --include-optional.
+    ScriptSpec(
+        "interaction_histogram",
+        "topology/interaction_histogram.gsql",
+        ("interaction_strength_histogram",),
+        CORE,
+    ),
+    # ---- phase 4: projections (graph_features.source: projection only) ----
     ScriptSpec(
         "card_card_with_weights",
         "projection/card_card_with_weights.gsql",
@@ -178,8 +203,15 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         CORE,
     ),
     # ---- phase 5: community ----
+    # wcc_card/wcc_merchant read the projections; wcc_bipartite reads the
+    # interaction edge directly. pipeline.build_calls picks ONE side per
+    # graph_features.source; community_stats serves either (it keys on
+    # whatever Community vertices exist).
     ScriptSpec("wcc_card", "community/wcc_card.gsql", ("wcc_card",), CORE),
     ScriptSpec("wcc_merchant", "community/wcc_merchant.gsql", ("wcc_merchant",), CORE),
+    ScriptSpec(
+        "wcc_bipartite", "community/wcc_bipartite.gsql", ("wcc_bipartite",), CORE
+    ),
     ScriptSpec(
         "community_stats", "community/community_stats.gsql", ("community_stats",), CORE
     ),
@@ -191,6 +223,12 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         "pagerank_merchant",
         "centrality/pagerank_merchant.gsql",
         ("pagerank_merchant",),
+        CORE,
+    ),
+    ScriptSpec(
+        "pagerank_bipartite",
+        "centrality/pagerank_bipartite.gsql",
+        ("pagerank_bipartite",),
         CORE,
     ),
     ScriptSpec(
@@ -257,6 +295,12 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         "louvain_merchant",
         "community/louvain_merchant.gsql",
         ("louvain_merchant",),
+        OPTIONAL,
+    ),
+    ScriptSpec(
+        "louvain_bipartite",
+        "community/louvain_bipartite.gsql",
+        ("louvain_bipartite",),
         OPTIONAL,
     ),
     ScriptSpec("kcore_card", "structure/kcore_card.gsql", ("kcore_card",), OPTIONAL),
@@ -329,15 +373,15 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         "fastrp_merchant", "embedding/fastrp_merchant.gsql", ("fastrp_merchant",), STAGE2
     ),
     ScriptSpec(
-        "neighbourhood_aggregates_card",
+        "neighborhood_aggregates_card",
         "embedding/neighborhood_aggregates_card.gsql",
-        ("neighbourhood_aggregates_card",),
+        ("neighborhood_aggregates_card",),
         STAGE2,
     ),
     ScriptSpec(
-        "neighbourhood_aggregates_merchant",
+        "neighborhood_aggregates_merchant",
         "embedding/neighborhood_aggregates_merchant.gsql",
-        ("neighbourhood_aggregates_merchant",),
+        ("neighborhood_aggregates_merchant",),
         STAGE2,
     ),
     ScriptSpec(

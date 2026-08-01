@@ -46,6 +46,29 @@ READING THE OUTPUT
 DOUBLE, not INT, on every candidate counter: 100k choose 2 is 5e9 and
 INT tops out near 2.1e9. An overflowed counter here reads as a small
 number, which is the wrong direction to be wrong in.
+
+======================================================================
+probe_cap PRICES THE CONFIGURED CAP; pair_budget MAKES IT A GATE
+======================================================================
+The A/B protocol's arm-A criterion is "the largest cap that keeps
+cumulative sum of deg*(deg-1)/2 under ~5e8" — but this query used to
+print only the top_k hub degrees, and the top-25 window under-counts
+the excluded mass whenever more than 25 merchants sit above the cap
+(the regenerated load allows ~100+). card_card_with_weights SKIPS a
+merchant whose degree exceeds max_merchant_degree (it does not
+truncate), so the capped candidate count is exactly
+
+    sum over merchants with deg <= probe_cap of deg*(deg-1)/2
+
+and this query already visits every merchant once. probe_cap = the
+configured max_merchant_degree, passed by the pipeline; 0 skips.
+
+pair_budget > 0 arms ABORT_capped_candidate_pairs_over_budget: the
+gate machinery treats any truthy ABORT_* output as build-stopping, so
+a projection-mode run whose configured cap prices above budget stops
+HERE, before the builders run — instead of discovering it as a wedged
+engine mid-pass. The pipeline passes 0 (disarmed) in bipartite mode,
+where the projection is never built and the price is not owed.
 ======================================================================
 */
 
@@ -53,7 +76,9 @@ USE GRAPH TF_GNN
 
 CREATE OR REPLACE QUERY projection_density_check(
     STRING build_id,
-    INT    top_k = 25
+    INT    top_k = 25,
+    INT    probe_cap = 0,
+    DOUBLE pair_budget = 0
 ) FOR GRAPH TF_GNN {
 
   TYPEDEF TUPLE<STRING id, INT degree> DegreeEntry;
@@ -91,6 +116,11 @@ CREATE OR REPLACE QUERY projection_density_check(
      divisor is not final until the `cards` block has run. */
   SumAccum<DOUBLE> @@merchant_degree_sq;
 
+  /* the price of the projection AT THE CONFIGURED CAP (skipped hubs
+     excluded, exactly matching card_card_with_weights' skip rule) */
+  SumAccum<DOUBLE> @@cc_candidates_at_cap;
+  SumAccum<INT>    @@merchants_over_cap;
+
   x = SELECT c
       FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
       WHERE e.build_id == build_id
@@ -117,7 +147,15 @@ CREATE OR REPLACE QUERY projection_density_check(
                 @@top_merchants += DegreeEntry(m.id, m.@deg),
                 @@merchant_degree_sq += 1.0 * m.@deg * m.@deg,
                 /* a merchant's cards pair up into Card_Card edges */
-                @@cc_candidates += (1.0 * m.@deg * (m.@deg - 1)) / 2.0;
+                @@cc_candidates += (1.0 * m.@deg * (m.@deg - 1)) / 2.0,
+                IF probe_cap > 0 THEN
+                    IF m.@deg <= probe_cap THEN
+                        @@cc_candidates_at_cap +=
+                            (1.0 * m.@deg * (m.@deg - 1)) / 2.0
+                    ELSE
+                        @@merchants_over_cap += 1
+                    END
+                END;
 
   DOUBLE card_pairs_possible     = (@@seen_cards * (@@seen_cards - 1)) / 2.0;
   DOUBLE merchant_pairs_possible = (@@seen_merchants * (@@seen_merchants - 1)) / 2.0;
@@ -153,6 +191,20 @@ CREATE OR REPLACE QUERY projection_density_check(
            were tuned against. 0.490 and 2.72 on the 2026-07-30 load. */
         max_reach_share            AS max_merchant_reach_share,
         hub_concentration          AS hub_concentration_S;
+
+  /* The gate. 0 when disarmed (probe_cap or pair_budget at 0), so the
+     ABORT_* key evaluates falsy and the build proceeds; 1 stops it. */
+  INT over_budget = 0;
+  IF probe_cap > 0 AND pair_budget > 0
+     AND @@cc_candidates_at_cap > pair_budget THEN
+      over_budget = 1;
+  END;
+
+  PRINT @@cc_candidates_at_cap AS card_card_candidate_pairs_at_cap,
+        @@merchants_over_cap   AS merchants_excluded_by_cap,
+        probe_cap              AS probe_cap_used,
+        pair_budget            AS pair_budget_used,
+        over_budget            AS ABORT_capped_candidate_pairs_over_budget;
 
   PRINT @@top_merchants AS top_merchants_by_degree;
   PRINT @@top_cards     AS top_cards_by_degree;

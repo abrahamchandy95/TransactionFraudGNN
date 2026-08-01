@@ -61,12 +61,51 @@ Deletes commit at the end of the query, so this cannot verify its own
 work. reset_identity solves that with a dry_run flag and a second call.
 Do the same here if you want proof: run it, then run it again and every
 *_deleted count must be 0.
+
+======================================================================
+ONE SOURCE BATCH PER CALL (2026-08-01)
+======================================================================
+Deletes and writes commit at the end of a QUERY, so the unbatched
+version cleared the whole graph — a materialized projection included —
+in ONE transaction. That single transaction is the incident of
+2026-07-31: a reset_build ground against the live engine for 17+ hours,
+blocked every write on the instance (CREATE/DROP QUERY and upserts all
+failed bare), ignored ~15 abort requests because a mass DELETE never
+reaches an abort checkpoint, and was headed for its 24-hour expiration,
+which would have DISCARDED all of it. The only way to bound the
+transaction is to bound the query — the same conclusion
+card_card_with_weights reached for its INSERT side.
+
+The pipeline now issues one sync call per source batch
+(stage1_pipeline.reset_batches). Every phase partitions cleanly by its
+source vertex's getvid residue; the two undirected self-relations
+additionally keep the lower-getvid owner rule, so each edge is deleted
+by exactly one invocation — the same idiom as the batched builder,
+deliberately. Per-batch counts telescope: the sum over batches equals
+the old single-call print. Defaults (0, 1) keep a bare call
+byte-identical to the unbatched behaviour.
+
+Re-running a batch is idempotent, so a crash mid-phase resumes safely
+UNDER THE SAME reset_batches. A CHANGED count between crash and resume
+is the same hazard as the batched builder: batches committed under
+N_old plus batches resumed under N_new leave every vertex whose residue
+is in neither set UN-RESET — carrying the previous build's attributes,
+interaction edges and Community memberships into a build that stamps
+the new build_id around them, which is exactly the cross-build
+contamination this query's header opens with. The pipeline's
+resume_from_manifest refuses that resume (same rule as
+card_card_with_weights); the recovery is re-running the build's whole
+reset phase from its first call. A changed count also re-bases every
+--from-index, which the plan-alignment check refuses independently.
 ======================================================================
 */
 
 USE GRAPH TF_GNN
 
-CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
+CREATE OR REPLACE QUERY reset_build(
+    INT source_batch = 0,
+    INT num_of_source_batches = 1
+) FOR GRAPH TF_GNN {
 
   ListAccum<DOUBLE> @@empty_list;
 
@@ -79,14 +118,17 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
      getvid dedupe on the two self-referencing undirected types so the
      printed counts are edges, not endpoint visits. */
   d1 = SELECT c FROM Card:c -(Card_Card:e)- Card:c2
-       WHERE getvid(c) < getvid(c2)
+       WHERE getvid(c) % num_of_source_batches == source_batch
+         AND getvid(c) < getvid(c2)
        ACCUM @@cc_deleted += 1, DELETE(e);
 
   d2 = SELECT m FROM Merchant:m -(Merchant_Merchant:e)- Merchant:m2
-       WHERE getvid(m) < getvid(m2)
+       WHERE getvid(m) % num_of_source_batches == source_batch
+         AND getvid(m) < getvid(m2)
        ACCUM @@mm_deleted += 1, DELETE(e);
 
   d3 = SELECT c FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+       WHERE getvid(c) % num_of_source_batches == source_batch
        ACCUM @@hi_deleted += 1, DELETE(e);
 
   /* ---- Community vertices, which takes Has_Community with them ----
@@ -94,6 +136,7 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
      then inserts into a vertex set still holding the previous build's
      ids, so member_count describes a mixture of two builds. */
   d4 = SELECT k FROM Community:k
+       WHERE getvid(k) % num_of_source_batches == source_batch
        POST-ACCUM @@community_deleted += 1, DELETE(k);
 
   /* ---- Card: every build-scoped attribute ----
@@ -102,6 +145,7 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
      fastrp's sentinel is an EMPTY LIST, because a zero vector is a
      real position at the origin that a tree can split on. */
   r1 = SELECT c FROM Card:c
+       WHERE getvid(c) % num_of_source_batches == source_batch
        POST-ACCUM
          c.build_id = "",
          c.seen = FALSE,
@@ -140,6 +184,7 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
 
   /* ---- Merchant: same, minus the two travel attributes ---- */
   r2 = SELECT m FROM Merchant:m
+       WHERE getvid(m) % num_of_source_batches == source_batch
        POST-ACCUM
          m.build_id = "",
          m.seen = FALSE,
@@ -174,6 +219,7 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
   /* ---- Merchant_Category. The old reset_build forgot this vertex
      type entirely, so its six aggregates carried across every build. */
   r3 = SELECT k FROM Merchant_Category:k
+       WHERE getvid(k) % num_of_source_batches == source_batch
        POST-ACCUM
          k.build_id = "",
          k.distinct_merchant_count = -1,
@@ -189,15 +235,20 @@ CREATE OR REPLACE QUERY reset_build() FOR GRAPH TF_GNN {
      Resolved_Entity / Same_As / Party.re_id: reset_identity owns those.
      Counted so you can see whether ER state is still standing. */
   ri = SELECT r FROM Resolved_Entity:r
+       WHERE getvid(r) % num_of_source_batches == source_batch
        POST-ACCUM @@resolved_entities_still_present += 1;
 
+  /* Per-batch slices; the sum over batches equals the old single-call
+     print. No gate keys here, so slicing changes nothing enforced. */
   PRINT @@cc_deleted        AS card_card_edges_deleted,
         @@mm_deleted        AS merchant_merchant_edges_deleted,
         @@hi_deleted        AS interaction_edges_deleted,
         @@community_deleted AS community_vertices_deleted,
         @@cards_reset       AS cards_reset,
         @@merchants_reset   AS merchants_reset,
-        @@categories_reset  AS merchant_categories_reset;
+        @@categories_reset  AS merchant_categories_reset,
+        source_batch        AS source_batch,
+        num_of_source_batches AS source_batch_count;
 
   /* Non-zero is not an error. It means the ER graph survived, which is
      what you want when you are only rebuilding topology. Run

@@ -427,7 +427,7 @@ def message_triple_of() -> dict[EdgeTriple, EdgeTriple]:
     """Map each SAMPLING triple to the triple its edges message under.
 
     Expanding a frontier of type A over the triple (A, rel, B) walks A's
-    out-neighbours -- but a GNN layer aggregates messages INTO a node, so
+    out-neighbors -- but a GNN layer aggregates messages INTO a node, so
     the sampled edges must enter the batch pointing back at the frontier:
     (b -> a) under the PAIRED triple. For a directed relation that pair is
     the database reverse; for an undirected relation it is the mirrored

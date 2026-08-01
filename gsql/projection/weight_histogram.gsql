@@ -124,13 +124,20 @@ CREATE OR REPLACE QUERY projection_weight_histogram(
          END,
          @@cc_bands += (band -> 1),
 
-         IF w >= probe_a THEN
+         /* Probes are keyed by VALUE: a fixed probe equal to probe_e (the
+            configured min_weight) would double-count the one row the header
+            says to read. probe_e is authoritative; colliding or duplicate
+            fixed probes are skipped. Bites when min_weight is re-picked to
+            2, 4, 6 or 20 -- the sweep's own candidate values. */
+         IF w >= probe_a AND probe_a != probe_e THEN
              @@cc_surviving += (probe_a -> 1), s.@da += 1, t.@da += 1 END,
-         IF w >= probe_b THEN
+         IF w >= probe_b AND probe_b != probe_e AND probe_b != probe_a THEN
              @@cc_surviving += (probe_b -> 1), s.@db += 1, t.@db += 1 END,
-         IF w >= probe_c THEN
+         IF w >= probe_c AND probe_c != probe_e AND probe_c != probe_a
+                         AND probe_c != probe_b THEN
              @@cc_surviving += (probe_c -> 1), s.@dc += 1, t.@dc += 1 END,
-         IF w >= probe_d THEN
+         IF w >= probe_d AND probe_d != probe_e AND probe_d != probe_a
+                         AND probe_d != probe_b AND probe_d != probe_c THEN
              @@cc_surviving += (probe_d -> 1), s.@dd += 1, t.@dd += 1 END,
          IF w >= probe_e THEN
              @@cc_surviving += (probe_e -> 1), s.@de += 1, t.@de += 1 END;
@@ -167,13 +174,16 @@ CREATE OR REPLACE QUERY projection_weight_histogram(
          END,
          @@mm_bands += (band -> 1),
 
-         IF w >= probe_a THEN
+         /* Same value-keyed dedupe as the Card_Card block above. */
+         IF w >= probe_a AND probe_a != probe_e THEN
              @@mm_surviving += (probe_a -> 1), s.@da += 1, t.@da += 1 END,
-         IF w >= probe_b THEN
+         IF w >= probe_b AND probe_b != probe_e AND probe_b != probe_a THEN
              @@mm_surviving += (probe_b -> 1), s.@db += 1, t.@db += 1 END,
-         IF w >= probe_c THEN
+         IF w >= probe_c AND probe_c != probe_e AND probe_c != probe_a
+                         AND probe_c != probe_b THEN
              @@mm_surviving += (probe_c -> 1), s.@dc += 1, t.@dc += 1 END,
-         IF w >= probe_d THEN
+         IF w >= probe_d AND probe_d != probe_e AND probe_d != probe_a
+                         AND probe_d != probe_b AND probe_d != probe_c THEN
              @@mm_surviving += (probe_d -> 1), s.@dd += 1, t.@dd += 1 END,
          IF w >= probe_e THEN
              @@mm_surviving += (probe_e -> 1), s.@de += 1, t.@de += 1 END;

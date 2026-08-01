@@ -38,9 +38,13 @@ because the corresponding bug was actually present in this repository:
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,36 +299,47 @@ def check_pipeline(catalogue: dict[str, Query]) -> None:
     config = load_raw_config()
     plan = PIPELINE_ADAPTER.validate_python(config["stage1_pipeline"])
 
-    # Build a probe plan that exercises every optional branch too, so a param
-    # typo in a disabled family is still caught.
-    exhaustive = dict(plan)
-    exhaustive["optional"] = {
-        **plan["optional"],
-        "louvain": True,
-        "kcore": True,
-        "card_interval_max": True,
-    }
-    exhaustive["identity"] = {**plan["identity"], "enabled": True}
-
+    # Build probe plans that exercise every optional branch AND both
+    # graph_features sources, so a param typo in a disabled family or in the
+    # mode not currently configured is still caught. TigerGraph silently
+    # ignores unknown parameters, which is the whole reason this check exists;
+    # a branch the config does not select is exactly where such a typo hides.
     probe = Build("b_probe", 1234, "literal:1234", (0,))
-    calls = build_calls(exhaustive, probe)  # type: ignore[arg-type]
-
     problems: list[str] = []
-    for call in calls:
-        query = catalogue.get(call.name)
-        if query is None:
-            problems.append(
-                f"pipeline calls {call.name!r}, which no GSQL file creates"
-            )
-            continue
-        unknown = sorted(set(call.params) - query.parameters)
-        if unknown:
-            problems.append(
-                f"{call.name}: pipeline passes parameters {unknown} that the "
-                f"query does not declare. TigerGraph ignores unknown "
-                f"parameters, so these would silently take their defaults. "
-                f"Declared: {sorted(query.parameters)}"
-            )
+    total_calls = 0
+    for source in ("projection", "bipartite"):
+        exhaustive = dict(plan)
+        exhaustive["graph_features"] = {"source": source}
+        exhaustive["optional"] = {
+            **plan["optional"],
+            "louvain": True,
+            # build_calls never emits kcore in bipartite mode (main() rejects
+            # the combination before a run); forcing it on here still probes
+            # the projection branch.
+            "kcore": True,
+            "card_interval_max": True,
+        }
+        exhaustive["identity"] = {**plan["identity"], "enabled": True}
+
+        calls = build_calls(exhaustive, probe)  # type: ignore[arg-type]
+        total_calls += len(calls)
+
+        for call in calls:
+            query = catalogue.get(call.name)
+            if query is None:
+                problems.append(
+                    f"pipeline ({source} mode) calls {call.name!r}, which no "
+                    "GSQL file creates"
+                )
+                continue
+            unknown = sorted(set(call.params) - query.parameters)
+            if unknown:
+                problems.append(
+                    f"{call.name} ({source} mode): pipeline passes parameters "
+                    f"{unknown} that the query does not declare. TigerGraph "
+                    f"ignores unknown parameters, so these would silently take "
+                    f"their defaults. Declared: {sorted(query.parameters)}"
+                )
 
     # EVERY QUERY THE CONFIGURED PLAN CALLS MUST BE INSTALLED BY THE COMMAND THE
     # RUNBOOK TELLS PEOPLE TO USE. Two real bugs of this shape:
@@ -404,8 +419,9 @@ def check_pipeline(catalogue: dict[str, Query]) -> None:
     if problems:
         raise Failure("\n".join(problems))
     print(
-        f"  pipeline: {len(calls)} calls (all optional families forced on), "
-        "every query and parameter name resolves"
+        f"  pipeline: {total_calls} calls across both graph_features sources "
+        "(all optional families forced on), every query and parameter name "
+        "resolves"
     )
 
 
@@ -736,6 +752,350 @@ def check_tuning_provenance() -> None:
     )
 
 
+def check_resume_guards() -> None:
+    """--from-index checks the plan it resumes into and keeps the old evidence.
+
+    Both halves guard failures that are invisible in a run which succeeds.
+    Batches partition cards by ``getvid % num_of_source_batches``, so the
+    recovery the projection comment recommends -- raise the batch count after a
+    sync batch times out, then resume -- leaves cards covered by neither the
+    committed batches nor the resumed ones, producing no Card_Card pairs with
+    no gate that notices. And ``write_manifest`` rewrites the whole file, so
+    the first post-resume call used to erase every pre-crash gate record, on
+    exactly the runs the A/B acceptance needs to read.
+
+    The third case is §0f's pair of bipartite tuning inputs: the attachment
+    share is DERIVED and appears in no query output, so the manifest has to
+    carry it or the commit that picks structure.min_txn_count recomputes it by
+    hand.
+    """
+    from common.config import load_raw_config
+    from tfgnn.tigergraph.pipeline import (
+        PIPELINE_ADAPTER,
+        resume_from_manifest,
+        build_calls,
+        check_plan_alignment,
+        check_projection_partition,
+        tuning_observations,
+    )
+
+    problems: list[str] = []
+    config = load_raw_config()
+    plan = PIPELINE_ADAPTER.validate_python(config["stage1_pipeline"])
+
+    # The configured default is bipartite, which emits no projection batches at
+    # all; the batch plan this check is about only exists in projection mode.
+    # 16 batches so the "resumed under a different modulus" case has room.
+    probe = dict(plan)
+    probe["graph_features"] = {"source": "projection"}
+    probe["projection"] = {**plan["projection"], "num_of_source_batches": 16}
+    build = Build("b_probe", 1234, "literal:1234", (0,))
+    flat = [(call, build) for call in build_calls(probe, build)]  # type: ignore[arg-type]
+    first = next(
+        index
+        for index, (call, _owner) in enumerate(flat)
+        if call.name == "card_card_with_weights"
+    )
+
+    # What the crashed run's manifest holds: five batches committed under 10.
+    committed: list[dict[str, object]] = [
+        {
+            "index": first + offset,
+            "build_id": "b_probe",
+            "query": "card_card_with_weights",
+            "status": "ok",
+            "params": {"source_batch": offset, "num_of_source_batches": 10},
+            "output": {"card_card_edges_inserted": 4000, "source_batch_count": 10},
+        }
+        for offset in range(5)
+    ]
+
+    # -- 1. resuming PAST a committed batch under a different count is the hole,
+    #       and the refusal has to name both counts or it is not actionable. --
+    try:
+        _ = check_projection_partition(
+            committed, flat, from_index=first + 5, projection_batches=16
+        )
+        problems.append(
+            "check_projection_partition allowed a resume at a batch count of 16 "
+            "over batches committed under 10, which leaves cards in neither "
+            "residue set with no Card_Card pairs"
+        )
+    except SystemExit as refusal:
+        message = str(refusal)
+        if "16" not in message or "10" not in message:
+            problems.append(
+                "the resume refusal names neither the configured nor the "
+                f"recorded batch count, so it cannot be acted on: {message}"
+            )
+        if str(first) not in message:
+            problems.append(
+                "the resume refusal does not name the build's first batch index "
+                f"{first}, which is the only safe place to restart: {message}"
+            )
+
+    # -- 2. resuming AT the build's first batch re-runs the whole projection
+    #       phase under the new count, which is the documented recovery. --
+    try:
+        _ = check_projection_partition(
+            committed, flat, from_index=first, projection_batches=16
+        )
+    except SystemExit as refusal:
+        problems.append(
+            "check_projection_partition refused a resume at the build's FIRST "
+            f"batch, which is the recovery the comments prescribe: {refusal}"
+        )
+
+    # -- 3. an unchanged count resumes anywhere, and a batch that never
+    #       committed constrains nothing. --
+    unchanged = [
+        {
+            **entry,
+            "params": {"source_batch": 0, "num_of_source_batches": 16},
+            "output": {"source_batch_count": 16},
+        }
+        for entry in committed
+    ]
+    crashed = [{**entry, "status": "failed", "output": {}} for entry in committed]
+    for label, records in (("unchanged", unchanged), ("failed", crashed)):
+        try:
+            _ = check_projection_partition(
+                records, flat, from_index=first + 5, projection_batches=16
+            )
+        except SystemExit as refusal:
+            problems.append(
+                f"check_projection_partition refused a resume over {label} "
+                f"batch records: {refusal}"
+            )
+
+    # -- 4. bipartite mode materializes no projection, so a manifest from a
+    #       projection run cannot block a resume in it. --
+    bipartite = dict(plan)
+    bipartite["graph_features"] = {"source": "bipartite"}
+    bipartite_flat = [
+        (call, build) for call in build_calls(bipartite, build)  # type: ignore[arg-type]
+    ]
+    try:
+        _ = check_projection_partition(
+            committed, bipartite_flat, from_index=2, projection_batches=16
+        )
+    except SystemExit as refusal:
+        problems.append(
+            f"check_projection_partition refused a bipartite-mode resume, which "
+            f"runs no card_card_with_weights at all: {refusal}"
+        )
+
+    # -- 4b. the SAME residue hole through reset_build: batches committed
+    #        under one count, resumed under another, past the build's first
+    #        reset call -- un-reset vertices carry the previous build's state
+    #        and no per-batch counter notices. None must SKIP the guard, so
+    #        pre-generalization callers keep their meaning. --
+    reset_committed: list[dict[str, object]] = [
+        {
+            "index": offset,
+            "build_id": "b_probe",
+            "query": "reset_build",
+            "status": "ok",
+            "params": {"source_batch": offset, "num_of_source_batches": 10},
+            "output": {"cards_reset": 5, "source_batch_count": 10},
+        }
+        for offset in range(5)
+    ]
+    try:
+        _ = check_projection_partition(
+            reset_committed,
+            flat,
+            from_index=5,
+            projection_batches=16,
+            reset_batches=16,
+        )
+        problems.append(
+            "check_projection_partition allowed a resume past reset_build "
+            "batches committed under a different count, which leaves vertices "
+            "in neither residue set carrying the previous build's state"
+        )
+    except SystemExit as refusal:
+        if "reset_build" not in str(refusal):
+            problems.append(
+                f"the reset_build resume refusal does not name the query: "
+                f"{refusal}"
+            )
+    try:
+        _ = check_projection_partition(
+            reset_committed, flat, from_index=5, projection_batches=16
+        )
+    except SystemExit as refusal:
+        problems.append(
+            f"reset_batches=None must skip the reset_build guard: {refusal}"
+        )
+
+    # -- 4c. a changed plan SHAPE re-bases every --from-index; the alignment
+    #        check refuses a carried record that names a different call now,
+    #        and skips records build_calls never emits. --
+    aligned = check_plan_alignment(
+        [
+            {
+                "index": 0,
+                "build_id": "b_probe",
+                "query": flat[0][0].name,
+                "status": "ok",
+            },
+            {"index": 1, "query": "assert_cardinality", "status": "ok"},
+        ],
+        flat,
+        from_index=2,
+    )
+    if aligned.get("plan_alignment_checked") != 1:
+        problems.append(
+            "check_plan_alignment should check exactly the one plan-emitted "
+            f"record and skip assert_cardinality, got {aligned}"
+        )
+    try:
+        _ = check_plan_alignment(
+            [
+                {
+                    "index": 0,
+                    "build_id": "b_probe",
+                    "query": "card_card_with_weights",
+                    "status": "ok",
+                }
+            ],
+            flat,
+            from_index=2,
+        )
+        problems.append(
+            "check_plan_alignment allowed a resume whose recorded index 0 "
+            f"names card_card_with_weights where this plan has {flat[0][0].name}"
+        )
+    except SystemExit as refusal:
+        if "card_card_with_weights" not in str(refusal):
+            problems.append(
+                f"the alignment refusal does not name the mismatch: {refusal}"
+            )
+
+    # -- 5. the pre-crash gate records survive the resume, and records from a
+    #       DIFFERENT load are archived rather than blended into this one's. --
+    with tempfile.TemporaryDirectory() as workspace:
+        manifest = Path(workspace) / "manifest.json"
+        _ = manifest.write_text(
+            json.dumps(
+                {
+                    "graph": "ProbeGraph",
+                    "total_transactions": 999,
+                    "records": [
+                        {
+                            "index": 0,
+                            "query": "assert_cardinality",
+                            "status": "ok",
+                            "gates": [{"key": "cards_MUST_BE_ONE", "passed": True}],
+                        },
+                        {
+                            "index": first + 5,
+                            "query": "card_card_with_weights",
+                            "status": "failed",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Its own progress lines belong in a run, not in this listing.
+        noise = io.StringIO()
+        with contextlib.redirect_stdout(noise):
+            carried, evidence = resume_from_manifest(
+                manifest,
+                flat,
+                from_index=first + 5,
+                projection_batches=16,
+                graphname="ProbeGraph",
+                total_transactions=999,
+            )
+        queries = [entry.get("query") for entry in carried]
+        if queries != ["assert_cardinality"]:
+            problems.append(
+                "the resume carried the wrong records forward: expected the "
+                f"pre-crash assert_cardinality alone, got {queries}"
+            )
+        elif carried[0].get("carried_over") is not True:
+            problems.append(
+                "carried-forward records are not marked, so the manifest cannot "
+                "say which gates ran before the crash"
+            )
+        elif carried[0].get("gates") != [
+            {"key": "cards_MUST_BE_ONE", "passed": True}
+        ]:
+            problems.append("the carried-forward record lost its gate results")
+        if evidence.get("carried_over_records") != 1:
+            problems.append(
+                f"the resume evidence miscounts what it carried: {evidence}"
+            )
+
+        with contextlib.redirect_stdout(noise):
+            other, other_evidence = resume_from_manifest(
+                manifest,
+                flat,
+                from_index=first + 5,
+                projection_batches=16,
+                graphname="ADifferentGraph",
+                total_transactions=999,
+            )
+        if other:
+            problems.append(
+                "the resume merged gate records from a different load into this "
+                "run's manifest, which reads as a passing check for a run that "
+                "never happened"
+            )
+        if "superseded_manifest" not in other_evidence:
+            problems.append(
+                f"a superseded manifest was not archived: {other_evidence}"
+            )
+        if manifest.exists() or not list(Path(workspace).glob("*.superseded-*.json")):
+            problems.append(
+                "the other load's manifest was overwritten instead of archived"
+            )
+
+    # -- 6. §0f's two bipartite tuning inputs, read at the CONFIGURED
+    #       threshold, are what the manifest records. --
+    observed = tuning_observations(
+        "interaction_strength_histogram",
+        {
+            "interaction_max_txn_count": 34,
+            "cards_seen": 1000,
+            "cards_attached_by_threshold": {"2": 927},
+        },
+        min_txn_count=2,
+    )
+    wanted = {"interaction_max_txn_count", "cards_attached_share_at_min_txn_count"}
+    missing = sorted(wanted - set(observed))
+    if missing:
+        problems.append(
+            f"tuning_observations drops {missing}, so the manifest cannot carry "
+            "the inputs §0f's threshold pick has to cite"
+        )
+    elif abs(observed["cards_attached_share_at_min_txn_count"] - 0.927) > 1e-9:
+        problems.append(
+            "the recorded attachment share is not attached/seen: "
+            f"{observed['cards_attached_share_at_min_txn_count']}"
+        )
+    if "cards_attached_share_at_min_txn_count" in tuning_observations(
+        "interaction_strength_histogram",
+        {"cards_seen": 1000, "cards_attached_by_threshold": {"2": 927}},
+        min_txn_count=3,
+    ):
+        problems.append(
+            "tuning_observations recorded a share for min_txn_count=3 off the "
+            "row for a different threshold"
+        )
+
+    if problems:
+        raise Failure("\n".join(problems))
+    print(
+        "  resume: a changed batch count (projection or reset) refuses the "
+        "resume, a re-based plan fails alignment, and pre-crash gate records "
+        "survive it"
+    )
+
+
 def check_identity_advice() -> None:
     """The inert-weight advisory fires, and is quiet when it should be.
 
@@ -814,12 +1174,16 @@ def check_identity_advice() -> None:
     )
 
 
-_MATCH_SURFACE_FILES = (
-    "identity/match_parties.gsql",
-    "identity/measure_pii_degrees.gsql",
-    "identity/stamp_same_as_provenance.gsql",
-    "identity/resolved_entity_stats.gsql",
-    "identity/assert_resolved_entity.gsql",
+#: The five files carrying the match surface, as REGISTRY SCRIPT NAMES. A name
+#: is the stable identifier; the path is derived from it. Listing relpaths here
+#: instead duplicates the layout gsql_paths already owns, and the duplicate is
+#: only discovered when someone moves a file -- see _export_gsql.
+_MATCH_SURFACE_SCRIPTS = (
+    "match_parties",
+    "measure_pii_degrees",
+    "stamp_same_as_provenance",
+    "resolved_entity_stats",
+    "assert_resolved_entity",
 )
 
 _MATCH_SURFACE_EXPECTED = (
@@ -844,8 +1208,8 @@ def check_match_surface() -> None:
     pattern = re.compile(r"@@edge_type_set = \((.*?)\);", re.S)
     problems: list[str] = []
     sets: dict[str, tuple[str, ...]] = {}
-    for name in _MATCH_SURFACE_FILES:
-        text = (ROOT / "gsql" / name).read_text(encoding="utf-8")
+    for name in _MATCH_SURFACE_SCRIPTS:
+        text = gsql_paths.gsql_path(name).read_text(encoding="utf-8")
         found = pattern.search(text)
         if not found:
             problems.append(f"{name}: no @@edge_type_set literal found")
@@ -873,6 +1237,25 @@ def check_match_surface() -> None:
     if problems:
         raise Failure("\n".join(problems))
     print("  match surface: six entries, byte-identical in all five files")
+
+
+#: The query whose branches this check reads. A QUERY NAME, because that is
+#: what the loader calls and what the registry indexes -- the file it lives in
+#: is gsql_paths' business, not this file's.
+_EDGE_EXPORT_QUERY = "export_relation_edges"
+
+
+def _export_gsql() -> Path:
+    """Resolve the edge-export query's file THROUGH THE REGISTRY.
+
+    This used to be the literal ``ROOT / "gsql/export/export_stage2_edges.gsql"``,
+    and it is the reason renaming that file was a two-place edit: the rename
+    updated gsql_paths, and this string had to be found by hand. Every other
+    check in this module already goes through ``gsql_paths``; these two did not,
+    and a hand-maintained copy of someone else's layout only announces itself
+    when the layout moves.
+    """
+    return gsql_paths.gsql_path(gsql_paths.script_for_query(_EDGE_EXPORT_QUERY))
 
 
 def _export_branch(gsql: str, relation: str) -> str | None:
@@ -942,15 +1325,14 @@ def check_stage2_wiring() -> None:
             f"{sorted(set(PAIR_ONLY) - exported)}"
         )
 
-    gsql = (ROOT / "gsql/export/export_graph_edges.gsql").read_text(
-        encoding="utf-8"
-    )
+    export_path = _export_gsql()
+    gsql = export_path.read_text(encoding="utf-8")
     unbranched = sorted(
         name for name in exported if f'relation == "{name}"' not in gsql
     )
     if unbranched:
         problems.append(
-            f"export_graph_edges.gsql has no branch for {unbranched}; the "
+            f"{export_path.name} has no branch for {unbranched}; the "
             "export aborts with unknown-relation at runtime"
         )
 
@@ -1082,12 +1464,12 @@ _INTENTIONALLY_UNCALLED: dict[str, str] = {
         "Card_Card, which is measured degenerate (schema_spec docstring)"
     ),
     "fastrp_merchant": "as fastrp_card",
-    "neighbourhood_aggregates_card": (
+    "neighborhood_aggregates_card": (
         "alternative hand-rolled embedding path, superseded by the R-GCN"
     ),
-    "neighbourhood_aggregates_merchant": "as neighbourhood_aggregates_card",
+    "neighborhood_aggregates_merchant": "as neighborhood_aggregates_card",
     "export_embedding_features": (
-        "exports the fastrp/neighbourhood block, which Stage 2 does not consume"
+        "exports the fastrp/neighborhood block, which Stage 2 does not consume"
     ),
 }
 
@@ -1144,6 +1526,7 @@ def main() -> None:
     check_pipeline(catalogue)
     check_fold_boundaries()
     check_tuning_provenance()
+    check_resume_guards()
     check_identity_advice()
     check_match_surface()
     check_stage2_wiring()

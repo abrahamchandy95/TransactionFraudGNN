@@ -264,6 +264,65 @@ def _has_outdegree_stats(entry: Mapping[str, Any]) -> bool:
     return str(stats or "").strip().upper() == "OUTDEGREE_BY_EDGETYPE"
 
 
+def _installed_query_params(client: Client) -> dict[str, set[str]] | None:
+    """Per installed query, the parameter names its REST endpoint accepts.
+
+    This is the stale-endpoint check's raw material. TigerGraph SILENTLY
+    IGNORES unknown query parameters (systemprompt.md section 0a), so an
+    endpoint installed before a query grew a parameter accepts the call and
+    runs the OLD logic -- for reset_build that is the monolithic
+    single-transaction delete that wedged the engine on 2026-07-31, and for
+    an armed density gate it is an ABORT_* key that never prints and
+    therefore never enforces. Name-presence checking cannot see any of this;
+    only the parameter signature can.
+
+    Returns None when this pyTigerGraph version or instance exposes no
+    parameter metadata -- the caller downgrades to a warning rather than
+    inventing a verdict.
+    """
+    function = getattr(client.conn, "getEndpoints", None)
+    if function is None:
+        return None
+    try:
+        payload = function(dynamic=True)
+    except Exception:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    out: dict[str, set[str]] = {}
+    for key, entry in cast(Mapping[str, Any], payload).items():
+        tail = str(key).rstrip("/").rsplit("/", 1)[-1]
+        if not tail or not isinstance(entry, Mapping):
+            continue
+        parameters = cast(Mapping[str, Any], entry).get("parameters")
+        if not isinstance(parameters, Mapping):
+            continue
+        names = {str(name) for name in cast(Mapping[str, Any], parameters)}
+        previous = out.get(tail)
+        out[tail] = (previous | names) if previous else names
+    return out or None
+
+
+def _plan_call_params() -> dict[str, set[str]]:
+    """Per query, the union of parameter names the configured plan passes.
+
+    Derived from ``pipeline.build_calls`` -- the same source install_gsql's
+    plan_queries uses for names -- so the checked set cannot disagree with
+    what the run will actually send.
+    """
+    from common.config import load_raw_config
+    from tfgnn.tigergraph.pipeline import PIPELINE_ADAPTER, build_calls
+    from tfgnn.tigergraph.plan import Build
+
+    config = load_raw_config()
+    plan = PIPELINE_ADAPTER.validate_python(config["stage1_pipeline"])
+    probe = Build("b_probe", 1, "literal:1", (0,))
+    out: dict[str, set[str]] = {}
+    for call in build_calls(plan, probe):
+        out.setdefault(call.name, set()).update(call.params)
+    return out
+
+
 def _installed_queries(client: Client) -> set[str] | None:
     """Best effort: pyTigerGraph exposes this differently across versions."""
     for method in ("getInstalledQueries", "getEndpoints"):
@@ -414,6 +473,53 @@ def run(*, strict: bool) -> None:
                 f"queries      all {len(required_queries)} queries the "
                 "configured plan calls are installed"
             )
+
+        # Name presence is not enough: TigerGraph silently ignores unknown
+        # query parameters (section 0a), so an endpoint installed before a
+        # query grew a parameter runs the OLD logic with no error anywhere.
+        # For reset_build that old logic is the monolithic single-transaction
+        # delete that wedged the engine on 2026-07-31, and for an armed
+        # density gate it is an ABORT_* key that never prints and therefore
+        # never enforces. A signature mismatch is a PROBLEM, not a warning.
+        endpoint_params = _installed_query_params(client)
+        if endpoint_params is None:
+            warnings.append(
+                "could not read endpoint parameter metadata from this "
+                "pyTigerGraph version; skipping the stale-endpoint signature "
+                "check. A stale endpoint silently ignores parameters it "
+                "predates -- re-run install_gsql if in any doubt."
+            )
+        else:
+            try:
+                plan_params = _plan_call_params()
+            except Exception as error:  # noqa: BLE001 - preflight must not be the thing that fails
+                plan_params = {}
+                warnings.append(
+                    f"could not derive the plan's call parameters ({error!r}); "
+                    "skipping the stale-endpoint signature check"
+                )
+            stale_endpoints: list[str] = []
+            for query, wanted in sorted(plan_params.items()):
+                accepted = endpoint_params.get(query)
+                if accepted is None:
+                    continue  # not installed at all; reported above
+                unknown = sorted(wanted - accepted)
+                if unknown:
+                    stale_endpoints.append(f"{query} ignores {unknown}")
+            if stale_endpoints:
+                problems.append(
+                    "stale installed endpoints -- these queries' endpoints "
+                    "predate parameters the plan passes, and TigerGraph "
+                    "silently drops unknown parameters, so each call would "
+                    "'succeed' running the OLD logic: "
+                    + "; ".join(stale_endpoints)
+                    + ". Run `python -m tfgnn.tigergraph.install_gsql`."
+                )
+            elif plan_params:
+                print(
+                    "signatures   every parameter the plan passes is accepted "
+                    "by its installed endpoint"
+                )
 
     for message in warnings:
         print(f"  ! {message}")

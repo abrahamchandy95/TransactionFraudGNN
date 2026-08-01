@@ -15,7 +15,7 @@ of the four-stage design. Swapping the per-relation conv is a one-line change in
 *** D3d: NO LEARNABLE PER-NODE ID EMBEDDINGS. WHAT THAT ALLOWS. ***
 ======================================================================
 D3d: *"Every node's representation must be a function of its features and
-neighbourhood, so an unseen 2019 card is scored by the same function as a 2016
+neighborhood, so an unseen 2019 card is scored by the same function as a 2016
 one. This rules out architectures that lookup-embed node identity."*
 
 Two things are easy to conflate, and only one is forbidden:
@@ -95,7 +95,7 @@ class RGCN(nn.Module):
     """Two-layer relational GCN producing an embedding per node type.
 
     Two layers, matching the sampler's two hops: a third layer would consume
-    neighbours the sampler never fetched, so the depths must agree. The sampler
+    neighbors the sampler never fetched, so the depths must agree. The sampler
     caps fan-out at 2 hops for a structural reason (one merchant reaches 49% of
     cards), which makes this a property of the dataset rather than a
     hyperparameter.

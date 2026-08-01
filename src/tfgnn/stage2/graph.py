@@ -8,13 +8,13 @@ seed time ``t`` may pass messages only over edges with ``event_seq < t``. The
 schema_spec module asserts that rule is applied; this module is what makes it
 CHEAP, and cheap is what makes it get applied.
 
-The naive implementation samples a node's neighbours and then masks the ones
+The naive implementation samples a node's neighbors and then masks the ones
 that are too new. On this dataset that is the wrong way round: the hub merchant
 has ~1 million incident edges, so masking means materialising a million-element
 boolean per hub node per batch, and the caps in fanout.py exist precisely to
 stop us touching a million edges at all.
 
-So the neighbour list of every node is stored SORTED BY TIME. Then "the edges
+So the neighbor list of every node is stored SORTED BY TIME. Then "the edges
 strictly before t" is a prefix of that list, its length found by one
 ``searchsorted``:
 
@@ -24,13 +24,13 @@ strictly before t" is a prefix of that list, its length found by one
 
 and sampling draws from ``[start, admissible_end)``. Nothing after the cutoff is
 ever read, let alone masked. The filter costs a binary search per seed instead
-of a scan per neighbour, and it is impossible to forget: there is no code path
+of a scan per neighbor, and it is impossible to forget: there is no code path
 that returns the unfiltered list.
 
 ======================================================================
 THE PREFIX PROPERTY IS THE INVARIANT. GUARD IT.
 ======================================================================
-Everything above is valid only while each node's neighbour segment is sorted
+Everything above is valid only while each node's neighbor segment is sorted
 ascending by time. ``validate()`` checks it, and the loader sorts by
 ``(src, time)`` to establish it. If a future edit appends edges in place, or
 sorts by ``(src, dst)`` for a dedupe, the prefix property breaks and the filter
@@ -75,10 +75,10 @@ class GraphError(RuntimeError):
 
 @dataclass(slots=True)
 class TimedCSR:
-    """One relation, as CSR with each neighbour segment sorted by time.
+    """One relation, as CSR with each neighbor segment sorted by time.
 
     ``indptr`` is [num_src + 1]; ``dst`` and ``time`` are [num_edges], both
-    ordered so that ``dst[indptr[i]:indptr[i+1]]`` are node i's neighbours in
+    ordered so that ``dst[indptr[i]:indptr[i+1]]`` are node i's neighbors in
     ascending time order.
     """
 
@@ -105,7 +105,7 @@ class TimedCSR:
         )
 
     def admissible_end(self, nodes: Tensor, cutoff: Tensor) -> Tensor:
-        """Per node, the end of the prefix of neighbours strictly before cutoff.
+        """Per node, the end of the prefix of neighbors strictly before cutoff.
 
         ``nodes`` and ``cutoff`` are aligned [N] tensors: seed i carries its OWN
         time, which is what makes this per-seed temporal sampling rather than one
@@ -198,7 +198,7 @@ class TimedCSR:
                 segment = self.time[lo:hi]
                 if bool((segment[1:] < segment[:-1]).any()):
                     raise GraphError(
-                        f"{self.triple}: source node {i}'s neighbour segment is "
+                        f"{self.triple}: source node {i}'s neighbor segment is "
                         "not sorted ascending by time. The time filter reads a "
                         "PREFIX of each segment, so an unsorted segment makes it "
                         "admit future edges silently. Re-sort the export by "

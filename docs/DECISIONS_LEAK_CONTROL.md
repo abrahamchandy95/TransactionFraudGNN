@@ -24,7 +24,7 @@ The real hazard under that phrasing is **model-selection coupling**: hyperparame
 
 Exclusion makes leak-free features *impossible*, not merely awkward. A test transaction's card-level degree requires an edge from that transaction to a Card that also appears in training. If the transaction is absent during feature fitting, the feature can only be attached later by re-running a query over a graph that now contains it, which refits on evaluation data, or by an external join whose correctness nothing in the graph can check.
 
-Second, decisive: the Stage 4 temporal sampler needs val/test transactions **present as seeds** while sampling only earlier neighbours. Temporal samplers build the k-hop subgraph around a seed and timestamp, admitting only elements at or before that timestamp <cite index="61-1">so the subgraph contains no future information</cite>. A seed that is not in the graph cannot be sampled around. Exclusion makes Stage 4 unimplementable.
+Second, decisive: the Stage 4 temporal sampler needs val/test transactions **present as seeds** while sampling only earlier neighbors. Temporal samplers build the k-hop subgraph around a seed and timestamp, admitting only elements at or before that timestamp <cite index="61-1">so the subgraph contains no future information</cite>. A seed that is not in the graph cannot be sampled around. Exclusion makes Stage 4 unimplementable.
 
 **What is lost:** fresh-instance residency was the *enforcement mechanism*. It made leakage structurally impossible for the projection queries by making the offending rows unreachable. Removing it converts a structural guarantee into a discipline problem. D2 and D3 replace it.
 
@@ -68,7 +68,7 @@ Temporal sampling admits elements at or before the seed timestamp. For a seed tr
 
 ### 3c. Target edges are message-passing edges by default in both major frameworks
 
-For the Option A link-prediction arm this is the single highest-risk item. In PyG and DGL, <cite index="35-1">the edges being predicted remain present as message-passing edges during training</cite>, which produces overfitting and distribution shift at training time and, at test time, <cite index="35-1">implicit leakage through neighbourhood aggregation</cite>.
+For the Option A link-prediction arm this is the single highest-risk item. In PyG and DGL, <cite index="35-1">the edges being predicted remain present as message-passing edges during training</cite>, which produces overfitting and distribution shift at training time and, at test time, <cite index="35-1">implicit leakage through neighborhood aggregation</cite>.
 
 The SpotTarget prescription: exclude all target edges at test time; at training time exclude at least those incident to a low-degree node <cite index="36-1">since excluding all training targets degrades performance substantially</cite>.
 
@@ -82,7 +82,7 @@ The critique is current and specific to fraud under temporal shift. Transductive
 
 The widely-cited AWS reference implementation in this space is explicit that <cite index="64-1">its R-GCN is trained and tested transductively, with a learned embedding for each featureless node such as IP address</cite>. Two problems if we copy that: a learnable per-node ID embedding is a lookup table, so a test-period card absent from training has no embedding at all, and the model is free to memorise node identity.
 
-**Decision:** the target setting is **inductive**. No learnable per-node ID embeddings. Every node's representation must be a function of its features and neighbourhood, so an unseen 2019 card is scored by the same function as a 2016 one. Record this in §4 of `DECISIONS_DRAFT` as a model constraint, because it eliminates some architectures outright.
+**Decision:** the target setting is **inductive**. No learnable per-node ID embeddings. Every node's representation must be a function of its features and neighborhood, so an unseen 2019 card is scored by the same function as a 2016 one. Record this in §4 of `DECISIONS_DRAFT` as a model constraint, because it eliminates some architectures outright.
 
 **Decision:** a training-fold export contains only topology below that fold's cutoff, so it is inductive by construction. Val/test exports contain topology up to the preceding boundary and the scored rows as seeds only. Residency in the database is fine; the *export* is where inductivity is reconstructed.
 
@@ -121,7 +121,7 @@ Story 4e currently says "link prediction, NVIDIA-style" and stops there. Add:
 Applies whichever temporal model Open item A resolves to, and is a hard requirement on the Story 6b feasibility spike.
 
 - **Memory must be updated from prior batches only.** Updating memory with an interaction before predicting that interaction <cite index="46-1">causes information leakage, so the update uses messages from previous batches held in a raw message store</cite>. If tg-gnn's temporal example does not implement this, Story 6b fails and the model choice changes.
-- **Reset memory and the neighbour loader at epoch start**, or state carries across epochs. <cite index="44-1">TGB's implementation resets both specifically to prevent temporal leakage.</cite>
+- **Reset memory and the neighbor loader at epoch start**, or state carries across epochs. <cite index="44-1">TGB's implementation resets both specifically to prevent temporal leakage.</cite>
 - **Discard post-t memory updates at evaluation time.**
 - **Batch size is a leakage-adjacent parameter.** Within a batch, all events see only prior-batch memory, so large batches coarsen temporal resolution below what the sampler advertises. Conservative rather than leaky, but it means a fraud burst inside one batch is invisible to itself. Report the batch size next to the metric.
 

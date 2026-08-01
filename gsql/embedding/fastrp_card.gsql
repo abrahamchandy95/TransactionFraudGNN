@@ -170,7 +170,7 @@ CREATE OR REPLACE QUERY fastrp_card(
 
   /* ---- propagation hops ----
      Dividing by the TARGET degree is the D^-1 term: it averages over
-     neighbours instead of summing, so magnitudes stay bounded over three
+     neighbors instead of summing, so magnitudes stay bounded over three
      hops on a dense projection instead of exploding. */
   FOREACH it IN RANGE[0, 2] DO
       FLOAT w = @@weights.get(it);

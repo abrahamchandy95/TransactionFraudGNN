@@ -229,11 +229,35 @@ def export_vertex_maps(
 def export_graph(
     directory: Path,
     build_id: str,
+    cutoff_event_seq: int = 0,
     relations: tuple[str, ...] = _FORWARD,
     overwrite: bool = False,
 ) -> Path:
     """Export every needed relation plus the vertex maps."""
     directory.mkdir(parents=True, exist_ok=True)
+    # A cached parquet is only reusable if it was exported for the SAME build
+    # OF THE SAME LOAD: export_relation skips any existing file without
+    # reading it, and the build NAME is a fixed config string ('b_test' on
+    # every standard run), so a name-only check passes straight across a data
+    # regeneration and trains on the previous load's edges. The cutoff is
+    # data-derived -- it moves whenever the load does -- so name + cutoff
+    # together are the cache identity. Refuse rather than silently train.
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_file() and not overwrite:
+        cached = cast(dict[str, Any], json.loads(manifest_path.read_text()))
+        cached_build = str(cached.get("build_id", ""))
+        cached_cutoff = int(cached.get("cutoff_event_seq", 0))
+        if cached_build != build_id or cached_cutoff != cutoff_event_seq:
+            raise LoadError(
+                f"graph dir {directory} holds an export for build "
+                f"'{cached_build}' at cutoff {cached_cutoff:,}, but this run "
+                f"wants '{build_id}' at cutoff {cutoff_event_seq:,}. A "
+                "matching name with a different cutoff means the DATA was "
+                "regenerated since the cache was written. Re-run with "
+                "--overwrite-export or point --graph-dir at a fresh "
+                "directory; reusing the cache would train on a different "
+                "load's edges."
+            )
     settings = Settings()
     client = Client(settings)
     print(f"  exporting Stage 2 graph to {directory}")
@@ -247,7 +271,11 @@ def export_graph(
     export_vertex_maps(
         client, directory, timeout_s=settings.query_timeout_s, overwrite=overwrite
     )
-    manifest = {"build_id": build_id, "relations": list(relations)}
+    manifest = {
+        "build_id": build_id,
+        "cutoff_event_seq": cutoff_event_seq,
+        "relations": list(relations),
+    }
     (directory / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )

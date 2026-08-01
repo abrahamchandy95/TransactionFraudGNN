@@ -1,0 +1,198 @@
+/*
+======================================================================
+pagerank_bipartite — weighted PageRank over Has_Interaction_With_Merchant.
+======================================================================
+Writes Card.pagerank, Merchant.pagerank and build_id on both. Nothing
+else. ONE query replaces the pagerank_card + pagerank_merchant pair:
+on a bipartite graph the mass alternates Card -> Merchant -> Card, so
+both families' scores fall out of a single fixed point and running two
+copies would just compute the same walk twice.
+
+======================================================================
+WHY THIS RUNS ON THE INTERACTION EDGE AND NOT ON A PROJECTION
+======================================================================
+The materialized projections cost sum-over-merchants of degree squared
+to build. On the regenerated load one merchant reaches ~51% of all
+cards, which puts the pairing loop in the billions of candidate pairs;
+batching bounds accumulators, not hubs, and the degree cap was the only
+lever left — a feasibility workaround that changes the graph (config
+projection block: "set from measurements, not from meaning").
+
+PageRank does not have that cost. Each iteration is one pass over the
+interaction edges, which scale linearly with transactions. And the walk
+itself is the projection walk: a two-step random walk on the bipartite
+graph IS a one-step walk on the co-occurrence projection with 1/deg(m)
+hub normalization (Zhou et al., PRE 2007). The raw projection weights
+measured coincidence (weight_histogram header); the normalized walk is
+the version of that signal worth keeping.
+
+NO HUB CAP, DELIBERATELY. max_merchant_degree existed to bound the
+pairing loop, which this query does not run. PageRank's own mass
+splitting handles the hub: a merchant reaching half the cards passes
+~1/its-degree of its score along each edge, so it contributes breadth,
+not domination. Skipping it would hide the single most informative
+merchant in the graph and reintroduce the systematic-zero population
+the wcc_card header warned about (a card whose merchants are all hubs).
+
+======================================================================
+CONVENTIONS KEPT FROM pagerank_card, ALL DELIBERATE
+======================================================================
+1. SCORES ARE NOT NORMALISED TO SUM TO 1. Magnitude tracks component
+   size, per the kit's definition. Note the per-type consequence: 1,327
+   merchants absorb the mass of ~97k cards, so merchant scores sit on a
+   different scale than card scores. Irrelevant downstream — the
+   entity_scale rank+bin is fitted within type — but state it in any
+   write-up before someone compares the two columns.
+2. UNSEEN AND ISOLATED VERTICES GET NO SCORE. Only Active vertices are
+   written; the rest keep -1 and export as NaN. "Isolated" here means
+   no interaction edge with txn_count >= min_txn_count.
+3. BOTH POPULATIONS ARE COUNTABLE. The weighted-degree pass does not
+   overwrite the Seen sets, so seen-but-isolated is a real counter, not
+   the structurally-dead ELSE the old pagerank_card header documents.
+4. READ iterations_run AGAINST iteration_limit. Equality means it did
+   not converge and the scores are whatever the last iteration produced,
+   which is not comparable across builds.
+
+min_txn_count MUST EQUAL the value passed to wcc_bipartite and
+louvain_bipartite (structure.min_txn_count in config). Different edge
+sets mean pagerank and c_size describe different graphs and no reader
+can tell. Set it from interaction_strength_histogram's surviving-edges
+and attachment columns, recorded with date.
+
+e.build_id == build_id is belt and braces on top of the cutoff:
+Has_Interaction_With_Merchant is already cutoff-correct (it is THE
+CUTOFF GUARD, schema.gsql), so this catches a leftover edge from a
+build that reset_build did not clear.
+
+======================================================================
+V1 CANNOT TAKE A VERTEX-SET VARIABLE AS A TRAVERSAL TARGET
+======================================================================
+SYNTAX V1 because the convergence delta needs the prime operator
+(s.@sum_score'). In V1 the right-hand side of an edge pattern must be a
+vertex TYPE, so each iteration is TWO traversal statements — active
+cards -> Merchant:t, active merchants -> Card:t — with Active
+membership restated as the WHERE predicate (t.seen == TRUE AND
+t.@sum_total_wt > 0), exactly the discipline the pagerank_card header
+documents. A qualifying edge qualifies from both ends, so Active is
+closed under the traversal and no mass leaks out of it.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY pagerank_bipartite(
+    STRING build_id,
+    INT    min_txn_count = 1,
+    FLOAT  max_change = 0.001,
+    INT    maximum_iteration = 25,
+    FLOAT  damping = 0.85,
+    BOOL   print_results = FALSE,
+    INT    top_k = 100
+) SYNTAX V1 {
+
+  TYPEDEF TUPLE<VERTEX Vertex_ID, FLOAT score> Vertex_Score;
+  HeapAccum<Vertex_Score>(top_k, score DESC) @@top_card_scores;
+  HeapAccum<Vertex_Score>(top_k, score DESC) @@top_merchant_scores;
+
+  MaxAccum<FLOAT> @@max_diff = 9999;
+  SumAccum<FLOAT> @sum_recvd_score = 0;
+  SumAccum<FLOAT> @sum_score = 1;
+  SumAccum<FLOAT> @sum_total_wt = 0;
+
+  SumAccum<INT> @@cards_scored, @@merchants_scored;
+  SumAccum<INT> @@cards_isolated, @@merchants_isolated;
+  SumAccum<INT> @@cards_unseen, @@merchants_unseen;
+  SumAccum<INT> @@iterations;
+
+  SeenC = SELECT c FROM Card:c     WHERE c.seen == TRUE;
+  SeenM = SELECT m FROM Merchant:m WHERE m.seen == TRUE;
+
+  /* weighted degree for BOTH sides in one pass: every interaction edge
+     has one Card end and one Merchant end, so traversing from cards
+     visits each edge exactly once — no getvid dedupe needed. Seen sets
+     are not overwritten, so both populations stay countable. */
+  wt = SELECT s FROM SeenC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
+       WHERE t.seen == TRUE
+         AND e.build_id == build_id
+         AND e.txn_count >= min_txn_count
+       ACCUM s.@sum_total_wt += e.txn_count,
+             t.@sum_total_wt += e.txn_count;
+
+  ActiveC = SELECT c FROM SeenC:c WHERE c.@sum_total_wt > 0;
+  ActiveM = SELECT m FROM SeenM:m WHERE m.@sum_total_wt > 0;
+
+  skc = SELECT c FROM SeenC:c WHERE c.@sum_total_wt == 0
+        POST-ACCUM @@cards_isolated += 1;
+  skm = SELECT m FROM SeenM:m WHERE m.@sum_total_wt == 0
+        POST-ACCUM @@merchants_isolated += 1;
+
+  unc = SELECT c FROM Card:c WHERE c.seen == FALSE
+        POST-ACCUM @@cards_unseen += 1;
+  unm = SELECT m FROM Merchant:m WHERE m.seen == FALSE
+        POST-ACCUM @@merchants_unseen += 1;
+
+  Active = ActiveC UNION ActiveM;
+
+  WHILE @@max_diff > max_change LIMIT maximum_iteration DO
+      @@max_diff = 0;
+      @@iterations += 1;
+
+      /* push phase, both directions. `ActiveM:t` would be V2; the WHERE
+         predicate is the definition of Active, so mass cannot leak. */
+      pc = SELECT s FROM ActiveC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
+           WHERE t.seen == TRUE AND t.@sum_total_wt > 0
+             AND e.build_id == build_id
+             AND e.txn_count >= min_txn_count
+           ACCUM t.@sum_recvd_score += s.@sum_score * e.txn_count / s.@sum_total_wt;
+
+      pm = SELECT s FROM ActiveM:s -(Has_Interaction_With_Merchant:e)- Card:t
+           WHERE t.seen == TRUE AND t.@sum_total_wt > 0
+             AND e.build_id == build_id
+             AND e.txn_count >= min_txn_count
+           ACCUM t.@sum_recvd_score += s.@sum_score * e.txn_count / s.@sum_total_wt;
+
+      /* apply phase, after ALL mass has moved. One statement over the
+         union so the convergence delta covers both families. */
+      up = SELECT s FROM Active:s
+           POST-ACCUM
+             s.@sum_score = (1.0 - damping) + damping * s.@sum_recvd_score,
+             s.@sum_recvd_score = 0,
+             @@max_diff += abs(s.@sum_score - s.@sum_score');
+  END;
+
+  wc = SELECT s FROM ActiveC:s
+       POST-ACCUM
+         s.build_id = build_id,
+         s.pagerank = s.@sum_score,
+         @@cards_scored += 1,
+         IF print_results THEN
+             @@top_card_scores += Vertex_Score(s, s.@sum_score)
+         END;
+
+  wm = SELECT s FROM ActiveM:s
+       POST-ACCUM
+         s.build_id = build_id,
+         s.pagerank = s.@sum_score,
+         @@merchants_scored += 1,
+         IF print_results THEN
+             @@top_merchant_scores += Vertex_Score(s, s.@sum_score)
+         END;
+
+  PRINT @@cards_scored       AS cards_scored,
+        @@merchants_scored   AS merchants_scored,
+        @@cards_isolated     AS cards_seen_but_isolated_left_at_sentinel,
+        @@merchants_isolated AS merchants_seen_but_isolated_left_at_sentinel,
+        @@cards_unseen       AS cards_unseen_excluded,
+        @@merchants_unseen   AS merchants_unseen_excluded,
+        @@iterations         AS iterations_run,
+        maximum_iteration    AS iteration_limit,
+        @@max_diff           AS final_max_change,
+        min_txn_count        AS min_txn_count_used,
+        damping              AS damping_used,
+        build_id             AS build_id;
+
+  IF print_results THEN
+      PRINT @@top_card_scores;
+      PRINT @@top_merchant_scores;
+  END;
+}

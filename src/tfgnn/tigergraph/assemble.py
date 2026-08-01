@@ -328,20 +328,29 @@ def load_dimensions(build: BuildExport, entity_rank_bins: int = 0) -> Dimensions
     pair = _key_as_string(pair, "card_number")
     pair = _key_as_string(pair, "merchant_id")
 
-    # entity_family separates two populations that share a key space.
+    # entity_family separates the populations that share a key space.
+    # "bipartite" components (wcc_bipartite) genuinely contain both types, so
+    # the same community row serves as the card-side AND merchant-side
+    # dimension, reached through either endpoint's c_id. For most rows
+    # ccom_* and mcom_* then carry the same numbers -- correlated on purpose,
+    # not duplicated by accident; the trainer's constant/importance handling
+    # is the consumer that copes.
     family = community["entity_family"].astype("string")
-    card_community = community.loc[family == "card"].drop(
+    card_community = community.loc[family.isin(["card", "bipartite"])].drop(
         columns=["entity_family", "build_id"]
     )
-    merchant_community = community.loc[family == "merchant"].drop(
+    merchant_community = community.loc[family.isin(["merchant", "bipartite"])].drop(
         columns=["entity_family", "build_id"]
     )
+    # "MIXED" is the projection-era stop-the-world label. community_stats no
+    # longer emits it (both-sides communities are "bipartite" now), so any
+    # occurrence means a stale export from before the bipartite rewrite.
     mixed = int((family == "MIXED").sum())
     if mixed:
         raise RuntimeError(
-            f"{mixed} communities are MIXED. community_stats' own gate already "
-            "failed: c_id is not a safe grouping key and every community "
-            "feature mixes two populations."
+            f"{mixed} communities are MIXED, a label community_stats no longer "
+            "writes. This export predates the bipartite feature path; re-run "
+            "the feature pipeline before assembling."
         )
 
     # Drop the join keys the model must never see, and the per-table build_id
@@ -425,7 +434,7 @@ def inductive_reach(matrix_root: Path) -> dict[str, object]:
 
     DECISIONS_LEAK_CONTROL D3d fixes the target setting as INDUCTIVE: "No
     learnable per-node ID embeddings. Every node's representation must be a
-    function of its features and neighbourhood, so an unseen 2019 card is
+    function of its features and neighborhood, so an unseen 2019 card is
     scored by the same function as a 2016 one."
 
     The code satisfies that. The DATA has never tested it: measured on the

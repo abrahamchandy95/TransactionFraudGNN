@@ -1,4 +1,4 @@
-"""Per-relation, per-hop neighbour caps for the Stage 2 sampler.
+"""Per-relation, per-hop neighbor caps for the Stage 2 sampler.
 
 Same shape as MulePatternLearner's ``NeighborFanout``: a small typed validated
 parameter object, one source of truth, with the backend-specific spelling
@@ -95,7 +95,15 @@ _DEFAULTS: dict[str, tuple[int, int]] = {
     "Transaction_To_Merchant": (1, 1),
     # HUB DIRECTION: a hub merchant has ~1M transactions.
     "Merchant_Received_Transaction": (8, 4),
-    # ---- deduplicated pair relation (undirected: both directions capped) ----
+    # ---- deduplicated pair relation ----
+    # This single name-keyed entry applies to BOTH orientations of the
+    # undirected edge -- an undirected relation has no reverse_name to key an
+    # asymmetric cap on. The Card -> Merchant orientation is naturally narrow
+    # (~25 distinct merchants per card); the Merchant -> Card orientation is a
+    # HUB (the hub merchant has 7,448 distinct interacting cards), so it is
+    # overridden per TRIPLE in _TRIPLE_DEFAULTS below, exactly as tight as the
+    # other Merchant -> directions. This value therefore governs only the
+    # card-side orientation.
     "Has_Interaction_With_Merchant": (20, 10),
     # ---- ownership / category: narrow by construction ----
     # A party holds ~1.8 cards; a card belongs to exactly one party.
@@ -118,6 +126,15 @@ _DEFAULTS: dict[str, tuple[int, int]] = {
     "Party_Shares_IP": (10, 5),
 }
 
+#: Per-TRIPLE overrides for orientations a name-keyed entry cannot express.
+#: The only current case: the undirected pair relation's hub orientation.
+#: (8, 4) matches every other ``Merchant ->`` direction; the measured basis is
+#: the same hub (7,448 distinct interacting cards on the archived b_test, and
+#: worse after regeneration).
+_TRIPLE_DEFAULTS: dict[EdgeTriple, tuple[int, int]] = {
+    ("Merchant", "Has_Interaction_With_Merchant", "Card"): (8, 4),
+}
+
 #: Directions where the DESTINATION side is a measured hub. Raising a cap on
 #: any of these is the fastest way to turn a batch into the whole graph, so
 #: ``validate`` treats them specially.
@@ -126,6 +143,17 @@ HUB_DIRECTIONS: frozenset[str] = frozenset(
         "Merchant_Transaction_From_Card",
         "Merchant_Received_Transaction",
         "Merchant_Assigned",
+    }
+)
+
+#: Hub orientations that share a name with a non-hub orientation and can only
+#: be identified by the full triple. ``validate`` checks these against the
+#: EFFECTIVE cap (per_triple override, else the name-keyed entry) -- which is
+#: exactly the check that was missing while this orientation rode the shared
+#: (20, 10) unguarded.
+HUB_TRIPLES: frozenset[EdgeTriple] = frozenset(
+    {
+        ("Merchant", "Has_Interaction_With_Merchant", "Card"),
     }
 )
 
@@ -138,7 +166,7 @@ HUB_WARN_ABOVE = 16
 
 @dataclass(frozen=True, slots=True)
 class NeighborFanout:
-    """Per-triple, per-hop neighbour counts.
+    """Per-triple, per-hop neighbor counts.
 
     ``per_relation`` maps a RELATION NAME to ``(hop1, hop2)``. Keying on the
     name rather than the full triple keeps the literal readable; ``as_pyg()``
@@ -152,6 +180,11 @@ class NeighborFanout:
 
     per_relation: dict[str, tuple[int, int]] = field(
         default_factory=lambda: dict(_DEFAULTS)
+    )
+    # Overrides keyed by FULL TRIPLE, for orientations the name cannot
+    # distinguish (an undirected relation's two directions share one name).
+    per_triple: dict[EdgeTriple, tuple[int, int]] = field(
+        default_factory=lambda: dict(_TRIPLE_DEFAULTS)
     )
     hops: int = 2
     strict: bool = True
@@ -184,7 +217,21 @@ class NeighborFanout:
                 "the graph -- see the module docstring."
             )
 
-        for name, counts in sorted(self.per_relation.items()):
+        _, triples = pyg_metadata()
+        unknown_triples = sorted(
+            str(t) for t in set(self.per_triple) - set(triples)
+        )
+        if unknown_triples:
+            raise FanoutError(
+                f"per_triple fanout given for triples that are not in the "
+                f"message-passing metadata: {unknown_triples}"
+            )
+
+        shaped: list[tuple[str, tuple[int, int]]] = [
+            *sorted(self.per_relation.items()),
+            *sorted((str(t), c) for t, c in self.per_triple.items()),
+        ]
+        for name, counts in shaped:
             if len(counts) != self.hops:
                 raise FanoutError(
                     f"{name}: expected {self.hops} hop counts, got {len(counts)}"
@@ -201,6 +248,8 @@ class NeighborFanout:
                     f"{counts[0]}. Increasing fanout with depth multiplies the "
                     "batch instead of bounding it."
                 )
+
+        for name, counts in sorted(self.per_relation.items()):
             if self.strict and name in HUB_DIRECTIONS and counts[0] > HUB_WARN_ABOVE:
                 raise FanoutError(
                     f"{name} hop-1 fanout is {counts[0]}, above "
@@ -209,12 +258,33 @@ class NeighborFanout:
                     "grows with it. Pass strict=False if this is deliberate."
                 )
 
+        # Hub orientations that share a NAME with a non-hub orientation are
+        # checked on their EFFECTIVE cap: the per-triple override if present,
+        # else the shared name-keyed entry. Without this, the hub orientation
+        # of an undirected relation rides whatever the narrow side was given.
+        for triple in sorted(HUB_TRIPLES):
+            effective = self.per_triple.get(
+                triple, self.per_relation.get(triple[1], (0, 0))
+            )
+            if self.strict and effective[0] > HUB_WARN_ABOVE:
+                raise FanoutError(
+                    f"{triple} hop-1 fanout is {effective[0]}, above "
+                    f"{HUB_WARN_ABOVE}. This orientation points AT a measured "
+                    "hub and shares its relation name with the narrow "
+                    "orientation, so cap it via per_triple. Pass strict=False "
+                    "if this is deliberate."
+                )
+
     def as_pyg(self) -> dict[EdgeTriple, list[int]]:
-        """The ``num_neighbors`` mapping PyG's loaders and samplers expect."""
+        """The ``num_neighbors`` mapping PyG's loaders and samplers expect.
+
+        Per-triple overrides win over the name-keyed entry, which is what lets
+        an undirected relation's two orientations carry asymmetric caps.
+        """
         _, triples = pyg_metadata()
         out: dict[EdgeTriple, list[int]] = {}
         for triple in triples:
-            counts = self.per_relation[triple[1]]
+            counts = self.per_triple.get(triple, self.per_relation[triple[1]])
             out[triple] = list(counts)
         return out
 
@@ -226,11 +296,17 @@ class NeighborFanout:
         pessimistic bound must fit in memory -- if it does not, the run is one
         unlucky batch away from an out-of-memory kill, and finding that out at
         setup is much cheaper than finding it out 20 minutes in.
+
+        Sums over TRIPLES (via as_pyg), not over name-keyed entries: a
+        name-keyed sum counted an undirected relation once when it expands in
+        both orientations, which made the bound optimistic -- the wrong
+        direction for a bound to be wrong in.
         """
+        caps = self.as_pyg()
         total = seeds
         frontier = seeds
         for hop in range(self.hops):
-            per_seed = sum(counts[hop] for counts in self.per_relation.values())
+            per_seed = sum(counts[hop] for counts in caps.values())
             frontier = frontier * per_seed
             total += frontier
         return total
@@ -244,6 +320,13 @@ def describe(fanout: NeighborFanout, seeds: int = 1024) -> str:
     for name, counts in sorted(fanout.per_relation.items()):
         hub = "  <-- HUB DIRECTION" if name in HUB_DIRECTIONS else ""
         lines.append(f"  {name:<32s} hop1={counts[0]:>3d} hop2={counts[1]:>3d}{hub}")
+    for triple, counts in sorted(fanout.per_triple.items()):
+        hub = "  <-- HUB DIRECTION" if triple in HUB_TRIPLES else ""
+        label = f"{triple[0]}->{triple[1]}->{triple[2]}"
+        lines.append(
+            f"  {label:<32s} hop1={counts[0]:>3d} hop2={counts[1]:>3d}"
+            f"{hub}  (per-triple override)"
+        )
     lines.append(
         f"  worst-case nodes for {seeds:,} seeds: "
         f"{fanout.worst_case_nodes(seeds):,} (pessimistic bound)"

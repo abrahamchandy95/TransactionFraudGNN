@@ -33,7 +33,7 @@ within-fold coarsening documented below).
 HOW cuGraph AND THE TEMPORAL GUARANTEE ARE RECONCILED
 ======================================================================
 cuGraph's ``uniform_neighbor_sample`` has no per-seed time constraint. It draws
-k neighbours uniformly and cannot express "only edges before THIS seed's
+k neighbors uniformly and cannot express "only edges before THIS seed's
 event_seq". That constraint is the correctness basis of this arm, so a naive
 cuGraph port would violate D3a/D3c silently — with an excellent loss curve.
 
@@ -221,7 +221,7 @@ def build_fold_graph(
     if src_cat.numel() == 0:
         raise CuGraphError(
             f"fold cutoff {cutoff} admitted ZERO edges. Every seed would have an "
-            "empty neighbourhood and the loss would be uninformative."
+            "empty neighborhood and the loss would be uninformative."
         )
 
     frame = cudf.DataFrame(

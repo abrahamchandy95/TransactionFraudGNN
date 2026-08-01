@@ -1,0 +1,235 @@
+/*
+======================================================================
+louvain_bipartite — modularity partition of Has_Interaction_With_Merchant.
+======================================================================
+Writes louvain_id and louvain_size on BOTH Card and Merchant. ONE query
+replaces the louvain_card + louvain_merchant pair: a community of the
+bipartite graph contains both types, so partitioning the two sides
+separately answered the same question twice with ids that could not be
+compared.
+
+THE POINT is unchanged from louvain_card: it is the answer to
+wcc_bipartite's degenerate outcome. The hub merchant glues most of both
+populations into one giant component at low min_txn_count; Louvain
+still partitions a dense graph, where raising the threshold is a
+retreat. Run it alongside WCC, not instead of it.
+
+SINGLE LEVEL, SYNCHRONOUS-WITHIN-A-SIDE, AND THE BIPARTITE-SPECIFIC
+MITIGATION: MOVE ONE SIDE AT A TIME. A bipartite graph is a 2-coloring,
+which is the worst case for parallel Louvain's oscillation — cards and
+merchants evaluating moves against each other's PREVIOUS assignment can
+swap in lockstep forever. Each iteration here therefore runs two
+sequential phases: cards move against the current merchant assignment,
+community totals are recomputed, then merchants move against the
+updated card assignment. Within a side the moves are still parallel and
+lowest-community-id tie-breaks damp what cycling remains.
+iterations_run == iteration_limit still means it did not settle; treat
+like a non-converged PageRank and report it next to the metric.
+
+MODULARITY IS THE QUALITY GATE, WITH A BIPARTITE CAVEAT. Q below ~0.3
+means little structure; above ~0.7 usually means a nearly-disconnected
+graph — read wcc_bipartite's component count before believing it. The Q
+computed here is standard Newman modularity treating the interaction
+edge as a plain weighted graph. That is what generic Louvain optimizes,
+but its null model admits within-side edges that cannot exist in a
+bipartite graph, so Q reads DEFLATED relative to Barber's bipartite
+modularity — the ~0.3 advisory is conservative in the safe direction.
+Barber modularity would be a new feature, not an edit to this one;
+louvain_size is the only consumed column and it needs a reasonable
+partition, not an optimal Q.
+
+louvain_size counts BOTH types, the same semantic widening as
+wcc_bipartite's c_size, absorbed by the within-type rank+bin.
+
+min_txn_count MUST EQUAL the value passed to wcc_bipartite and
+pagerank_bipartite (structure.min_txn_count). Edge weight is
+e.txn_count, the same weighting as pagerank_bipartite.
+
+@@comm_tot holds one entry per community, starting at one per vertex.
+Same global-map cost as wcc_bipartite's @@comp_sizes, which is why this
+is not DISTRIBUTED.
+
+======================================================================
+V1 CANNOT TAKE A VERTEX-SET VARIABLE AS A TRAVERSAL TARGET
+======================================================================
+Every traversal target below is the vertex TYPE (Merchant:t / Card:t)
+with set membership restated as t.seen == TRUE, the repo-wide V1
+discipline. SYNTAX V1 for consistency with its siblings; the loop reads
+only the current assignment, so no prime operator is needed, but the
+alternation makes staleness explicit instead of accidental.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY louvain_bipartite(
+    STRING build_id,
+    INT    min_txn_count = 1,
+    INT    max_iteration = 20
+) SYNTAX V1 {
+
+  SumAccum<FLOAT> @k;                          /* weighted degree */
+  SumAccum<INT>   @comm;                       /* community id */
+  MapAccum<INT, SumAccum<FLOAT>> @k_to;        /* weight to each nbr community */
+
+  MapAccum<INT, SumAccum<FLOAT>> @@comm_tot;   /* sum of degrees per community */
+  MapAccum<INT, SumAccum<FLOAT>> @@in2;        /* 2 * internal weight per community */
+  MapAccum<INT, SumAccum<INT>>   @@sizes, @@size_histogram;
+
+  SumAccum<FLOAT> @@two_m;                     /* 2 * total edge weight */
+  SumAccum<INT>   @@moved, @@iterations, @@communities;
+  SumAccum<INT>   @@cards_unseen, @@merchants_unseen;
+  MaxAccum<INT>   @@largest;
+  SumAccum<FLOAT> @@modularity;
+
+  SeenC = SELECT c FROM Card:c     WHERE c.seen == TRUE;
+  SeenM = SELECT m FROM Merchant:m WHERE m.seen == TRUE;
+
+  /* weighted degree, both sides in one pass: each interaction edge has
+     one Card end and one Merchant end, so a card-side traversal visits
+     every edge exactly once and the accumulated total over ALL vertices
+     is 2m. */
+  dg = SELECT s FROM SeenC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
+       WHERE t.seen == TRUE
+         AND e.build_id == build_id
+         AND e.txn_count >= min_txn_count
+       ACCUM s.@k += e.txn_count,
+             t.@k += e.txn_count;
+
+  inic = SELECT s FROM SeenC:s
+         POST-ACCUM s.@comm = getvid(s), @@two_m += s.@k;
+  inim = SELECT s FROM SeenM:s
+         POST-ACCUM s.@comm = getvid(s), @@two_m += s.@k;
+
+  @@moved = 1;
+  WHILE @@moved > 0 LIMIT max_iteration DO
+      @@moved = 0;
+      @@iterations += 1;
+
+      /* ---- phase 1: cards move ---- */
+      @@comm_tot.clear();
+      t1c = SELECT s FROM SeenC:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+      t1m = SELECT s FROM SeenM:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+
+      nbc = SELECT s FROM SeenC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
+            WHERE t.seen == TRUE
+              AND e.build_id == build_id
+              AND e.txn_count >= min_txn_count
+            ACCUM s.@k_to += (t.@comm -> e.txn_count);
+
+      mvc = SELECT s FROM SeenC:s
+            POST-ACCUM
+              INT best_comm = s.@comm,
+              FLOAT best_gain = 0 - 1000000000,
+              FOREACH (c, kic) IN s.@k_to DO
+                  /* removing s from its own community first is what makes
+                     the stay-vs-move comparison fair */
+                  FLOAT sigma = @@comm_tot.get(c),
+                  IF c == s.@comm THEN sigma = sigma - s.@k END,
+                  FLOAT gain = kic - (sigma * s.@k) / @@two_m,
+                  IF gain > best_gain THEN
+                      best_gain = gain, best_comm = c
+                  ELSE IF gain == best_gain AND c < best_comm THEN
+                      best_comm = c        /* lowest id wins, damps cycling */
+                  END
+              END,
+              IF best_comm != s.@comm THEN
+                  s.@comm = best_comm, @@moved += 1
+              END,
+              s.@k_to.clear();
+
+      /* ---- phase 2: merchants move, against the UPDATED cards ---- */
+      @@comm_tot.clear();
+      t2c = SELECT s FROM SeenC:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+      t2m = SELECT s FROM SeenM:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+
+      nbm = SELECT s FROM SeenM:s -(Has_Interaction_With_Merchant:e)- Card:t
+            WHERE t.seen == TRUE
+              AND e.build_id == build_id
+              AND e.txn_count >= min_txn_count
+            ACCUM s.@k_to += (t.@comm -> e.txn_count);
+
+      mvm = SELECT s FROM SeenM:s
+            POST-ACCUM
+              INT best_comm = s.@comm,
+              FLOAT best_gain = 0 - 1000000000,
+              FOREACH (c, kic) IN s.@k_to DO
+                  FLOAT sigma = @@comm_tot.get(c),
+                  IF c == s.@comm THEN sigma = sigma - s.@k END,
+                  FLOAT gain = kic - (sigma * s.@k) / @@two_m,
+                  IF gain > best_gain THEN
+                      best_gain = gain, best_comm = c
+                  ELSE IF gain == best_gain AND c < best_comm THEN
+                      best_comm = c
+                  END
+              END,
+              IF best_comm != s.@comm THEN
+                  s.@comm = best_comm, @@moved += 1
+              END,
+              s.@k_to.clear();
+  END;
+
+  /* ---- sizes and modularity, both types ---- */
+  szc = SELECT s FROM SeenC:s POST-ACCUM @@sizes += (s.@comm -> 1);
+  szm = SELECT s FROM SeenM:s POST-ACCUM @@sizes += (s.@comm -> 1);
+
+  @@comm_tot.clear();
+  t3c = SELECT s FROM SeenC:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+  t3m = SELECT s FROM SeenM:s POST-ACCUM @@comm_tot += (s.@comm -> s.@k);
+
+  /* one card-side pass visits each edge once, so 2 * e.txn_count keeps
+     @@in2 holding 2*L_C, the convention the Q formula below expects. */
+  inw = SELECT s FROM SeenC:s -(Has_Interaction_With_Merchant:e)- Merchant:t
+        WHERE t.seen == TRUE
+          AND e.build_id == build_id
+          AND e.txn_count >= min_txn_count
+          AND s.@comm == t.@comm
+        ACCUM @@in2 += (s.@comm -> (2.0 * e.txn_count));
+
+  wrc = SELECT s FROM SeenC:s
+        POST-ACCUM
+          INT n = @@sizes.get(s.@comm),
+          s.louvain_id = s.@comm,
+          s.louvain_size = n,
+          @@largest += n;
+  wrm = SELECT s FROM SeenM:s
+        POST-ACCUM
+          INT n = @@sizes.get(s.@comm),
+          s.louvain_id = s.@comm,
+          s.louvain_size = n,
+          @@largest += n;
+
+  unc = SELECT c FROM Card:c WHERE c.seen == FALSE
+        POST-ACCUM @@cards_unseen += 1;
+  unm = SELECT m FROM Merchant:m WHERE m.seen == FALSE
+        POST-ACCUM @@merchants_unseen += 1;
+
+  /* Q = sum over C of [ L_C/m - (d_C/2m)^2 ], with @@in2 holding 2*L_C
+     and @@two_m holding 2m. The @@two_m > 0 guard keeps a zero-edge
+     build (every vertex a singleton) reporting Q = 0 instead of dying
+     on the division — the interaction_strength_histogram advisory has
+     already named that build unusable; this query should not be the
+     thing that crashes it. */
+  FOREACH (c, n) IN @@sizes DO
+      @@communities += 1;
+      @@size_histogram += (n -> 1);
+      IF @@two_m > 0 THEN
+          FLOAT dC = @@comm_tot.get(c);
+          FLOAT lC2 = 0;
+          IF @@in2.containsKey(c) THEN lC2 = @@in2.get(c); END;
+          @@modularity += (lC2 / @@two_m) - (dC / @@two_m) * (dC / @@two_m);
+      END;
+  END;
+
+  PRINT @@communities      AS louvain_community_count,
+        @@largest          AS largest_community_size,
+        @@modularity       AS modularity_Q,
+        @@iterations       AS iterations_run,
+        max_iteration      AS iteration_limit,
+        @@cards_unseen     AS cards_unseen_excluded,
+        @@merchants_unseen AS merchants_unseen_excluded,
+        min_txn_count      AS min_txn_count_used,
+        build_id           AS build_id;
+
+  PRINT @@size_histogram AS louvain_size_histogram;
+}

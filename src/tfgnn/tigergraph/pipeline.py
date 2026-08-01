@@ -33,14 +33,16 @@ Each of these is a documented silent failure, not a style preference.
     are not reliably visible to a later SELECT in the same query, which is
     why this is a separate pass rather than a block at the end of the WCC.
 
-ONE min_weight, SHARED
-----------------------
-``wcc_card``, ``pagerank_card``, ``louvain_card`` and ``kcore_card`` all carry
-a ``min_weight`` parameter and every one of their headers says it MUST equal
-the others'. Different values mean ``c_size`` and ``pagerank`` describe
-different graphs and no reader can tell. It is therefore a single config key,
-``structure.min_weight``, read once and passed to all of them; there is no
-way to set them apart.
+ONE THRESHOLD PER MODE, SHARED
+------------------------------
+Projection mode: ``wcc_card``, ``pagerank_card``, ``louvain_card`` and
+``kcore_card`` all carry a ``min_weight`` parameter and every one of their
+headers says it MUST equal the others'. Bipartite mode: ``wcc_bipartite``,
+``pagerank_bipartite`` and ``louvain_bipartite`` carry ``min_txn_count`` under
+the same rule. Different values mean ``c_size`` and ``pagerank`` describe
+different graphs and no reader can tell. Each is therefore a single config key
+(``structure.min_weight`` / ``structure.min_txn_count``), read once and passed
+to every reader in its family; there is no way to set them apart.
 
 DIMENSION EXPORT RUNS INSIDE THE BUILD LOOP
 -------------------------------------------
@@ -132,11 +134,40 @@ class ProjectionPlan(TypedDict):
     min_interaction_txn_count: int
     num_of_source_batches: int
     density_top_k: int
+    # The candidate-pair budget the configured max_merchant_degree must price
+    # under (sum over merchants with deg <= cap of deg*(deg-1)/2). Armed only
+    # in projection mode: density_check prints
+    # ABORT_capped_candidate_pairs_over_budget and the gate machinery stops
+    # the build BEFORE the builders run, instead of wedging the engine
+    # mid-pass. 0 disarms.
+    pair_budget: float
+
+
+class GraphFeaturesPlan(TypedDict):
+    # Which substrate the structural features (pagerank, c_id/c_size/cc_degree,
+    # louvain_*) are computed on:
+    #   "projection"  materialize Card_Card / Merchant_Merchant, run the
+    #                 per-side readers on them. Cost is sum-over-hubs of
+    #                 degree squared; exists only for the A/B against
+    #                 "bipartite" and dies with it.
+    #   "bipartite"   run wcc_bipartite / pagerank_bipartite /
+    #                 louvain_bipartite directly on
+    #                 Has_Interaction_With_Merchant. Linear in interaction
+    #                 edges; no materialization.
+    source: str
+
+
+GRAPH_FEATURE_SOURCES = ("projection", "bipartite")
 
 
 class StructurePlan(TypedDict):
-    # Shared by wcc_*, pagerank_*, louvain_* and kcore_*. See the module note.
+    # min_weight is shared by the projection readers (wcc_*, pagerank_*,
+    # louvain_*, kcore_*); min_txn_count is shared by the bipartite readers
+    # (wcc_bipartite, pagerank_bipartite, louvain_bipartite). ONE value per
+    # mode, deliberately: different thresholds would make c_size and pagerank
+    # describe different graphs and no reader could tell. See the module note.
     min_weight: float
+    min_txn_count: int
 
 
 class PagerankPlan(TypedDict):
@@ -160,6 +191,7 @@ class PipelinePlan(TypedDict):
     builds: list[BuildSpec]
     identity: IdentityPlan
     topology: TopologyPlan
+    graph_features: GraphFeaturesPlan
     projection: ProjectionPlan
     structure: StructurePlan
     pagerank: PagerankPlan
@@ -174,6 +206,11 @@ class PipelinePlan(TypedDict):
     # that motivates it. Costs `train_folds - 1` builds and drops fold 0 as
     # warm-up.
     train_folds: int
+    # How many bounded transactions reset_build is split into (one sync call
+    # per source batch, everything partitioned by getvid residue). A
+    # one-transaction reset of a materialized projection is what wedged the
+    # live engine for 17+ hours on 2026-07-31.
+    reset_batches: int
     # Which authority places the fold boundaries: auto | causal_fold |
     # event_seq. See tfgnn.tigergraph.plan.fold_boundaries. Only read when
     # train_folds > 1.
@@ -198,6 +235,15 @@ class QueryCall:
     # Extra keys that must be zero but are not named *_MUST_BE_ZERO in the
     # GSQL. reset_identity's verification pass is the only current user.
     expect_zero: tuple[str, ...] = field(default_factory=tuple)
+    # Keys that must be PRESENT in the output, whatever their value. This is
+    # the stale-endpoint tripwire: TigerGraph silently ignores unknown query
+    # parameters (systemprompt.md section 0a), so an endpoint installed before
+    # a query grew a parameter accepts the call and runs the OLD logic -- for
+    # reset_build that is the monolithic single-transaction delete the
+    # batching exists to prevent, and for an armed density gate it is a gate
+    # that never prints and therefore never enforces (gates.py only evaluates
+    # keys that appear). A missing key fails the call loudly instead.
+    expect_present: tuple[str, ...] = field(default_factory=tuple)
     note: str = ""
 
 
@@ -299,10 +345,55 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
     pagerank = plan["pagerank"]
     optional = plan["optional"]
     min_weight = structure["min_weight"]
+    min_txn_count = structure["min_txn_count"]
+    bipartite = plan["graph_features"]["source"] == "bipartite"
+    projection_batches = projection["num_of_source_batches"]
+    reset_batches = plan["reset_batches"]
+    interaction_batches = plan["topology"]["interaction_batches"]
+
+    if projection_batches < 1:
+        raise ValueError(
+            "stage1_pipeline.projection.num_of_source_batches must be at least 1"
+        )
+    if reset_batches < 1:
+        raise ValueError("stage1_pipeline.reset_batches must be at least 1")
+    if interaction_batches < 1:
+        raise ValueError(
+            "stage1_pipeline.topology.interaction_batches must be at least 1"
+        )
 
     calls: list[QueryCall] = [
         # ---- phase 1: clear derived state ----
-        QueryCall("reset_build", {}, "reset", bid, detached=False),
+        # One bounded transaction per source batch. Clearing everything --
+        # a materialized projection included -- inside ONE transaction is
+        # what wedged the live engine for 17+ hours on 2026-07-31 (mass
+        # DELETEs never reach an abort checkpoint, and an expired query
+        # commits nothing, so the time was pure loss). Every reset phase
+        # partitions by its source vertex's getvid residue; per-batch
+        # counts telescope to the old single-call print. Re-running a
+        # batch is idempotent SEMANTICALLY, but a changed reset_batches
+        # re-partitions the residues AND re-bases every --from-index, so
+        # resume_from_manifest refuses a resume past a build's first
+        # reset call when the recorded count differs -- same rule as the
+        # projection batches. expect_present is the stale-endpoint
+        # tripwire: an old endpoint ignores both batch parameters and
+        # runs the monolithic single-transaction delete this batching
+        # exists to prevent.
+        *[
+            QueryCall(
+                "reset_build",
+                {
+                    "source_batch": source_batch,
+                    "num_of_source_batches": reset_batches,
+                },
+                "reset",
+                bid,
+                detached=False,
+                expect_present=("source_batch_count",),
+                note=f"bounded reset transaction {source_batch + 1}/{reset_batches}",
+            )
+            for source_batch in range(reset_batches)
+        ],
         QueryCall(
             "reset_identity", {"dry_run": False}, "reset", bid, detached=False
         ),
@@ -335,17 +426,52 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
         )
 
     # ---- phase 3: topology. The degree stats set `seen`. ----
+    # build_interaction_edges is the query whose WRITE SET grows with every
+    # fold (a later cutoff admits more transactions, hence more pairs), so it
+    # commits one bounded transaction per source batch -- same idiom as
+    # card_card_with_weights and reset_build. Its per-batch counters are
+    # slices, so the build-level gates (cutoff bound; sum of txn_count over
+    # the build's edges == transactions under the cutoff, which catches a
+    # residue-partition hole) moved to the read-only verifier that follows.
     calls.extend(
         [
+            *[
+                QueryCall(
+                    "build_interaction_edges",
+                    {
+                        "build_id": bid,
+                        "cutoff_event_seq": cutoff,
+                        "source_batch": source_batch,
+                        "num_of_source_batches": interaction_batches,
+                    },
+                    "topology",
+                    bid,
+                    detached=False,
+                    expect_present=("source_batch_count",),
+                    note=(
+                        "bounded insert transaction "
+                        f"{source_batch + 1}/{interaction_batches}"
+                    ),
+                )
+                for source_batch in range(interaction_batches)
+            ],
             QueryCall(
-                "build_interaction_edges",
-                {
-                    "build_id": bid,
-                    "cutoff_event_seq": cutoff,
-                    "num_of_source_batches": plan["topology"]["interaction_batches"],
-                },
+                "verify_interaction_build",
+                {"build_id": bid, "cutoff_event_seq": cutoff},
                 "topology",
                 bid,
+                detached=False,
+                # The comparand must be present too: gates.py treats a
+                # MISSING comparand for a *_MUST_EQUAL_* key as passed
+                # ("cannot check"), so without this a renamed or dropped
+                # comparand would turn the residue-hole gate permanently
+                # vacuous with no failure anywhere.
+                expect_present=(
+                    "interaction_txn_sum_MUST_EQUAL_transactions_under_cutoff",
+                    "transactions_under_cutoff",
+                ),
+                note="independent recount; holds the gates the batched "
+                "writer can no longer print",
             ),
             QueryCall(
                 "card_merchant_degree_stats",
@@ -365,138 +491,288 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 note="fills home_distance_km. TAKES A CUTOFF NOW: cardholders "
                 "relocate, so the home is the tenure live at this rank",
             ),
-            # Read-only, and it can cancel the whole community stage.
+            # Read-only. In projection mode it can cancel the whole community
+            # stage; in bipartite mode its hub stats still feed the Stage-2
+            # fan-out drift check, which is why it runs in BOTH modes.
             QueryCall(
                 "projection_density_check",
-                {"build_id": bid, "top_k": projection["density_top_k"]},
+                {
+                    "build_id": bid,
+                    "top_k": projection["density_top_k"],
+                    # Price the configured cap exactly (the builder SKIPS
+                    # merchants above it, so the capped sum is the real
+                    # pairing cost) and arm the ABORT_* gate only where the
+                    # price is owed: in bipartite mode nothing builds the
+                    # projection, so the gate is disarmed with a 0 budget.
+                    "probe_cap": 0 if bipartite else projection["max_merchant_degree"],
+                    "pair_budget": 0.0 if bipartite else projection["pair_budget"],
+                },
                 "topology",
                 bid,
                 detached=False,
-                note="set max_merchant_degree / max_card_degree from "
-                "top_merchants_by_degree, not from a guess",
-            ),
-            # ---- phase 4: projections ----
-            QueryCall(
-                "card_card_with_weights",
-                {
-                    "build_id": bid,
-                    "min_edge_weight": projection["min_edge_weight"],
-                    "max_merchant_degree": projection["max_merchant_degree"],
-                    "min_interaction_txn_count": projection[
-                        "min_interaction_txn_count"
-                    ],
-                    "num_of_source_batches": projection["num_of_source_batches"],
-                },
-                "projection",
-                bid,
-            ),
-            QueryCall(
-                "merchant_merchant_with_weights",
-                {
-                    "build_id": bid,
-                    "min_edge_weight": projection["min_edge_weight"],
-                    "max_card_degree": projection["max_card_degree"],
-                    "min_interaction_txn_count": projection[
-                        "min_interaction_txn_count"
-                    ],
-                    "num_of_source_batches": projection["num_of_source_batches"],
-                },
-                "projection",
-                bid,
-            ),
-            # Read-only, and it runs HERE because it is the only query that can
-            # tell whether structure.min_weight still means what config.yaml
-            # says it means. It used to be installed but never called, so
-            # re-measuring after a regeneration was a manual step someone had to
-            # remember -- the failure mode §0b TODO-3 was written about. probe_e
-            # carries the CONFIGURED threshold so the attachment column has a
-            # row for the value actually in force.
-            QueryCall(
-                "projection_weight_histogram",
-                {"probe_e": min_weight},
-                "projection",
-                bid,
-                detached=False,
-                note="attachment and surviving edges at the configured "
-                "min_weight; the stale-tuning check reads both",
-            ),
-            # ---- phase 5: community. community_stats needs both WCCs. ----
-            QueryCall(
-                "wcc_card",
-                {"build_id": bid, "min_weight": min_weight, "print_results": False},
-                "community",
-                bid,
-            ),
-            QueryCall(
-                "wcc_merchant",
-                {"build_id": bid, "min_weight": min_weight, "print_results": False},
-                "community",
-                bid,
-            ),
-            QueryCall(
-                "community_stats",
-                {"build_id": bid, "cutoff_event_seq": cutoff},
-                "community",
-                bid,
-            ),
-            # ---- phase 6: centrality ----
-            QueryCall(
-                "pagerank_card",
-                {
-                    "build_id": bid,
-                    "min_weight": min_weight,
-                    "max_change": pagerank["max_change"],
-                    "maximum_iteration": pagerank["maximum_iteration"],
-                    "damping": pagerank["damping"],
-                    "print_results": False,
-                },
-                "centrality",
-                bid,
-            ),
-            QueryCall(
-                "pagerank_merchant",
-                {
-                    "build_id": bid,
-                    "min_weight": min_weight,
-                    "max_change": pagerank["max_change"],
-                    "maximum_iteration": pagerank["maximum_iteration"],
-                    "damping": pagerank["damping"],
-                    "print_results": False,
-                },
-                "centrality",
-                bid,
+                # Armed gates must be seen to exist: gates.py only evaluates
+                # keys that APPEAR, so a stale endpoint that ignores the
+                # pair_budget parameter never prints the ABORT_* key and the
+                # budget silently stops being enforced. Only required when
+                # armed -- a stale endpoint in bipartite mode is harmless
+                # (the projection is never built there).
+                expect_present=(
+                    ()
+                    if bipartite
+                    else ("ABORT_capped_candidate_pairs_over_budget",)
+                ),
+                note=(
+                    "hub stats feed the Stage-2 fan-out drift check; nothing "
+                    "here gates the bipartite readers"
+                    if bipartite
+                    else "set max_merchant_degree / max_card_degree from "
+                    "top_merchants_by_degree, not from a guess; the ABORT_* "
+                    "gate stops the build if the capped pair count prices "
+                    "above projection.pair_budget"
+                ),
             ),
         ]
     )
 
-    if optional["louvain"]:
-        for side in ("card", "merchant"):
-            calls.append(
+    if bipartite:
+        calls.extend(
+            [
+                # Read-only. Prices the structure.min_txn_count sweep BEFORE
+                # every reader that depends on the answer -- the histogram's
+                # one advantage over its projection-era predecessor, which had
+                # to wait for the builders. probe_e carries the CONFIGURED
+                # threshold so the attachment column has a row for the value
+                # actually in force.
                 QueryCall(
-                    f"louvain_{side}",
+                    "interaction_strength_histogram",
+                    {"build_id": bid, "probe_e": min_txn_count},
+                    "topology",
+                    bid,
+                    detached=False,
+                    note="attachment and surviving edges at the configured "
+                    "min_txn_count; the stale-tuning check reads both",
+                ),
+                # ---- phase 5: community. ONE WCC: components span both types. ----
+                QueryCall(
+                    "wcc_bipartite",
                     {
                         "build_id": bid,
-                        "min_weight": int(min_weight),
+                        "min_txn_count": min_txn_count,
+                        "print_results": False,
+                    },
+                    "community",
+                    bid,
+                ),
+                QueryCall(
+                    "community_stats",
+                    # merchant_txn_pass False: in a bipartite build every
+                    # merchant-bearing community also holds a card, so the
+                    # merchant-side aggregate branch is dead and activity
+                    # comes off the interaction edges (~130x fewer visits
+                    # than the 33.7M-transaction walk).
+                    {
+                        "build_id": bid,
+                        "cutoff_event_seq": cutoff,
+                        "merchant_txn_pass": False,
+                    },
+                    "community",
+                    bid,
+                ),
+                # ---- phase 6: centrality. ONE PageRank: mass alternates sides. ----
+                QueryCall(
+                    "pagerank_bipartite",
+                    {
+                        "build_id": bid,
+                        "min_txn_count": min_txn_count,
+                        "max_change": pagerank["max_change"],
+                        "maximum_iteration": pagerank["maximum_iteration"],
+                        "damping": pagerank["damping"],
+                        "print_results": False,
+                    },
+                    "centrality",
+                    bid,
+                ),
+            ]
+        )
+        if optional["louvain"]:
+            calls.append(
+                QueryCall(
+                    "louvain_bipartite",
+                    {
+                        "build_id": bid,
+                        "min_txn_count": min_txn_count,
                         "max_iteration": optional["louvain_max_iteration"],
                     },
                     "community",
                     bid,
                 )
             )
-    if optional["kcore"]:
-        for side in ("card", "merchant"):
-            calls.append(
+        # optional["kcore"] in bipartite mode is rejected at startup in main():
+        # there is no bipartite k-core query, and a silently skipped family
+        # would export core_number as NaN while config.yaml claims otherwise.
+    else:
+        calls.extend(
+            [
+                # ---- phase 4: projections ----
+                # One separate REST invocation per source-card batch, each a
+                # bounded graph-update transaction: deletes/inserts commit at
+                # the end of a QUERY, so the old in-query FOREACH committed
+                # every batch's edges in one enormous transaction, and the
+                # only way to bound the commit is to bound the query. A crash
+                # mid-projection now resumes at --from-index instead of
+                # redoing the whole pass.
+                #
+                # detached=False is deliberate: detached polling has a fixed
+                # delay that made nearly every small batch appear to take
+                # ~16 seconds. If a single sync batch times out, raise
+                # projection.num_of_source_batches -- it changes transaction
+                # boundaries, never the produced graph -- BUT re-run the
+                # build's whole projection phase from its FIRST batch, never
+                # --from-index past completed batches: batches partition
+                # cards by getvid % N, so batches committed under N_old plus
+                # batches resumed under N_new leave cards in neither residue
+                # set with no pairs, and nothing downstream detects the hole.
+                # check_projection_partition refuses that resume rather than
+                # leaving it to whoever reads this comment.
+                *[
+                    QueryCall(
+                        "card_card_with_weights",
+                        {
+                            "build_id": bid,
+                            "min_edge_weight": projection["min_edge_weight"],
+                            "max_merchant_degree": projection[
+                                "max_merchant_degree"
+                            ],
+                            "min_interaction_txn_count": projection[
+                                "min_interaction_txn_count"
+                            ],
+                            "source_batch": source_batch,
+                            "num_of_source_batches": projection_batches,
+                        },
+                        "projection",
+                        bid,
+                        detached=False,
+                        note=(
+                            "independent graph-update transaction "
+                            f"{source_batch + 1}/{projection_batches}"
+                        ),
+                    )
+                    for source_batch in range(projection_batches)
+                ],
                 QueryCall(
-                    f"kcore_{side}",
+                    "merchant_merchant_with_weights",
                     {
                         "build_id": bid,
-                        "min_weight": int(min_weight),
-                        "max_core": optional["kcore_max_core"],
+                        "min_edge_weight": projection["min_edge_weight"],
+                        "max_card_degree": projection["max_card_degree"],
+                        "min_interaction_txn_count": projection[
+                            "min_interaction_txn_count"
+                        ],
+                        "num_of_source_batches": projection["num_of_source_batches"],
                     },
-                    "structure",
+                    "projection",
                     bid,
+                ),
+                # Read-only, and it runs HERE because it is the only query that
+                # can tell whether structure.min_weight still means what
+                # config.yaml says it means. It used to be installed but never
+                # called, so re-measuring after a regeneration was a manual step
+                # someone had to remember -- the failure mode §0b TODO-3 was
+                # written about. probe_e carries the CONFIGURED threshold so the
+                # attachment column has a row for the value actually in force.
+                QueryCall(
+                    "projection_weight_histogram",
+                    {"probe_e": min_weight},
+                    "projection",
+                    bid,
+                    detached=False,
+                    note="attachment and surviving edges at the configured "
+                    "min_weight; the stale-tuning check reads both",
+                ),
+                # ---- phase 5: community. community_stats needs both WCCs. ----
+                QueryCall(
+                    "wcc_card",
+                    {"build_id": bid, "min_weight": min_weight, "print_results": False},
+                    "community",
+                    bid,
+                ),
+                QueryCall(
+                    "wcc_merchant",
+                    {"build_id": bid, "min_weight": min_weight, "print_results": False},
+                    "community",
+                    bid,
+                ),
+                QueryCall(
+                    "community_stats",
+                    # merchant_txn_pass True: merchant-only communities are
+                    # real under wcc_merchant and their aggregates need the
+                    # transaction walk.
+                    {
+                        "build_id": bid,
+                        "cutoff_event_seq": cutoff,
+                        "merchant_txn_pass": True,
+                    },
+                    "community",
+                    bid,
+                ),
+                # ---- phase 6: centrality ----
+                QueryCall(
+                    "pagerank_card",
+                    {
+                        "build_id": bid,
+                        "min_weight": min_weight,
+                        "max_change": pagerank["max_change"],
+                        "maximum_iteration": pagerank["maximum_iteration"],
+                        "damping": pagerank["damping"],
+                        "print_results": False,
+                    },
+                    "centrality",
+                    bid,
+                ),
+                QueryCall(
+                    "pagerank_merchant",
+                    {
+                        "build_id": bid,
+                        "min_weight": min_weight,
+                        "max_change": pagerank["max_change"],
+                        "maximum_iteration": pagerank["maximum_iteration"],
+                        "damping": pagerank["damping"],
+                        "print_results": False,
+                    },
+                    "centrality",
+                    bid,
+                ),
+            ]
+        )
+
+        if optional["louvain"]:
+            for side in ("card", "merchant"):
+                calls.append(
+                    QueryCall(
+                        f"louvain_{side}",
+                        {
+                            "build_id": bid,
+                            "min_weight": int(min_weight),
+                            "max_iteration": optional["louvain_max_iteration"],
+                        },
+                        "community",
+                        bid,
+                    )
                 )
-            )
+        if optional["kcore"]:
+            for side in ("card", "merchant"):
+                calls.append(
+                    QueryCall(
+                        f"kcore_{side}",
+                        {
+                            "build_id": bid,
+                            "min_weight": int(min_weight),
+                            "max_core": optional["kcore_max_core"],
+                        },
+                        "structure",
+                        bid,
+                    )
+                )
 
     # ---- phase 6b: one-hop aggregates. NOT graph features. ----
     calls.extend(
@@ -565,17 +841,77 @@ def _num(record: Mapping[str, object], key: str) -> float | None:
     return _scalar(record.get(key))
 
 
+def tuning_observations(
+    query: str,
+    record: Mapping[str, object],
+    *,
+    min_weight: float | None = None,
+    min_txn_count: float | None = None,
+) -> dict[str, float]:
+    """The live numbers ``tuning_provenance``'s recorded Observations score.
+
+    Returned rather than only compared because two of these keys are DERIVED
+    and appear in no query output: an attachment SHARE is a count out of
+    ``cards_seen``, and the query prints only the count. §0f names
+    ``cards_attached_share_at_min_txn_count`` and ``interaction_max_txn_count``
+    as the two inputs the projection A/B has to cite when it picks
+    ``structure.min_txn_count``, so ``advise`` scores them against the record
+    and ``Runner.run_call`` writes them into the manifest -- citing them is
+    then a read rather than a hand recomputation from two other keys.
+
+    Attachment is read at the CONFIGURED threshold, never at whichever probe
+    happens to be nearest it: both histograms take the threshold in force as a
+    probe for exactly this reason.
+    """
+    observed: dict[str, float] = {}
+
+    def share_at(bucket_key: str, threshold: float | None) -> float | None:
+        bucket = record.get(bucket_key)
+        seen = _num(record, "cards_seen")
+        if not isinstance(bucket, Mapping) or not seen or threshold is None:
+            return None
+        counts = cast(Mapping[object, object], bucket)
+        attached = _num({str(k): v for k, v in counts.items()}, f"{threshold:g}")
+        return None if attached is None else attached / seen
+
+    if query in {"projection_density_check", "projection_weight_histogram"}:
+        for key in ("hub_concentration_S", "max_merchant_reach_share",
+                    "card_card_max_weight"):
+            live = _num(record, key)
+            if live is not None:
+                observed[key] = live
+        share = share_at("cards_with_degree_by_threshold", min_weight)
+        if share is not None:
+            observed["cards_attached_share_at_min_weight"] = share
+
+    if query == "interaction_strength_histogram":
+        live = _num(record, "interaction_max_txn_count")
+        if live is not None:
+            observed["interaction_max_txn_count"] = live
+        share = share_at("cards_attached_by_threshold", min_txn_count)
+        if share is not None:
+            observed["cards_attached_share_at_min_txn_count"] = share
+
+    return observed
+
+
 def advise(
     query: str,
     record: Mapping[str, object],
     build: Build | None = None,
     min_weight: float | None = None,
+    min_txn_count: float | None = None,
+    bipartite: bool = False,
 ) -> list[str]:
     """Surface the findings the query headers tell you to read first.
 
-    ``min_weight`` is the CONFIGURED structure threshold. It is passed in rather
-    than read from a module constant because the stale-tuning check has to score
-    the threshold actually in use, not the one this file was written against.
+    ``min_weight`` / ``min_txn_count`` are the CONFIGURED structure thresholds
+    for the projection and bipartite reader families respectively. They are
+    passed in rather than read from a module constant because the stale-tuning
+    check has to score the threshold actually in use, not the one this file was
+    written against. ``bipartite`` says which family this run uses, because
+    projection_density_check runs in BOTH modes and its projection-cost
+    advisories predict work the bipartite mode never does.
     """
     notes: list[str] = []
 
@@ -657,26 +993,11 @@ def advise(
         # docstring and the measurement was a number a human was supposed to
         # re-read. tuning_provenance holds the measured facts with a date, and
         # these notes say which constants no longer rest on a current one.
-        observed: dict[str, float] = {}
-        for key in ("hub_concentration_S", "max_merchant_reach_share",
-                    "card_card_max_weight"):
-            live = value(key)
-            if live is not None:
-                observed[key] = live
-        # Attachment at the CONFIGURED threshold, not at whichever probe
-        # happens to be nearest it. weight_histogram takes min_weight as a
-        # probe for exactly this reason.
-        attached = record.get("cards_with_degree_by_threshold")
-        seen = value("cards_seen")
-        if isinstance(attached, Mapping) and seen and min_weight is not None:
-            bucket = cast(Mapping[object, object], attached)
-            probe = f"{min_weight:g}"
-            share = _num({str(k): v for k, v in bucket.items()}, probe)
-            if share is not None:
-                observed["cards_attached_share_at_min_weight"] = share / seen
-        notes.extend(drift_notes(observed))
+        notes.extend(
+            drift_notes(tuning_observations(query, record, min_weight=min_weight))
+        )
 
-    if query == "projection_density_check":
+    if query == "projection_density_check" and not bipartite:
         for side in ("card_card", "merchant_merchant"):
             hint = value(f"{side}_saturation_hint")
             if hint is not None and hint > 0.3:
@@ -693,6 +1014,54 @@ def advise(
                 f"card_card_candidate_pairs is {candidates:,.0f}. Do not run "
                 "card_card_with_weights with max_merchant_degree unset."
             )
+
+    if query == "projection_density_check" and bipartite:
+        # The bipartite readers never run the pairing loop, so the
+        # saturation / candidate-pair advisories above would warn about work
+        # this mode does not do. The number that DOES predict this mode's
+        # degeneracy is the hub's reach: one merchant touching a large share
+        # of cards glues both populations into one component at low
+        # min_txn_count, the same way the saturated projection did.
+        reach = value("max_merchant_reach_share")
+        if reach is not None and reach > 0.3:
+            notes.append(
+                f"max_merchant_reach_share is {reach:.3f}. Expect one giant "
+                "bipartite component at low min_txn_count: c_size will be "
+                "near-constant (the trainer drops it, as before) and louvain "
+                "remains the partitioner that still works. Read "
+                "wcc_bipartite's largest_component_size, not component_count."
+            )
+
+    if query == "interaction_strength_histogram":
+        # The stale-tuning check, bipartite side: structure.min_txn_count is
+        # picked against this histogram the way min_weight was picked against
+        # weight_histogram. Record the observations in tuning_provenance IN
+        # THE SAME COMMIT that picks the threshold; until then these keys
+        # have no Observation and contribute nothing HERE -- but both land in
+        # the manifest as tuning_inputs either way, which is where the A/B
+        # cites them from.
+        notes.extend(
+            drift_notes(
+                tuning_observations(query, record, min_txn_count=min_txn_count)
+            )
+        )
+
+        # The bipartite analog of card_card_edges_inserted == 0: nothing
+        # survives the configured threshold, so every structural feature will
+        # be a sentinel. An absent probe key IS zero -- the accumulator only
+        # gains the key when an edge qualifies.
+        surviving = record.get("surviving_edges_by_threshold")
+        if isinstance(surviving, Mapping) and min_txn_count is not None:
+            bucket = cast(Mapping[object, object], surviving)
+            probe = f"{min_txn_count:g}"
+            kept = _num({str(k): v for k, v in bucket.items()}, probe)
+            if not kept:
+                notes.append(
+                    f"surviving_edges_by_threshold has no edges at the "
+                    f"configured min_txn_count={probe}. Every downstream "
+                    "structural feature will be a sentinel. Lower "
+                    "structure.min_txn_count."
+                )
 
     if query in {"card_card_with_weights", "merchant_merchant_with_weights"}:
         key = (
@@ -728,7 +1097,32 @@ def advise(
                 "cutting deeper than intended."
             )
 
-    if query in {"pagerank_card", "pagerank_merchant"}:
+    if query == "wcc_bipartite":
+        members = (value("cards_in_components") or 0) + (
+            value("merchants_in_components") or 0
+        )
+        largest = value("largest_component_size")
+        if members and largest is not None and largest > 0.9 * members:
+            notes.append(
+                f"one component holds {largest:,.0f} of {members:,.0f} members "
+                "(cards + merchants). Expected when one hub merchant reaches a "
+                "large share of cards: c_size is effectively a constant and "
+                "the trainer drops it, as it did under the saturated "
+                "projection. louvain_bipartite is the partitioner that still "
+                "works; raising structure.min_txn_count is the retreat."
+            )
+        isolated = (value("cards_isolated_at_threshold") or 0) + (
+            value("merchants_isolated_at_threshold") or 0
+        )
+        if members and isolated > members:
+            notes.append(
+                f"{isolated:,.0f} vertices are isolated at this threshold "
+                f"against {members:,.0f} in components. structure.min_txn_count "
+                "is cutting deeper than intended; every isolated vertex "
+                "exports c_id/c_size as NaN."
+            )
+
+    if query in {"pagerank_card", "pagerank_merchant", "pagerank_bipartite"}:
         ran = value("iterations_run")
         limit = value("iteration_limit")
         if ran is not None and limit is not None and ran >= limit:
@@ -739,7 +1133,7 @@ def advise(
                 "pagerank.maximum_iteration or report it next to the metric."
             )
 
-    if query in {"louvain_card", "louvain_merchant"}:
+    if query in {"louvain_card", "louvain_merchant", "louvain_bipartite"}:
         modularity = value("modularity_Q")
         if modularity is not None and modularity < 0.3:
             notes.append(
@@ -786,6 +1180,16 @@ def advise(
 # ======================================================================
 
 
+def _resolve_manifest(path: Path) -> Path:
+    """Where a manifest path actually lands. Shared with the resume reader.
+
+    A relative --manifest is relative to the project, not the shell's cwd, so
+    the resume path has to resolve it the same way write_manifest does or it
+    would read a different file than the crashed run wrote.
+    """
+    return path if path.is_absolute() else project_root() / path
+
+
 @dataclass
 class Runner:
     client: Client
@@ -797,9 +1201,7 @@ class Runner:
     manifest_path: Path = Path("artifacts/stage1/feature_pipeline_manifest.json")
 
     def write_manifest(self) -> None:
-        path = self.manifest_path
-        if not path.is_absolute():
-            path = project_root() / path
+        path = _resolve_manifest(self.manifest_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "graph": self.client.graphname,
@@ -865,6 +1267,16 @@ class Runner:
                 explicit_failures.append(f"{key} is missing or non-numeric")
             elif observed != 0:
                 explicit_failures.append(f"{key}={observed:,.0f}, expected 0")
+        # Presence expectations: the stale-endpoint tripwire. See QueryCall.
+        for key in call.expect_present:
+            if key not in record:
+                explicit_failures.append(
+                    f"{key} is missing from the output entirely. The installed "
+                    "endpoint predates this query's current contract -- "
+                    "TigerGraph silently ignores unknown parameters, so the "
+                    "call 'succeeded' running the OLD logic. Run install_gsql "
+                    "and retry."
+                )
         for message in explicit_failures:
             print(f"    check FAIL {message}")
         if explicit_failures and strict:
@@ -878,27 +1290,373 @@ class Runner:
             record,
             build,
             min_weight=self.plan["structure"]["min_weight"],
+            min_txn_count=self.plan["structure"]["min_txn_count"],
+            bipartite=self.plan["graph_features"]["source"] == "bipartite",
         ):
             print(f"    ADVISORY {message}")
 
-        self.records.append(
-            {
-                "index": index,
-                "build_id": call.build_id,
-                "phase": call.phase,
-                "query": call.name,
-                "params": call.params,
-                "elapsed_s": time.time() - started,
-                "status": "ok",
-                "gates": [
-                    {"key": g.key, "passed": g.passed, "detail": g.detail}
-                    for g in checked
-                ],
-                "output": record,
-            }
+        # The tuning-provenance inputs, printed and recorded rather than only
+        # scored: the attachment shares are derived from two other keys, so
+        # without this the commit that picks a threshold has to recompute them
+        # by hand -- the transcription step tuning_provenance exists to remove.
+        tuning_inputs = tuning_observations(
+            call.name,
+            record,
+            min_weight=self.plan["structure"]["min_weight"],
+            min_txn_count=self.plan["structure"]["min_txn_count"],
         )
+        for key, live in tuning_inputs.items():
+            print(f"      tuning  {key}={live:g}")
+
+        entry: dict[str, object] = {
+            "index": index,
+            "build_id": call.build_id,
+            "phase": call.phase,
+            "query": call.name,
+            "params": call.params,
+            "elapsed_s": time.time() - started,
+            "status": "ok",
+            "gates": [
+                {"key": g.key, "passed": g.passed, "detail": g.detail}
+                for g in checked
+            ],
+            "output": record,
+        }
+        if tuning_inputs:
+            entry["tuning_inputs"] = tuning_inputs
+        self.records.append(entry)
         self.write_manifest()
         print(f"      done in {time.time() - started:,.1f}s")
+
+
+# ======================================================================
+# resume
+# ======================================================================
+#
+# --from-index used to be a bounds check and nothing else: it never read the
+# manifest the crashed run left behind. Two things depend on that manifest.
+# The projection batch plan has to be the SAME one the committed batches were
+# produced under, because batches partition cards by a modulus (see
+# check_projection_partition); and the pre-crash gate records are the evidence
+# the A/B acceptance cites, which write_manifest would otherwise overwrite on
+# the first post-resume call.
+
+
+def _load_manifest(path: Path) -> Mapping[str, object] | None:
+    """The manifest a previous run left at this path, if it is readable."""
+    resolved = _resolve_manifest(path)
+    if not resolved.is_file():
+        return None
+    try:
+        payload = cast(object, json.loads(resolved.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        print(f"  WARNING {resolved} is unreadable ({exc}); resuming without it")
+        return None
+    if not isinstance(payload, Mapping):
+        print(f"  WARNING {resolved} holds no manifest object; resuming without it")
+        return None
+    return cast(Mapping[str, object], payload)
+
+
+def _manifest_records(payload: Mapping[str, object]) -> list[dict[str, object]]:
+    """The record list out of a manifest, skipping anything malformed."""
+    records = payload.get("records")
+    if not isinstance(records, list):
+        return []
+    return [
+        cast(dict[str, object], item)
+        for item in cast(list[object], records)
+        if isinstance(item, dict)
+    ]
+
+
+def _archive_manifest(path: Path) -> Path:
+    """Move a manifest aside under a numbered suffix, never overwriting one."""
+    resolved = _resolve_manifest(path)
+    for attempt in range(1, 1000):
+        candidate = resolved.with_name(
+            f"{resolved.stem}.superseded-{attempt}{resolved.suffix}"
+        )
+        if not candidate.exists():
+            _ = resolved.rename(candidate)
+            return candidate
+    raise SystemExit(
+        f"too many superseded manifests beside {resolved}; move them out of "
+        "the way before resuming"
+    )
+
+
+def _recorded_batch_count(entry: Mapping[str, object]) -> float | None:
+    """What ``num_of_source_batches`` was when this call committed.
+
+    ``card_card_with_weights`` PRINTs it as ``source_batch_count``; the params
+    are the fallback for a manifest written before it did.
+    """
+    output = entry.get("output")
+    if isinstance(output, Mapping):
+        recorded = _num(cast(Mapping[str, object], output), "source_batch_count")
+        if recorded is not None:
+            return recorded
+    params = entry.get("params")
+    if isinstance(params, Mapping):
+        return _num(cast(Mapping[str, object], params), "num_of_source_batches")
+    return None
+
+
+def check_projection_partition(
+    prior: Sequence[Mapping[str, object]],
+    flat: Sequence[tuple[QueryCall, Build | None]],
+    *,
+    from_index: int,
+    projection_batches: int,
+    reset_batches: int | None = None,
+    interaction_batches: int | None = None,
+) -> dict[str, object]:
+    """Refuse a resume that would leave vertices in no source batch at all.
+
+    THREE queries partition their work by ``getvid % num_of_source_batches``:
+    ``card_card_with_weights`` (pairs), ``reset_build`` (deletes and attribute
+    resets) and ``build_interaction_edges`` (interaction-edge inserts).
+    Batches committed under N_old plus batches resumed under N_new leave
+    every vertex whose residue is in neither set uncovered, and for two of
+    the three nothing downstream notices: ``card_card_edges_inserted`` is
+    per-invocation and ``projection_weight_histogram`` measures whatever
+    exists; an un-reset vertex carries the PREVIOUS build's state into
+    exports that filter on the new build_id (the cross-build contamination
+    reset_build's own header exists to prevent). Only the interaction edges
+    have an independent recount (``verify_interaction_build``'s equality
+    gate), and a refused resume is still cheaper than a failed gate after N
+    batches. This is not a hypothetical modulus change -- raising the batch
+    count is the documented recovery from a sync batch timing out.
+
+    Resuming at or before a build's FIRST call of the query is allowed: that
+    build's whole phase re-runs under the new modulus, and the batches
+    committed under the old one are a subset of what the full sweep redoes
+    idempotently. Anything past it is refused, a multiple of the old count
+    included -- the batch list grows with N, so every later index shifts and
+    the manifest's recorded failure index no longer names the call it did.
+
+    ``reset_batches`` / ``interaction_batches`` default to None so callers
+    that predate the generalization (and probes that only exercise the
+    projection case) keep their behaviour; None skips that query's guard.
+
+    Returns the evidence to record, so the manifest says the check ran.
+    """
+    guarded: dict[str, int] = {"card_card_with_weights": projection_batches}
+    if reset_batches is not None:
+        guarded["reset_build"] = reset_batches
+    if interaction_batches is not None:
+        guarded["build_interaction_edges"] = interaction_batches
+
+    first_batch: dict[tuple[str, str], int] = {}
+    for index, (call, _owner) in enumerate(flat):
+        if call.name in guarded:
+            _ = first_batch.setdefault((call.name, call.build_id), index)
+
+    committed: list[tuple[str, str, int]] = []
+    for entry in prior:
+        query = str(entry.get("query"))
+        if query not in guarded:
+            continue
+        if entry.get("status") != "ok":
+            continue
+        recorded = _recorded_batch_count(entry)
+        if recorded is not None:
+            committed.append((query, str(entry.get("build_id")), int(recorded)))
+
+    stale: list[tuple[str, str, int, int]] = []
+    for query, build_id, recorded in sorted(set(committed)):
+        if recorded == guarded[query]:
+            continue
+        first = first_batch.get((query, build_id))
+        # No call of that query for that build in THIS plan (bipartite mode,
+        # or the build is not selected), so this run cannot widen a hole.
+        if first is None or from_index <= first:
+            continue
+        stale.append((query, build_id, recorded, first))
+
+    if stale:
+        detail = "\n".join(
+            f"  {query} for build {build_id}: committed batches under "
+            f"num_of_source_batches={recorded} (now {guarded[query]}), and "
+            f"this build's first {query} call is index {first}"
+            for query, build_id, recorded, first in stale
+        )
+        raise SystemExit(
+            f"refusing to resume at --from-index {from_index}: the existing "
+            "manifest records completed batched calls under a different "
+            "num_of_source_batches than the one now configured.\n"
+            f"{detail}\n"
+            "Batches partition their source vertices by getvid % "
+            "num_of_source_batches, so batches committed under the recorded "
+            "count plus batches resumed under the configured one leave every "
+            "vertex whose residue is in neither set uncovered -- no pairs, or "
+            "the previous build's un-reset state -- and no per-batch counter "
+            "detects the hole.\n"
+            "Either re-run each affected build's whole phase from the first "
+            "index above, or restore the batch count to the recorded value "
+            "and resume where the crash left off. Pass a different "
+            "--manifest if the recorded run is not the one being resumed."
+        )
+
+    projection_committed = [c for c in committed if c[0] == "card_card_with_weights"]
+    return {
+        "from_index": from_index,
+        "configured_source_batch_count": projection_batches,
+        "configured_batch_counts": dict(sorted(guarded.items())),
+        "committed_card_card_calls": len(projection_committed),
+        "committed_source_batch_counts": sorted(
+            {count for _, _, count in projection_committed}
+        ),
+        "committed_batched_calls": len(committed),
+    }
+
+
+def check_plan_alignment(
+    prior: Sequence[Mapping[str, object]],
+    flat: Sequence[tuple[QueryCall, Build | None]],
+    *,
+    from_index: int,
+) -> dict[str, object]:
+    """Refuse a resume whose carried indices name different calls now.
+
+    ``--from-index`` is a position in the FLAT CALL LIST, and the list's
+    shape is a function of the config: reset_batches, topology.
+    interaction_batches, projection.num_of_source_batches, identity.enabled,
+    the optional families and graph_features.source all add or remove calls.
+    Change any of them between a crash and its resume and every later index
+    shifts -- the resume then starts at a call N positions away from the
+    crash point, silently skipping (or re-running) a block of work, with the
+    batch-count guard blind to it whenever the counts themselves match.
+
+    The recorded (index, query, build_id) triples are the crashed plan's
+    shape, so requiring each carried record to name the SAME call in the new
+    plan catches any re-basing at all. Records whose query build_calls never
+    emits (assert_cardinality, the exporter's calls) are skipped: they are
+    recorded by other stages and do not live at flat indices.
+    """
+    plan_names = {call.name for call, _owner in flat}
+    mismatches: list[str] = []
+    checked = 0
+    for entry in prior:
+        index = entry.get("index")
+        if not isinstance(index, int) or index >= from_index:
+            continue
+        query = entry.get("query")
+        if not isinstance(query, str) or query not in plan_names:
+            continue
+        checked += 1
+        if index >= len(flat):
+            mismatches.append(
+                f"  index {index}: manifest says {query}, but this plan has "
+                f"only {len(flat)} calls"
+            )
+        else:
+            call, _owner = flat[index]
+            recorded_build = entry.get("build_id")
+            build_mismatch = (
+                isinstance(recorded_build, str)
+                and recorded_build != call.build_id
+            )
+            if call.name != query or build_mismatch:
+                mismatches.append(
+                    f"  index {index}: manifest says {query} for build "
+                    f"{recorded_build}, this plan has {call.name} for build "
+                    f"{call.build_id}"
+                )
+        if len(mismatches) >= 3:
+            break
+
+    if mismatches:
+        raise SystemExit(
+            f"refusing to resume at --from-index {from_index}: the plan's "
+            "shape changed since the crashed run, so its recorded indices no "
+            "longer name the same calls.\n" + "\n".join(mismatches) + "\n"
+            "Any of reset_batches, topology.interaction_batches, "
+            "projection.num_of_source_batches, identity.enabled, the "
+            "optional families or graph_features.source re-bases every "
+            "--from-index. Recompute the index against --list (or --dry-run) "
+            "under the current config, or restore the config the crashed run "
+            "used. Pass a different --manifest if the recorded run is not "
+            "the one being resumed."
+        )
+
+    return {"plan_alignment_checked": checked}
+
+
+def resume_from_manifest(
+    manifest: Path,
+    flat: Sequence[tuple[QueryCall, Build | None]],
+    *,
+    from_index: int,
+    projection_batches: int,
+    reset_batches: int | None = None,
+    interaction_batches: int | None = None,
+    graphname: str,
+    total_transactions: int,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Validate the resume against the previous manifest and carry it forward.
+
+    ``write_manifest`` rewrites the whole file after every call, so without the
+    carry-forward a resume replaces the manifest with post-resume records only:
+    assert_cardinality, the reset verification, the identity gates and
+    projection_density_check's hub stats disappear from the artifact of exactly
+    the runs -- a crashed projection -- most likely to be audited. Records from
+    a DIFFERENT load are archived rather than merged: blending two graphs' gate
+    evidence into one artifact reads as a passing check for a run that never
+    happened, which is worse than losing it.
+    """
+    payload = _load_manifest(manifest)
+    if payload is None:
+        print(
+            f"  WARNING no readable manifest at {_resolve_manifest(manifest)}: "
+            "resuming without checking the batch plan against the crashed run, "
+            "and its gate records are already gone"
+        )
+        return [], {"from_index": from_index, "prior_manifest": "absent"}
+
+    records = _manifest_records(payload)
+    evidence = check_projection_partition(
+        records,
+        flat,
+        from_index=from_index,
+        projection_batches=projection_batches,
+        reset_batches=reset_batches,
+        interaction_batches=interaction_batches,
+    )
+
+    same_load = payload.get("graph") == graphname and _num(
+        payload, "total_transactions"
+    ) == float(total_transactions)
+    if not same_load:
+        archived = _archive_manifest(manifest)
+        print(
+            f"  the manifest at {_resolve_manifest(manifest)} describes a "
+            f"different load; archived it as {archived.name} rather than "
+            "merging its gate records into this run's"
+        )
+        evidence["superseded_manifest"] = archived.name
+        return [], evidence
+
+    # Same load, so the recorded indices claim to be positions in THIS plan:
+    # hold them to it. Runs after the archive branch on purpose -- a
+    # different load's indices constrain nothing here.
+    evidence.update(
+        check_plan_alignment(records, flat, from_index=from_index)
+    )
+
+    carried = [
+        {**entry, "carried_over": True}
+        for entry in records
+        if isinstance(entry.get("index"), int)
+        and cast(int, entry["index"]) < from_index
+    ]
+    print(
+        f"  carrying {len(carried)} pre-resume record(s) forward from "
+        f"{_resolve_manifest(manifest).name}"
+    )
+    evidence["carried_over_records"] = len(carried)
+    return carried, evidence
 
 
 def _parse_args() -> argparse.Namespace:
@@ -928,7 +1686,15 @@ def _parse_args() -> argparse.Namespace:
         help="comma-separated build_ids to run; defaults to all",
     )
     _ = parser.add_argument(
-        "--from-index", type=int, default=0, help="resume within the selected builds"
+        "--from-index",
+        type=int,
+        default=0,
+        help=(
+            "resume within the selected builds. Above 0 the existing --manifest "
+            "is read: its pre-crash records are carried forward instead of "
+            "overwritten, and a resume past a build's first projection batch is "
+            "refused if projection.num_of_source_batches has changed."
+        ),
     )
     _ = parser.add_argument("--through-index", type=int)
     _ = parser.add_argument(
@@ -965,9 +1731,14 @@ _WHY_HERE: dict[str, str] = {
     "projection_weight_histogram": "<-- MUST be after both projections, since "
     "it reads their weights; the only check that structure.min_weight still "
     "means what config.yaml says it means",
+    "interaction_strength_histogram": "read-only; the only check that "
+    "structure.min_txn_count still means what config.yaml says it means, and "
+    "it runs BEFORE every reader that depends on the answer",
     "wcc_card": "creates the Community vertices",
     "wcc_merchant": "creates the Community vertices",
-    "community_stats": "<-- MUST be after BOTH wcc queries; inserted "
+    "wcc_bipartite": "creates the Community vertices; ONE query because a "
+    "bipartite component spans both types",
+    "community_stats": "<-- MUST be after the WCC pass; inserted "
     "vertices are not visible to a later SELECT in the same query",
 }
 
@@ -1063,8 +1834,24 @@ def main() -> None:
             "different set of fold boundaries than the one asked for."
         )
 
+    source = plan["graph_features"]["source"]
+    if source not in GRAPH_FEATURE_SOURCES:
+        raise ValueError(
+            f"stage1_pipeline.graph_features.source={source!r} is not one of "
+            f"{list(GRAPH_FEATURE_SOURCES)}. A typo here would silently run a "
+            "different feature substrate than the one asked for."
+        )
+
     structure = plan["structure"]
-    if plan["optional"]["louvain"] or plan["optional"]["kcore"]:
+    if source == "bipartite":
+        if plan["optional"]["kcore"]:
+            raise ValueError(
+                "optional.kcore is true but graph_features.source is "
+                "'bipartite', and no bipartite k-core query exists. Skipping "
+                "it silently would export core_number as NaN while config.yaml "
+                "claims otherwise. Disable kcore or use source: projection."
+            )
+    elif plan["optional"]["louvain"] or plan["optional"]["kcore"]:
         if float(structure["min_weight"]) != int(structure["min_weight"]):
             raise ValueError(
                 f"structure.min_weight={structure['min_weight']} is fractional, "
@@ -1163,14 +1950,46 @@ def main() -> None:
     if client is None:
         raise SystemExit("no connection: --offline is only valid with --list")
 
+    # A resume is only as good as the plan it resumes into, and the manifest
+    # left by the crashed run is the only record of what already committed.
+    carried: list[dict[str, object]] = []
+    resume_evidence: dict[str, object] | None = None
+    if args.from_index > 0:
+        carried, resume_evidence = resume_from_manifest(
+            Path(args.manifest),
+            flat,
+            from_index=args.from_index,
+            projection_batches=plan["projection"]["num_of_source_batches"],
+            reset_batches=plan["reset_batches"],
+            interaction_batches=plan["topology"]["interaction_batches"],
+            graphname=client.graphname,
+            total_transactions=facts.total_transactions,
+        )
+
     runner = Runner(
         client=client,
         plan=plan,
         export_plan=export_plan,
         facts=facts,
         output_root=output_root,
+        records=carried,
         manifest_path=Path(args.manifest),
     )
+
+    if resume_evidence is not None:
+        # Written before the first call, so the carried-forward records survive
+        # even if this run dies on the call the last one died on.
+        runner.records.append(
+            {
+                "index": args.from_index,
+                "build_id": "-",
+                "phase": "resume",
+                "query": "resume_plan_check",
+                "status": "ok",
+                "output": resume_evidence,
+            }
+        )
+        runner.write_manifest()
 
     exported: set[str] = set()
     last_index = min(stop, len(flat)) - 1

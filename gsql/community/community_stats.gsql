@@ -73,19 +73,67 @@ WHY THE KIT'S FIVE QUERIES ARE NOT PORTED
     event_seq < cutoff_event_seq, strict.
 
 ======================================================================
-MIXED_communities MUST BE ZERO
+THREE FAMILIES NOW, AND THE GATE THAT REPLACED "MIXED MUST BE ZERO"
 ======================================================================
 entity_family is set from whichever side reached the community. cid is
-getvid propagated to the component minimum, and getvid is globally unique
-across vertex types, so a card component and a merchant component cannot
-collide. If any community is reached from BOTH sides that claim is false
-on this instance, c_id is not a safe grouping key, and every community
-feature is mixing two populations. Stop and re-key before exporting.
+getvid propagated to the component minimum, and getvid is globally
+unique across vertex types, so ids cannot collide between families.
+
+Under the projection-era wcc_card / wcc_merchant, a community reached
+from BOTH sides was impossible and "MIXED" was a stop-the-world gate.
+wcc_bipartite changed that on purpose: its components genuinely span
+both types (every qualifying interaction edge has one Card end and one
+Merchant end), so a both-sides community is now the EXPECTED case and
+is labelled "bipartite".
+
+WHAT KEEPS THE AGGREGATES HONEST IN A BIPARTITE COMMUNITY: they follow
+CARD membership. Every Payment_Transaction has exactly one Card and
+exactly one Merchant, so counting through member cards reaches each
+transaction at most once; counting through member merchants TOO would
+double-count every transaction whose card and merchant are both
+members, which in a bipartite community is most of them. The
+merchant-side pass therefore contributes aggregates ONLY for
+merchant-only communities (k.@from_card == FALSE) and otherwise just
+marks merchant activity. Consequence, by definition and not by bug: a
+transaction whose merchant is a member but whose card fell below
+min_txn_count (and is therefore not in the community) is not counted.
+
+THE NEW GATE — mode_mixture_communities_MUST_BE_ZERO. Exactly one WCC
+implementation produces any given build, so bipartite-family and
+single-family communities can only coexist if a previous build's
+Community vertices leaked through a broken reset_build. That is the
+class of failure build_id stamps exist for. Non-zero: stop and re-run
+reset_build before exporting. The per-family counts are printed
+alongside so the minority population is identifiable.
 
 empty_communities > 0 is expected and fine: a community whose members
 transacted only after the cutoff has no aggregates, keeps -1, exports as
 NaN. It is not the same thing as a community that does not exist, which
 is why export_community_features returns it anyway.
+
+======================================================================
+merchant_txn_pass — SKIP THE 33.7M-ROW WALK WHERE IT COMPUTES A BOOLEAN
+======================================================================
+In a bipartite build every community that contains a merchant also
+contains a card (wcc_bipartite's minimum component is 1 card + 1
+merchant), so k.@from_card is TRUE for all of them and the merchant-side
+aggregate branch below is provably dead. The tm pass then visits every
+pre-cutoff transaction — ~33.7M path bindings per invocation, once per
+build — to compute nothing but ~1,327 per-merchant activity booleans.
+
+merchant_txn_pass = FALSE (the pipeline sets it in bipartite mode)
+replaces that walk with one pass over Has_Interaction_With_Merchant:
+a merchant had >= 1 under-cutoff transaction iff it holds >= 1
+interaction edge for this build, EXACTLY — build_interaction_edges is
+the cutoff guard and every transaction has exactly one card
+(assert_cardinality), so pair existence == activity. ~130x fewer edge
+visits. (The one daylight: a transaction at event_seq 0, which the tm
+pass excludes; a gate elsewhere asserts that set is empty.)
+
+In projection mode the parameter stays TRUE: merchant-only communities
+are real there and their aggregates need the transaction walk. A stale
+installed endpoint ignores the unknown parameter and runs the walk —
+the slow-but-correct direction, per §0a's silent-parameter rule.
 ======================================================================
 */
 
@@ -93,11 +141,13 @@ USE GRAPH TF_GNN
 
 CREATE OR REPLACE QUERY community_stats(
     STRING build_id,
-    UINT   cutoff_event_seq
+    UINT   cutoff_event_seq,
+    BOOL   merchant_txn_pass = TRUE
 ) FOR GRAPH TF_GNN SYNTAX V2 {
 
   SumAccum<INT>    @members;
-  SumAccum<INT>    @active_members;
+  SumAccum<INT>    @active_cards;
+  SumAccum<INT>    @active_merchants;
   SumAccum<INT>    @txn_cnt;
   SumAccum<DOUBLE> @amt_sum;
   MaxAccum<DOUBLE> @amt_max;
@@ -108,7 +158,7 @@ CREATE OR REPLACE QUERY community_stats(
   /* on Card / Merchant: did this member transact under the cutoff */
   OrAccum          @txn_active;
 
-  SumAccum<INT> @@card_communities, @@merchant_communities, @@mixed_communities;
+  SumAccum<INT> @@card_communities, @@merchant_communities, @@bipartite_communities;
   SumAccum<INT> @@empty_communities;
 
   /* ---------- membership ---------- */
@@ -129,25 +179,49 @@ CREATE OR REPLACE QUERY community_stats(
              k.@amt_min += t.amount,
              c.@txn_active += TRUE;
 
-  /* ---------- transaction aggregates, merchant side ---------- */
-  tm = SELECT k
-       FROM Community:k -(Has_Community:e1)- Merchant:m
-                        -(Merchant_Received_Transaction>:e2)- Payment_Transaction:t
-       WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
-       ACCUM k.@txn_cnt += 1,
-             k.@amt_sum += t.amount,
-             k.@amt_max += t.amount,
-             k.@amt_min += t.amount,
-             m.@txn_active += TRUE;
+  /* ---------- transaction aggregates, merchant side ----------
+     Community aggregates accrue ONLY for merchant-only families
+     (k.@from_card is final: the membership passes above have run).
+     For bipartite communities the card-side pass has already counted
+     every reachable transaction exactly once, and adding the merchant
+     side would double-count; this pass still marks merchant ACTIVITY
+     for every family, which is per-merchant, not per-community.
 
-  /* ---------- active member count, the replaced column ---------- */
+     When merchant_txn_pass is FALSE the walk is replaced by the
+     interaction-edge pass below — see the header for why that is
+     exact, and why bipartite builds owe none of the aggregate work. */
+  IF merchant_txn_pass THEN
+      tm = SELECT k
+           FROM Community:k -(Has_Community:e1)- Merchant:m
+                            -(Merchant_Received_Transaction>:e2)- Payment_Transaction:t
+           WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+           ACCUM
+             IF k.@from_card == FALSE THEN
+                 k.@txn_cnt += 1,
+                 k.@amt_sum += t.amount,
+                 k.@amt_max += t.amount,
+                 k.@amt_min += t.amount
+             END,
+             m.@txn_active += TRUE;
+  ELSE
+      /* Activity only, off the cutoff guard: one visit per interaction
+         edge (~130x fewer than transactions). Marks every interacting
+         merchant, member or not; @txn_active is only ever read through
+         Has_Community, so the extra marks are inert. */
+      tm2 = SELECT m
+            FROM Merchant:m -(Has_Interaction_With_Merchant:e)- Card:c
+            WHERE e.build_id == build_id
+            ACCUM m.@txn_active += TRUE;
+  END;
+
+  /* ---------- active member counts, per type ---------- */
   ac = SELECT k FROM Community:k -(Has_Community:e)- Card:c
        WHERE c.@txn_active == TRUE
-       ACCUM k.@active_members += 1;
+       ACCUM k.@active_cards += 1;
 
   am = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
        WHERE m.@txn_active == TRUE
-       ACCUM k.@active_members += 1;
+       ACCUM k.@active_merchants += 1;
 
   /* ---------- write ---------- */
   w = SELECT k FROM Community:k
@@ -156,18 +230,24 @@ CREATE OR REPLACE QUERY community_stats(
         k.member_count = k.@members,
 
         IF k.@from_card AND k.@from_merchant THEN
-            k.entity_family = "MIXED",
-            @@mixed_communities += 1
+            k.entity_family = "bipartite",
+            IF k.@active_cards > 0 THEN
+                k.distinct_card_count = k.@active_cards
+            END,
+            IF k.@active_merchants > 0 THEN
+                k.distinct_merchant_count = k.@active_merchants
+            END,
+            @@bipartite_communities += 1
         ELSE IF k.@from_card THEN
             k.entity_family = "card",
-            IF k.@active_members > 0 THEN
-                k.distinct_card_count = k.@active_members
+            IF k.@active_cards > 0 THEN
+                k.distinct_card_count = k.@active_cards
             END,
             @@card_communities += 1
         ELSE IF k.@from_merchant THEN
             k.entity_family = "merchant",
-            IF k.@active_members > 0 THEN
-                k.distinct_merchant_count = k.@active_members
+            IF k.@active_merchants > 0 THEN
+                k.distinct_merchant_count = k.@active_merchants
             END,
             @@merchant_communities += 1
         END,
@@ -182,10 +262,25 @@ CREATE OR REPLACE QUERY community_stats(
             @@empty_communities += 1
         END;
 
-  PRINT @@card_communities     AS card_communities,
-        @@merchant_communities AS merchant_communities,
-        @@mixed_communities    AS MIXED_communities_MUST_BE_ZERO,
-        @@empty_communities    AS communities_with_no_txns_under_cutoff,
-        cutoff_event_seq       AS cutoff_used,
-        build_id               AS build_id;
+  /* One build comes from exactly ONE WCC implementation, so the two
+     populations coexisting means a stale Community leaked through a
+     broken reset. The printed value is the size of the minority
+     population, so the offending build is identifiable at a glance. */
+  INT single_family = @@card_communities + @@merchant_communities;
+  INT mode_mixture = 0;
+  IF @@bipartite_communities > 0 AND single_family > 0 THEN
+      IF @@bipartite_communities < single_family THEN
+          mode_mixture = @@bipartite_communities;
+      ELSE
+          mode_mixture = single_family;
+      END;
+  END;
+
+  PRINT @@card_communities      AS card_communities,
+        @@merchant_communities  AS merchant_communities,
+        @@bipartite_communities AS bipartite_communities,
+        mode_mixture            AS mode_mixture_communities_MUST_BE_ZERO,
+        @@empty_communities     AS communities_with_no_txns_under_cutoff,
+        cutoff_event_seq        AS cutoff_used,
+        build_id                AS build_id;
 }

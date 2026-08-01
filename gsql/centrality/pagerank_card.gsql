@@ -52,7 +52,7 @@ FOUR THINGS KEPT FROM THE OLD VERSION, ALL DELIBERATE
    column. The types are literals.
 
 3. SCORES ARE NOT NORMALISED TO SUM TO 1. Each score is roughly
-   (1-damping) + damping * (weighted neighbour mass), so magnitude tracks
+   (1-damping) + damping * (weighted neighbor mass), so magnitude tracks
    component size. That is the kit's definition and the parity arm needs
    it. State it in the report. A component-independent version is a new
    feature column, not an edit to this one.

@@ -1,4 +1,4 @@
-"""Time-filtered, fan-out-capped neighbour sampling over the resident graph.
+"""Time-filtered, fan-out-capped neighbor sampling over the resident graph.
 
 Two-hop expansion from a seed set, per relation, honouring each seed's own
 cutoff. Produces local ``edge_index`` tensors and a fresh ``BatchIdMap``, both
@@ -20,7 +20,7 @@ adapter is the easy part; the guarantee is not.
 ======================================================================
 SAMPLING RULE: MOST RECENT k, NOT UNIFORM RANDOM
 ======================================================================
-Default is ``Strategy.MOST_RECENT``: take the last k admissible neighbours,
+Default is ``Strategy.MOST_RECENT``: take the last k admissible neighbors,
 which -- because each segment is time-sorted -- is a contiguous slice ending at
 ``admissible_end``. Three reasons, in order of weight:
 
@@ -56,12 +56,12 @@ would catch, because every individual edge passes its own local test.
 ======================================================================
 EDGES ENTER THE BATCH POINTING AT THE FRONTIER, NOT AWAY FROM IT
 ======================================================================
-The walk expands OUT of the frontier -- that is how neighbours are found --
+The walk expands OUT of the frontier -- that is how neighbors are found --
 but a conv layer aggregates messages INTO a node. So every sampled edge is
 stored under its PAIRED triple (database reverse, mirror, or the same
 triple for a self-relation) with the endpoints swapped: hop 1 yields edges
 into the seeds, hop 2 yields edges into the hop-1 nodes, and h2(seed) is a
-function of the full two-hop neighbourhood. This is exactly PyG's
+function of the full two-hop neighborhood. This is exactly PyG's
 NeighborLoader orientation, made explicit.
 
 Stored the other way (the original bug), messages flow seed -> fringe:
@@ -307,9 +307,9 @@ class NeighborSampler:
                 sampled += int(positions.numel())
 
                 # *** STORE THE EDGE POINTING BACK AT THE FRONTIER. *** The
-                # walk went frontier -> neighbour along `triple`, but the conv
+                # walk went frontier -> neighbor along `triple`, but the conv
                 # aggregates INTO a node, so the batch stores the same physical
-                # edge as (neighbour -> frontier) under the paired triple. See
+                # edge as (neighbor -> frontier) under the paired triple. See
                 # the module docstring and schema_spec.message_triple_of.
                 target = message_of[triple]
                 previous = collected.get(target)

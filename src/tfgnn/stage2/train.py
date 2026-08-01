@@ -58,9 +58,8 @@ import pandas as pd
 import torch
 from torch import Tensor
 
-from tfgnn.stage2.embed import EmbeddingTable, normalize_within_build, write_tables
+from tfgnn.stage2.embed import EmbeddingTable, normalize_within_build
 from tfgnn.stage2.fanout import NeighborFanout, describe as describe_fanout
-from tfgnn.stage2.graph import ResidentGraph
 from tfgnn.stage2.link_pred import (
     DistMultDecoder,
     NegativeRegime,
@@ -260,10 +259,23 @@ def export_embeddings(
                 start, min(start + batch_size, count), device=sampler.graph.device
             )
             times = torch.full_like(ids, cutoff)
-            # Seeds are Cards in the sampler's contract; for Merchant we still
-            # seed by Card and read the merchant side out, because a
-            # merchant-seeded sampler is a different object (see sampler docs).
-            batch = sampler.sample(ids if node_type == "Card" else ids, times)
+            # Seeds are Cards in the sampler's POSITIONAL contract, so
+            # merchants enter through extra_seeds -- the same mechanism
+            # train_epoch uses for the link-prediction targets. The previous
+            # version passed merchant ids AS card seeds and read the merchant
+            # side out of whatever those arbitrary cards happened to reach:
+            # coverage was luck, and any merchant absent from the batch raised
+            # IdMapError below. extra_seeds puts every requested merchant in
+            # the id map by construction, expanded from its own past.
+            if node_type == "Card":
+                batch = sampler.sample(ids, times)
+            else:
+                no_cards = ids.new_empty(0)
+                batch = sampler.sample(
+                    no_cards,
+                    no_cards,
+                    extra_seeds={"Merchant": (ids, times)},
+                )
             try:
                 out = model(
                     _gather_features(batch, features),

@@ -7,12 +7,25 @@ One module so ``scripts/run_all.sh`` has a single thing to call. It replaces
     python -m tfgnn.stage2.run --epochs 3           # train and export embeddings
     python -m tfgnn.stage2.run --relations pair     # 382k-edge graph, fast proof
 
-BACKEND CHOICE. ``--backend cugraph`` is the default because cuGraph is a
-project requirement. It gives PER-FOLD temporal exactness; ``--backend torch``
-gives PER-SEED exactness and runs without RAPIDS. Both return the same Batch, so
-they are A/B comparable on identical everything else -- which is the only way to
-measure what the coarsening costs rather than argue about it. The chosen backend
-and its guarantee are written into the metrics file.
+BACKEND CHOICE, AND A DEVIATION FROM SPEC THAT IS STILL OPEN.
+``docs/ARCHITECTURE.md`` names cuGraph+PyG for this stage, so cuGraph IS a
+project requirement and this docstring used to say ``--backend cugraph`` was
+the default. It is not, as of 2026-07-30: the default is ``torch`` and cugraph
+is REFUSED, because the cuGraph backend is written but never wired to the
+training loop. Three gaps, listed in the SystemExit below and argued in
+``cugraph_backend.py``; the third is a silent leak rather than a crash.
+
+*** THIS IS A STOPGAP, NOT A DECISION TO DROP cuGraph. *** The gate exists so a
+run fails loudly at setup instead of crashing minutes in or -- worse --
+training happily on leaked edges. Closing the three gaps and restoring the
+cuGraph default is outstanding work, and the per-fold loop (gap 3) has to come
+first: fixing the signature without it yields a backend that runs and lies.
+
+What torch buys meanwhile is not a consolation prize. It is GPU-resident too,
+and its guarantee is STRICTLY STRONGER -- per-seed exact rather than per-fold,
+so it does not pay the ~10-month within-fold coarsening cuGraph's design
+documents. The chosen backend and its guarantee are written into the metrics
+file either way.
 """
 
 from __future__ import annotations
@@ -41,21 +54,51 @@ from tfgnn.stage2.schema_spec import TARGET_RELATION
 from tfgnn.stage2.train import Seeds, export_embeddings, train_epoch
 
 
-def _build_ids(export_root: Path) -> list[tuple[str, int]]:
-    """(build_id, cutoff) from the Stage 1 dimension manifests, in cutoff order.
+def _build_ids(export_root: Path) -> list[tuple[str, int, tuple[int, ...]]]:
+    """(build_id, cutoff, serves_splits) from the Stage 1 dimension manifests,
+    in cutoff order.
 
     Read from Stage 1's own exports rather than recomputed, so the embedding
     tables are keyed to exactly the snapshots assemble routed rows to. Deriving
     them independently is how the two halves drift apart.
     """
     root = export_root / "dimensions"
-    out: list[tuple[str, int]] = []
+    out: list[tuple[str, int, tuple[int, ...]]] = []
     for directory in sorted(root.iterdir()) if root.is_dir() else []:
         manifest = directory / "manifest.json"
         if manifest.is_file():
             payload = json.loads(manifest.read_text(encoding="utf-8"))
-            out.append((str(payload["build_id"]), int(payload["cutoff_event_seq"])))
+            splits = tuple(
+                int(s) for s in payload.get("serves_splits", [])
+            )
+            out.append(
+                (str(payload["build_id"]), int(payload["cutoff_event_seq"]), splits)
+            )
     return sorted(out, key=lambda item: item[1])
+
+
+def _boundary_builds(
+    builds: list[tuple[str, int, tuple[int, ...]]],
+) -> tuple[tuple[str, int] | None, tuple[str, int] | None]:
+    """The (val, test) builds, selected BY CONTRACT, never by position.
+
+    Each dimension manifest records which splits its build serves. Positional
+    selection (builds[-2] as val) breaks silently the moment the on-disk set
+    is not exactly [folds..., b_val, b_test] -- an end_of_data build for the
+    kit-parity or permutation arms sorts above b_test and would shift every
+    index, admitting the val window into training with no error anywhere.
+    serves_splits is written by export_dimensions for exactly this kind of
+    routing, so it is the identity to trust.
+
+    Returns (None, None) when either build cannot be identified unambiguously;
+    the caller degrades LOUDLY to unmasked training rather than masking at a
+    wrong boundary.
+    """
+    vals = [(b, c) for b, c, splits in builds if 1 in splits and 2 not in splits]
+    tests = [(b, c) for b, c, splits in builds if 2 in splits]
+    if len(vals) == 1 and len(tests) == 1:
+        return vals[0], tests[0]
+    return None, None
 
 
 def main() -> None:
@@ -88,12 +131,26 @@ def main() -> None:
     args = parser.parse_args()
 
     builds = _build_ids(args.stage1_export)
-    build_id = builds[0][0] if builds else ""
+    # The LAST build, not the first: reset_build deletes every
+    # Has_Interaction_With_Merchant edge at the start of each build and
+    # build_interaction_edges re-stamps them with the current build_id, so
+    # after a multi-build Stage-1 run only the max-cutoff build's edges are
+    # resident -- exporting with an earlier build_id returns zero rows. The
+    # superset is leak-correct: admission is per seed on the edge's own
+    # first_event_seq, so a pair born after a seed's time is filtered out
+    # regardless of which build exported it.
+    build_id = builds[-1][0] if builds else ""
+    build_cutoff = builds[-1][1] if builds else 0
 
     # ---- export (cached) ----
+    # The cutoff rides along as cache identity: build NAMES are fixed config
+    # strings ('b_test' on every standard run), so a name-only check passes
+    # across a data regeneration and silently reuses the previous load's
+    # parquets. The cutoff is data-derived and moves with the load.
     export_graph(
         args.graph_dir,
         build_id=build_id,
+        cutoff_event_seq=build_cutoff,
         relations=PAIR_ONLY if args.relations == "pair" else ALL_RELATIONS,
         overwrite=args.overwrite_export,
     )
@@ -189,23 +246,73 @@ def main() -> None:
             "(scripts/run_all.sh does this automatically before the export)."
         )
     src, dst, time = edges[target]
-    seeds = Seeds(card=src, merchant=dst, time=time)
+    # PairIndex over the FULL window on purpose: a "negative" that is a real
+    # pair later in time is still a real pair, and admitting it as a negative
+    # would train against the exact structure the model is asked to predict.
     pairs = PairIndex.build(src, dst, node_counts["Merchant"])
+
+    # TRAINING SEEDS COME FROM THE TRAINING WINDOW ONLY. The target relation
+    # is materialised over the whole corpus (its builder's header delegates
+    # cutoff discipline to the sampler), but the sampler only guards MESSAGE
+    # PASSING per seed -- the model and decoder WEIGHTS are fitted on whatever
+    # link-existence targets appear here. Unmasked, that includes val- and
+    # test-window edges: weights fitted on future link structure, which
+    # train.py's own contract ("seeds are real card-merchant edges from the
+    # TRAINING window") and embed.py's leak rule both forbid. The boundary
+    # builds are selected BY CONTRACT (serves_splits in each manifest), never
+    # by position -- an end_of_data build for the kit-parity or permutation
+    # arms sorts above b_test and would silently shift a positional pick.
+    val_build, test_build = _boundary_builds(builds)
+    if val_build is not None and test_build is not None:
+        train_cutoff = val_build[1]
+        test_cutoff = test_build[1]
+        train_mask = time < train_cutoff
+        val_mask = (time >= train_cutoff) & (time < test_cutoff)
+        seeds = Seeds(
+            card=src[train_mask], merchant=dst[train_mask], time=time[train_mask]
+        )
+        heldout_val_edges = int(val_mask.sum().item())
+        seed_time_cutoff = train_cutoff
+    else:
+        print(
+            "  WARNING could not identify the val and test builds from "
+            "serves_splits in the dimension manifests: training on ALL "
+            "target edges. Acceptable only for offline smoke runs -- a "
+            "full run reaching this warning is a leak, stop and look at "
+            f"the manifests under {args.stage1_export}/dimensions."
+        )
+        seeds = Seeds(card=src, merchant=dst, time=time)
+        heldout_val_edges = 0
+        seed_time_cutoff = 0
     print(
-        f"\nseeds: {len(seeds):,} target edges; "
-        f"{pairs.keys.numel():,} distinct pairs of "
+        f"\nseeds: {len(seeds):,} train-window target edges "
+        f"(cutoff {seed_time_cutoff:,}; {heldout_val_edges:,} val-window edges "
+        f"held out); {pairs.keys.numel():,} distinct pairs of "
         f"{node_counts['Card'] * node_counts['Merchant']:,} possible "
         f"({pairs.keys.numel() / max(node_counts['Card'] * node_counts['Merchant'], 1):.2%} density)"
     )
+    # The densified per-relation edge dict is dead weight from here on: the
+    # CSRs hold their own sorted copies and the seeds/pair index above hold
+    # theirs. On the full graph this frees ~5 GB of GPU memory that would
+    # otherwise sit next to the CSRs for the whole run.
+    del edges, src, dst, time
 
     # ---- features: Stage 1's dimension block, shared by construction ----
     # Taken from Stage 1's own exports, not re-derived, so the GNN's node inputs
     # and Stage 1's columns cannot diverge. D5 requires that: otherwise
     # raw_plus_graph -> raw_plus_embeddings differs in two ways at once and
     # measures nothing.
-    print("\nnode features from Stage 1 dimension tables:")
+    # Training reads the VAL build's tables (selected by contract above):
+    # fitted strictly below val_boundary, i.e. on exactly the window the
+    # training seeds come from -- never b_test's, whose aggregates have seen
+    # the val window. (Residual approximation, documented: an early-fold seed
+    # reads features fitted over the whole training window. The exact
+    # per-fold routing is what Stage 1's forward chaining does; here it
+    # would need per-fold feature tensors inside the batch loop.)
+    features_build = val_build[0] if val_build is not None else build_id
+    print(f"\nnode features from Stage 1 dimension tables ({features_build}):")
     features, raw_dims = load_node_features(
-        args.stage1_export, args.graph_dir, build_id, node_counts, device
+        args.stage1_export, args.graph_dir, features_build, node_counts, device
     )
     if not raw_dims:
         print(
@@ -225,8 +332,18 @@ def main() -> None:
     history: list[dict[str, float]] = []
     for epoch in range(args.epochs):
         print(f"\nepoch {epoch}")
+        # Fresh permutation per epoch. The export writes seeds in vid-page
+        # order, so unshuffled batches are runs of consecutive cards -- every
+        # epoch then replays identical, card-correlated batches and the
+        # negative sampler keeps drawing against the same local neighborhoods.
+        perm = torch.randperm(len(seeds), generator=generator, device=device)
+        epoch_seeds = Seeds(
+            card=seeds.card[perm], merchant=seeds.merchant[perm],
+            time=seeds.time[perm],
+        )
+        del perm
         metrics = train_epoch(
-            model, decoder, sampler, seeds, features, pairs, optimizer,
+            model, decoder, sampler, epoch_seeds, features, pairs, optimizer,
             batch_size=args.batch_size,
             num_merchants=node_counts["Merchant"],
             num_cards=node_counts["Card"],
@@ -245,14 +362,29 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     keys = load_vertex_maps(args.graph_dir)
     tables = []
-    for build, cutoff in builds:
+    for build, cutoff, _splits in builds:
         print(f"\nembedding at {build} (cutoff {cutoff:,})")
+        # Each build's embeddings read THAT build's dimension tables, exactly
+        # as the sampler reads that build's cutoff. One shared feature tensor
+        # here would hand every snapshot the same (latest) aggregates and the
+        # per-build tables would differ only by neighborhood -- half the
+        # forward-chaining contract.
+        build_features, build_dims = load_node_features(
+            args.stage1_export, args.graph_dir, build, node_counts, device
+        )
+        if build_dims != raw_dims:
+            raise SystemExit(
+                f"{build}: feature dims {build_dims} differ from the training "
+                f"build's {raw_dims}; the model cannot consume them. The "
+                "dimension exports disagree across builds -- re-run Stage 1."
+            )
         tables.extend(
             export_embeddings(
-                model, sampler, features, keys, build, cutoff,
+                model, sampler, build_features, keys, build, cutoff,
                 batch_size=args.batch_size,
             )
         )
+        del build_features
     write_tables(tables, args.out_dir / "embeddings")
 
     (args.out_dir / "stage2_metrics.json").write_text(
@@ -266,6 +398,10 @@ def main() -> None:
                 "history": history,
                 "node_counts": node_counts,
                 "seeds": len(seeds),
+                "seed_time_cutoff": seed_time_cutoff,
+                "heldout_val_edges": heldout_val_edges,
+                "export_build": build_id,
+                "features_build": features_build,
             },
             indent=2,
         )

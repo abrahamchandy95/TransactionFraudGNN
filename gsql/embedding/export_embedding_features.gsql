@@ -2,7 +2,7 @@
 ======================================================================
 gsql/export/export_embedding_features.gsql
 ======================================================================
-The embedding-arm export: FastRP vectors plus the 1-hop neighbourhood
+The embedding-arm export: FastRP vectors plus the 1-hop neighborhood
 aggregates, for both Card and Merchant. Two result sets, one query.
 
 IT IS A SEPARATE TABLE ON PURPOSE. export_card_features returns scalars
@@ -27,7 +27,7 @@ embedding_dimension ever differs between builds, the concatenated matrix
 is silently misaligned. That is the third place this constraint appears.
 
 REQUIRES the schema delta AND fastrp_card / fastrp_merchant /
-neighbourhood_aggregates_* to have run for this build_id.
+neighborhood_aggregates_* to have run for this build_id.
 ======================================================================
 */
 

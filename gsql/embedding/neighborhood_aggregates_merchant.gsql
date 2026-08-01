@@ -1,8 +1,8 @@
 /*
 ======================================================================
-gsql/embedding/neighbourhood_aggregates_merchant.gsql
+gsql/embedding/neighborhood_aggregates_merchant.gsql
 ======================================================================
-Mean and max of a merchant's NEIGHBOURS' features over Merchant_Merchant. Writes six
+Mean and max of a merchant's NEIGHBORS' features over Merchant_Merchant. Writes six
 attributes on Merchant: nbr_pagerank_mean/max, nbr_c_size_mean/max,
 nbr_txn_count_mean/max.
 
@@ -13,7 +13,7 @@ nothing at one hop. A merchant that is unremarkable itself but sits among
 high-PageRank merchants is invisible to every other feature you have.
 
 IT IS IN embedding/, NOT aggregates/, AND THAT PLACEMENT IS THE POINT
-A 1-hop mean of neighbour features is exactly one GNN layer with the
+A 1-hop mean of neighbor features is exactly one GNN layer with the
 weights fixed at 1/degree. Message passing, no learning. So it belongs in
 the same arm as FastRP and NOT in the Stage 1 baseline, for the same
 reason: Stage 1 is the reference against NVIDIA's 0.79, and 0.79 was plain
@@ -25,7 +25,7 @@ That also makes it the cheapest possible ablation for Stage 2. If a fixed
 not doing much, and that is worth knowing before you debug a GNN.
 
 READ THE MEANS AND MAXES DIFFERENTLY
-The mean is a smoothed version of the neighbourhood. The max is an
+The mean is a smoothed version of the neighborhood. The max is an
 extreme-value detector: one merchant sharing merchants with a single very
 high-PageRank merchant is a different situation from one sharing with many
 mediocre ones, and the mean hides it.
@@ -35,9 +35,9 @@ merchant_transaction_stats, because it reads the attributes they write. Run it
 before them and it aggregates a field of -1 sentinels and reports a clean
 success.
 
-SENTINELS ARE EXCLUDED, NOT AVERAGED. A neighbour whose pagerank is still
+SENTINELS ARE EXCLUDED, NOT AVERAGED. A neighbor whose pagerank is still
 -1 is skipped rather than pulled into the mean, and the denominator counts
-only contributing neighbours. Averaging -1 into a real distribution would
+only contributing neighbors. Averaging -1 into a real distribution would
 manufacture a value that means nothing and correlates with lateness.
 
 min_weight MUST EQUAL the value passed to the rest of the merchant chain.
@@ -48,7 +48,7 @@ SCHEMA DELTA REQUIRED: see gsql/schema/schema_change_graph_features.gsql
 
 USE GRAPH TF_GNN
 
-CREATE OR REPLACE DISTRIBUTED QUERY neighbourhood_aggregates_merchant(
+CREATE OR REPLACE DISTRIBUTED QUERY neighborhood_aggregates_merchant(
     STRING build_id,
     INT    min_weight = 0
 ) FOR GRAPH TF_GNN {
@@ -57,7 +57,7 @@ CREATE OR REPLACE DISTRIBUTED QUERY neighbourhood_aggregates_merchant(
   SumAccum<INT>    @pr_n, @cs_n, @tc_n;
   MaxAccum<DOUBLE> @pr_max, @cs_max, @tc_max;
 
-  SumAccum<INT> @@written, @@no_valid_neighbour, @@merchants_unseen;
+  SumAccum<INT> @@written, @@no_valid_neighbor, @@merchants_unseen;
 
   Seen = SELECT m FROM Merchant:m WHERE m.seen == TRUE;
 
@@ -93,17 +93,17 @@ CREATE OR REPLACE DISTRIBUTED QUERY neighbourhood_aggregates_merchant(
         IF s.@pr_n > 0 OR s.@cs_n > 0 OR s.@tc_n > 0 THEN
             @@written += 1
         ELSE
-            @@no_valid_neighbour += 1
+            @@no_valid_neighbor += 1
         END;
 
   unseen = SELECT m FROM Merchant:m WHERE m.seen == FALSE
            POST-ACCUM @@merchants_unseen += 1;
 
-  /* no_valid_neighbour large means the producing queries have not run, or
+  /* no_valid_neighbor large means the producing queries have not run, or
      ran with a different min_weight, and every value here is a sentinel.
      Check pagerank_merchant's cards_scored first. */
-  PRINT @@written            AS merchants_with_neighbourhood_features,
-        @@no_valid_neighbour AS merchants_with_no_valid_neighbour,
+  PRINT @@written            AS merchants_with_neighborhood_features,
+        @@no_valid_neighbor AS merchants_with_no_valid_neighbor,
         @@merchants_unseen       AS merchants_unseen_excluded,
         min_weight           AS min_weight_used,
         build_id             AS build_id;

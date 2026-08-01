@@ -76,6 +76,24 @@ stage1_pipeline:
   #
   train_folds: 5
 
+  # How many bounded transactions reset_build is split into: one sync REST
+  # call per source batch, every phase partitioned by getvid residue, the
+  # per-batch counts telescoping to the old single-call print. A
+  # one-transaction reset of a materialized projection is what wedged the
+  # live engine for 17+ hours on 2026-07-31 (deletes commit at the end of a
+  # QUERY; a mass DELETE never reaches an abort checkpoint, and an expired
+  # query commits nothing).
+  #
+  # Re-running a batch is idempotent SEMANTICALLY, but DO NOT change this
+  # value between a crash and its --from-index resume: batches committed
+  # under the old count plus batches resumed under the new one leave every
+  # vertex whose residue is in neither set carrying the PREVIOUS build's
+  # state, and changing it also re-bases every --from-index (the call list
+  # grows with it). resume_from_manifest refuses both cases; the recovery is
+  # to re-run the affected build's reset phase from its first call, or
+  # recompute the index against --list under the current config.
+  reset_batches: 24
+
   # WHERE THE FOLD BOUNDARIES COME FROM. Only read when train_folds > 1.
   #
   #   auto         prefer the loader's causal_fold stamps; fall back to
@@ -179,13 +197,40 @@ stage1_pipeline:
   # topology
   # ------------------------------------------------------------------
   topology:
-    # Six MapAccums keyed by merchant live on each Card. Batching bounds that
-    # to 1/N of the cards at a time at the cost of N passes over the
-    # transaction edges. Raise on a large load.
+    # ONE REST INVOCATION PER BATCH now (2026-08-01), so this bounds the
+    # COMMIT as well as the accumulators: build_interaction_edges is the
+    # query whose write set grows with every forward-chaining fold, and
+    # inserts commit at the end of a QUERY, so the old internal FOREACH
+    # still landed each fold's whole edge set in one transaction. Six
+    # MapAccums keyed by merchant live on each Card; batching bounds that
+    # to 1/N of the cards at a time. The build-level gates live in
+    # verify_interaction_build, which runs after the last batch.
     interaction_batches: 10
 
   # ------------------------------------------------------------------
-  # projections
+  # graph features: which substrate the structural columns come from
+  # ------------------------------------------------------------------
+  # pagerank, c_id/c_size/cc_degree and louvain_* can be computed two ways:
+  #
+  #   bipartite    wcc_bipartite / pagerank_bipartite / louvain_bipartite run
+  #                DIRECTLY on Has_Interaction_With_Merchant, thresholded on
+  #                e.txn_count >= structure.min_txn_count. Cost is linear in
+  #                interaction edges. No materialization, no degree caps, and
+  #                cutoff-correctness is inherited from the interaction edge
+  #                (it is THE CUTOFF GUARD, schema.gsql).
+  #
+  #   projection   materialize Card_Card / Merchant_Merchant, then run the
+  #                per-side readers on them. Cost is sum-over-hubs of degree
+  #                squared: on the regenerated load (one merchant reaching
+  #                ~51% of 96,811 cards) that is billions of candidate pairs,
+  #                which is WHY this mode exists only for the A/B comparison
+  #                against bipartite and is deleted once that comparison
+  #                passes. See docs/STAGE1_RUNBOOK.md for the A/B protocol.
+  graph_features:
+    source: bipartite
+
+  # ------------------------------------------------------------------
+  # projections (graph_features.source: projection ONLY)
   # ------------------------------------------------------------------
   # SET THE DEGREE CAPS FROM projection_density_check's
   # top_merchants_by_degree AND top_cards_by_degree, which the pipeline runs
@@ -202,21 +247,59 @@ stage1_pipeline:
     # A card-merchant pair seen once is weak evidence of co-location. 2 both
     # shrinks the projection and makes an edge mean something stronger.
     min_interaction_txn_count: 1
-    num_of_source_batches: 1
+    # card_card_with_weights now runs ONE REST INVOCATION PER BATCH, each an
+    # independently committed graph-update transaction (sync, not detached).
+    # Raising this bounds both the per-call accumulator memory AND the commit
+    # size, and a crash resumes at --from-index instead of redoing the pass.
+    # It changes transaction boundaries, never the produced graph. Batching
+    # still does NOT bound a hub -- only max_merchant_degree does.
+    #
+    # 24 rather than 1 for the regenerated load: at 1 the single invocation
+    # holds every batch's @edge_weight map at once (order 1e8 entries) and
+    # commits the whole projection in one transaction -- the exact failure the
+    # per-batch hardening exists to prevent, and the shape of the reset_build
+    # that wedged the live engine for 8+ hours on 2026-07-31.
+    #
+    # DO NOT change this value between a crash and its --from-index resume:
+    # batches partition cards by getvid(c) % N, so completed batches cover
+    # residues mod N_old and resumed ones mod N_new, leaving cards in NEITHER
+    # set with no pairs and no gate that notices. A changed N means re-running
+    # the build's whole projection phase from its first batch.
+    num_of_source_batches: 24
     density_top_k: 25
+    # The pairing-cost budget the configured max_merchant_degree must price
+    # under: sum over merchants with deg <= cap of deg*(deg-1)/2, computed
+    # exactly by projection_density_check (the builder SKIPS merchants above
+    # the cap, so this is the real cost, not an estimate). Over budget stops
+    # the build at the density check -- BEFORE the builders run -- via
+    # ABORT_capped_candidate_pairs_over_budget. The runbook's arm-A criterion
+    # is ~5e8; 0 disarms. Only read in projection mode.
+    pair_budget: 500000000.0
 
   # ------------------------------------------------------------------
-  # structure: ONE min_weight, shared
+  # structure: ONE threshold per mode, shared
   # ------------------------------------------------------------------
-  # wcc_*, pagerank_*, louvain_* and kcore_* all take a min_weight and every
-  # one of their headers says it MUST equal the others'. Different values
-  # mean c_size and pagerank describe different graphs and no reader can
-  # tell, so it is a single key here and there is no way to set them apart.
+  # Projection mode: wcc_*, pagerank_*, louvain_* and kcore_* all take a
+  # min_weight and every one of their headers says it MUST equal the others'.
+  # Bipartite mode: wcc_bipartite, pagerank_bipartite and louvain_bipartite
+  # take min_txn_count under the same rule. Different values mean c_size and
+  # pagerank describe different graphs and no reader can tell, so each is a
+  # single key here and there is no way to set them apart.
   #
-  # Note the type split: wcc_* and pagerank_* declare it FLOAT, louvain_* and
-  # kcore_* declare it INT. The pipeline refuses to start with a fractional
-  # value while either optional family is enabled.
+  # Note the type split on min_weight: wcc_* and pagerank_* declare it FLOAT,
+  # louvain_* and kcore_* declare it INT. The pipeline refuses to start with a
+  # fractional value while either optional family is enabled. min_txn_count is
+  # INT in every bipartite reader -- the split does not carry over.
   structure:
+    # The bipartite readers' threshold on Has_Interaction_With_Merchant's
+    # txn_count. 1 admits every pair that ever transacted; 2 means the pair
+    # came back, which both shrinks the traversed graph and keeps cc_degree
+    # distinct from distinct_merchant_count (at 1 they are EQUAL for cards --
+    # see wcc_bipartite's header). SET IT FROM interaction_strength_histogram's
+    # surviving-edges and attachment columns, read together, and record the
+    # measurement in tuning_provenance.py in the same commit. Starts at 1
+    # until that histogram has been read on the regenerated load.
+    min_txn_count: 1
     # MEASURED, not guessed. projection_weight_histogram on the 93.1M-edge
     # Card_Card projection: weights run 1..39, mean 3.26, and
     #     min_weight  edges kept   cards attached   avg degree
@@ -238,7 +321,16 @@ stage1_pipeline:
 
   pagerank:
     max_change: 0.001
-    maximum_iteration: 25
+    # 150, not 25: pagerank_bipartite's scores are deliberately unnormalized
+    # (its header says why), so the hub merchant's score is O(1e4) and an
+    # ABSOLUTE tolerance of 0.001 needs ~ln(1e7)/ln(1/damping) ~ 99 power
+    # iterations on a bipartite graph (residual decays as damping^k exactly).
+    # At 25 the loop hit iterations_run == iteration_limit on EVERY build --
+    # the query's own header calls that state not comparable across builds,
+    # and the advisory fired permanently. One iteration is 2 passes over the
+    # ~260k interaction edges, so 150 iterations is seconds; the same budget
+    # is harmless in projection mode (both A/B arms keep identical keys).
+    maximum_iteration: 150
     damping: 0.85
 
   # ------------------------------------------------------------------

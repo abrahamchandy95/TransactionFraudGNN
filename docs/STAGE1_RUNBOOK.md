@@ -210,6 +210,87 @@ change the graph, so record whatever you use.
    A loader that stamps a different NUMBER of folds than `train_folds` asks for
    raises rather than picking one, and names both numbers.
 
+## Graph-feature substrate, and the projection A/B
+
+`graph_features.source` picks what the structural columns (`pagerank`,
+`c_id`/`c_size`/`cc_degree`, `louvain_*`) are computed on:
+
+- **`bipartite`** (default) — `wcc_bipartite`, `pagerank_bipartite` and
+  `louvain_bipartite` run directly on `Has_Interaction_With_Merchant`,
+  thresholded on `e.txn_count >= structure.min_txn_count`. Cost is linear in
+  interaction edges; there are no degree caps and nothing is materialized.
+  Cutoff-correctness is inherited: the interaction edge is THE CUTOFF GUARD.
+  Pick `min_txn_count` from `interaction_strength_histogram` exactly the way
+  `min_weight` was picked from the weight histogram — surviving edges and
+  attachment, read together — and record the measurement in
+  `tuning_provenance.py` in the same commit. Note that at `min_txn_count = 1`
+  a card's `cc_degree` equals `distinct_merchant_count` (duplicate column);
+  2 restores it as a distinct strong-tie degree.
+- **`projection`** — the materialized `Card_Card` / `Merchant_Merchant` path.
+  Cost is Σ over hubs of degree², which the regenerated load (one merchant
+  reaching ~51% of ~97k cards) puts in the billions of candidate pairs. It
+  exists ONLY as the A arm of the comparison below and is deleted once that
+  comparison passes.
+
+**The A/B protocol.** Two full Stage-1 runs on the same load, sequential
+(one build lives in the graph at a time), identical in every config key
+except `graph_features.source`, the projection caps and the two thresholds:
+
+1. Arm A (projection): tighten `projection.max_merchant_degree` from
+   `projection_density_check`'s `top_merchants_by_degree` — largest cap that
+   keeps cumulative Σ deg·(deg−1)/2 under ~5×10⁸ — and re-pick
+   `structure.min_weight` from the weight histogram ON THIS LOAD. If no
+   feasible cap leaves a non-degenerate projection, that is itself the A-arm
+   result; record it and fall back to the absolute criterion below.
+   Two cost guards while doing this: (a) `projection.num_of_source_batches`
+   must be ≥ ~20 on the regenerated load (it changes transaction boundaries,
+   never the produced graph — but never change it between a crash and its
+   `--from-index` resume; a changed N means re-running the whole projection
+   phase); (b) `top_merchants_by_degree` prints only `density_top_k` entries,
+   so if the smallest printed degree is still above the cap being considered,
+   raise `projection.density_top_k` until it is not — otherwise the excluded
+   Σ deg·(deg−1)/2 is under-counted and the criterion reads as an upper bound
+   only.
+2. Point `tigergraph_export.output_dir`, `assemble.*_dir`, **`data.matrix_dir`**,
+   `stage1.output_dir` and `--manifest` at per-arm paths (`*_proj` / `*_bip`).
+   `data.matrix_dir` is the one the TRAINER reads (`assemble.matrix_dir` is
+   where the matrix is WRITTEN; they alias only by both defaulting to
+   `data/stage1/matrix`) — flip `assemble.*` without it and both arms train on
+   whichever matrix was assembled last, and the comparison passes vacuously.
+   `--manifest` must be exactly `<stage1.output_dir>/feature_pipeline_manifest.json`
+   per arm: `compare_stage1_ab.py` looks up that literal filename and silently
+   downgrades to row-only checks when absent. Export the fact
+   table ONCE and copy it into both export dirs — identical rows by
+   construction.
+3. Re-run `install_gsql` after EVERY config flip: the install set derives
+   from `build_calls` with the config on disk, and a stale endpoint dies
+   after `reset_build` has already destroyed the previous build.
+4. Per arm: validate → pipeline → assemble → `train_xgboost --variant all`.
+   Then:
+
+       python scripts/compare_stage1_ab.py artifacts/stage1_proj artifacts/stage1_bip
+
+   which asserts the two runs scored identical rows and reports the PAIRED
+   bootstrap of B−A on `raw_plus_graph` test AUCPR.
+
+**Acceptance** (all): identical split rows/frauds in both manifests; all
+gates pass; the paired CI does not show B significantly worse; B's graph
+lift ≥ A's or their CIs overlap; B's `pagerank`/`cc_degree` carry spread.
+Arm A's features on this load are cap-distorted by construction, so "no
+degradation" means "≥ the best feasible configuration of the old path".
+Fallback if A is infeasible: B's graph lift over raw is positive (CI
+excludes 0). XGBoost is not bit-deterministic — the CI is the instrument,
+never point equality.
+
+In bipartite mode the new enforced gate is
+`mode_mixture_communities_MUST_BE_ZERO` (bipartite-family and single-family
+communities coexisting = a stale-Community leak through a broken reset), and
+`component_size_histogram_MUST_HAVE_NO_KEY_1` carries over with a stronger
+invariant (minimum component = 1 card + 1 merchant). The advisory analog of
+`card_card_saturation_hint` is `max_merchant_reach_share > 0.3` on
+`projection_density_check`, which still runs in both modes because its hub
+stats feed the Stage-2 fan-out drift check.
+
 ## Numbers to read, in order
 
 The pipeline prints these as `gate` lines (enforced, and a failure stops the
@@ -328,7 +409,7 @@ already exported — the next `reset_build` destroys them.
 
 ## What is deliberately not in this stage
 
-- `fastrp_*` and `neighbourhood_aggregates_*`. A 1-hop mean is one GNN layer
+- `fastrp_*` and `neighborhood_aggregates_*`. A 1-hop mean is one GNN layer
   with weights fixed at 1/degree and FastRP is a graph embedding. Either in the
   baseline and Stage 2's lift stops meaning "the GNN helped". They install under
   `--include-stage2`.
