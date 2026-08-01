@@ -50,6 +50,7 @@ link-prediction loss on held-out edges and nothing else.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,6 +113,29 @@ def _gather_features(
     return out
 
 
+def estimate_step_bytes(model: RGCN, node_counts: Mapping[str, int]) -> int:
+    """Activation bytes a forward+backward will hold for this batch.
+
+    ``Batch.bytes_held()`` prices the SAMPLER's tensors -- dst ids, times,
+    edge index -- which on a capped batch is tens of megabytes. The step's
+    real peak is dominated by the per-node REPRESENTATIONS, which the sampler
+    never sees: every node carries an input projection, two convolution
+    outputs and a LayerNorm, autograd saves most of them for the backward
+    pass, and the optimizer then holds a gradient of the same width.
+
+    Widths per node, in float32 units: ``hidden`` (projection) + ``hidden``
+    (conv1) + ``out`` (conv2). Doubled for the gradients autograd retains.
+    That is a LOWER BOUND -- it ignores dropout masks, LayerNorm's saved
+    statistics and the decoder's scores -- and it is deliberately a bound
+    rather than a fitted constant: the number exists to stop a run before
+    the allocator does, and an estimate that overshoots would stop runs that
+    would have fit.
+    """
+    nodes = sum(node_counts.values())
+    per_node_floats = 2 * model.hidden_dim + model.out_dim
+    return nodes * per_node_floats * 4 * 2
+
+
 def train_epoch(
     model: RGCN,
     decoder: DistMultDecoder,
@@ -164,14 +188,25 @@ def train_epoch(
             extra_seeds={"Merchant": (merchant_seeds, merchant_times)},
         )
         try:
-            held = batch.bytes_held()
+            # Sampler tensors PLUS the activations the forward pass is about
+            # to allocate. Checked BEFORE the forward, because a guard that
+            # only measures what already exists cannot stop an allocation
+            # that has not happened yet -- and the activations are the larger
+            # term by an order of magnitude, so the old check could not fire
+            # before a CUDA OOM killed the run.
+            sampler_bytes = batch.bytes_held()
+            activation_bytes = estimate_step_bytes(model, batch.node_counts())
+            held = sampler_bytes + activation_bytes
             peak_batch = max(peak_batch, held)
             if max_batch_bytes is not None and held > max_batch_bytes:
                 raise TrainError(
-                    f"batch held {held / 1e9:.2f} GB, above the "
-                    f"{max_batch_bytes / 1e9:.2f} GB limit. Tighten the fan-out "
-                    "caps in tfgnn.stage2.fanout -- on this dataset one merchant "
-                    "reaches 49% of cards, so a cap is what bounds the batch."
+                    f"batch would hold {held / 1e9:.2f} GB "
+                    f"({sampler_bytes / 1e9:.2f} GB sampled + "
+                    f"{activation_bytes / 1e9:.2f} GB activations, a lower "
+                    f"bound), above the {max_batch_bytes / 1e9:.2f} GB limit. "
+                    "Tighten the fan-out caps in tfgnn.stage2.fanout -- on "
+                    "this dataset one merchant reaches 49% of cards, so a cap "
+                    "is what bounds the batch -- or lower --batch-size."
                 )
             dropped += batch.edges_dropped_by_time
 
@@ -227,6 +262,85 @@ def train_epoch(
         "peak_batch_bytes": float(peak_batch),
         "edges_dropped_by_time": float(dropped),
     }
+
+
+@torch.no_grad()
+def evaluate_epoch(
+    model: RGCN,
+    decoder: DistMultDecoder,
+    sampler: NeighborSampler,
+    seeds: Seeds,
+    features: dict[str, Tensor],
+    real_pairs: PairIndex,
+    batch_size: int,
+    num_merchants: int,
+    num_cards: int,
+    regime: NegativeRegime,
+    generator: torch.Generator | None = None,
+) -> float:
+    """Link-prediction loss on HELD-OUT edges. The module contract's validation.
+
+    ``train_epoch``'s loss falls monotonically with epochs whether or not the
+    model is learning anything transferable, so on its own it cannot answer
+    "is this overfitting". This scores the val-window target edges the seed
+    mask withheld -- edges the weights never saw -- with the same objective,
+    which is the only signal this file is allowed to select on: an early stop
+    on the downstream XGBoost metric would be leak rule 4 (see the module
+    docstring's "WHAT IS DELIBERATELY NOT HERE").
+
+    Sampling still respects each seed's own time, so a val edge reads a
+    message-passing neighbourhood strictly before itself; this measures
+    generalisation, not a second training pass.
+
+    ``model.eval()`` for the duration: dropout during scoring would make the
+    number noisy across epochs for a reason that has nothing to do with the
+    model. Restored to train mode by the caller's next ``train_epoch``.
+    """
+    model.eval()
+    decoder.eval()
+    total = 0.0
+    steps = 0
+    for start in range(0, len(seeds), batch_size):
+        chunk = seeds.slice(start, start + batch_size)
+        if len(chunk) == 0:
+            continue
+        neg_card, neg_merchant = sample_negatives(
+            chunk.card, num_cards, num_merchants, real_pairs,
+            regime=regime, generator=generator,
+        )
+        merchant_seeds = torch.cat([chunk.merchant, neg_merchant])
+        merchant_times = torch.cat([chunk.time, chunk.time[: neg_merchant.numel()]])
+        batch = sampler.sample(
+            chunk.card,
+            chunk.time,
+            extra_seeds={"Merchant": (merchant_seeds, merchant_times)},
+        )
+        try:
+            embeddings = model(
+                _gather_features(batch, features),
+                batch.edge_index,
+                batch.node_counts(),
+            )
+            positive = decoder(
+                embeddings["Card"][batch.id_map.to_local("Card", chunk.card)],
+                embeddings["Merchant"][
+                    batch.id_map.to_local("Merchant", chunk.merchant)
+                ],
+            )
+            negative = decoder(
+                embeddings["Card"][batch.id_map.to_local("Card", neg_card)],
+                embeddings["Merchant"][
+                    batch.id_map.to_local("Merchant", neg_merchant)
+                ],
+            )
+            total += float(bce_loss(positive, negative))
+            steps += 1
+        finally:
+            batch.free()
+
+    model.train()
+    decoder.train()
+    return total / steps if steps else float("nan")
 
 
 @torch.no_grad()

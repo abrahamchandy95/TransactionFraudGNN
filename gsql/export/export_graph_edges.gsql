@@ -193,19 +193,36 @@ CREATE OR REPLACE QUERY export_relation_edges(
   /* ---- ownership and category. Static, so event_seq is a lower bound
           on observability rather than an event time; that is what the
           loader stamps and it is admitted by every later cutoff. ---- */
+  /* THESE TWO GUARD THE 0 STAMP LIKE EVERY OTHER BRANCH. They used to
+     emit unconditionally, which is the one way an untimed edge reaches
+     the sampler: 0 is admitted by EVERY cutoff, so a 0-stamped ownership
+     edge puts its card in every fold's message-passing graph including
+     folds that precede the card's existence -- D3a's violation, silent,
+     and on the ownership edge that connects a card to its party's whole
+     co-use neighbourhood. The loader's first live run stamped exactly
+     this population wrong (see this file's header), so the case is
+     observed, not theoretical. Skipping is right rather than clamping:
+     skipped_unknown_event_seq_MUST_BE_ZERO then stops the run and names
+     the loader, instead of inventing a time nobody measured. */
   ELSE IF relation == "Party_Has_Card" THEN
     parties = SELECT p FROM Party:p
               WHERE getvid(p) >= page_start AND getvid(p) < page_end;
     res = SELECT p FROM parties:p -(Party_Has_Card>:e)- Card:c
-          ACCUM @@rows += EdgeRow(getvid(p), getvid(c), e.edge_event_seq),
-                @@emitted += 1;
+          ACCUM
+            CASE WHEN e.edge_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(p), getvid(c), e.edge_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
 
   ELSE IF relation == "Party_Is_Merchant" THEN
     parties = SELECT p FROM Party:p
               WHERE getvid(p) >= page_start AND getvid(p) < page_end;
     res = SELECT p FROM parties:p -(Party_Is_Merchant>:e)- Merchant:m
-          ACCUM @@rows += EdgeRow(getvid(p), getvid(m), e.edge_event_seq),
-                @@emitted += 1;
+          ACCUM
+            CASE WHEN e.edge_event_seq > 0 THEN
+                @@rows += EdgeRow(getvid(p), getvid(m), e.edge_event_seq),
+                @@emitted += 1
+              ELSE @@skipped_no_time += 1 END;
 
   /* Merchant_Assigned carries NO attributes in the schema (782-784): a
      merchant is born with its category. The honest time is therefore the
@@ -229,11 +246,19 @@ CREATE OR REPLACE QUERY export_relation_edges(
           pairs with the SOURCE in the page window, so each orientation
           is emitted exactly once across a full paging sweep. ---- */
   ELSE IF relation == "Party_Shares_Device" THEN
-    IF page_start == 0 THEN
-      hubs = SELECT d FROM Device:d
-             WHERE d.outdegree("Party_Has_Device") >= 1000
-             POST-ACCUM (d) @@hub_endpoints_excluded += 1;
-    END;
+    /* THE CENSUS RUNS ON EVERY PAGE and reports the same number each
+       time. It used to be gated on `page_start == 0` to run once, but
+       getvid is SEGMENT-BASED: Party starts near 69.2M on this instance,
+       so page_start is NEVER 0 for a Party-sourced relation and the
+       count was structurally always 0 -- a diagnostic that reads "no
+       hubs excluded" precisely when hubs are being excluded. Same
+       resolution, and same reasoning, as card_card_with_weights' hub
+       census: a per-page 0 looks like an answer. Cost is one scan of
+       the Device vertices per page, which is thousands of vertices
+       against a page that walks two Party_Has_Device hops. */
+    hubs = SELECT d FROM Device:d
+           WHERE d.outdegree("Party_Has_Device") >= 1000
+           POST-ACCUM (d) @@hub_endpoints_excluded += 1;
     parties = SELECT p FROM Party:p
               WHERE getvid(p) >= page_start AND getvid(p) < page_end;
     res = SELECT q
@@ -257,11 +282,10 @@ CREATE OR REPLACE QUERY export_relation_edges(
             q.@pair_seq.clear();
 
   ELSE IF relation == "Party_Shares_IP" THEN
-    IF page_start == 0 THEN
-      hubs = SELECT n FROM IP:n
-             WHERE n.outdegree("Party_Has_IP") >= 1000
-             POST-ACCUM (n) @@hub_endpoints_excluded += 1;
-    END;
+    /* Every page, for the reason given on the Device branch above. */
+    hubs = SELECT n FROM IP:n
+           WHERE n.outdegree("Party_Has_IP") >= 1000
+           POST-ACCUM (n) @@hub_endpoints_excluded += 1;
     parties = SELECT p FROM Party:p
               WHERE getvid(p) >= page_start AND getvid(p) < page_end;
     res = SELECT q

@@ -722,6 +722,26 @@ class FakeGraph:
             }
         ]
 
+    def _q_card_home_distance(self, params: dict[str, object]) -> list[object]:
+        # Batched like the builder: card-derived counters are slices, the
+        # merchant census (and its gate) is full on every call.
+        batch = int(cast(int, params.get("source_batch", 0)))
+        batches = int(cast(int, params.get("num_of_source_batches", 1)))
+        return [
+            {
+                "merchants_with_multiple_locations_MUST_BE_ZERO": 0,
+                "edges_written": 600 // batches,
+                "edges_missing_geography": 300 // batches,
+                "cards_with_home_coordinates": (CARDS - 20) // batches,
+                "cards_with_multiple_tenures": 0,
+                "merchants_with_location": MERCHANTS - 1,
+                "max_distance_km": 1_500.0,
+                "distance_sum_km": 90_000.0 / batches,
+                "source_batch": batch,
+                "source_batch_count": batches,
+            }
+        ]
+
     def _q_card_merchant_degree_stats(self, params: dict[str, object]) -> list[object]:
         del params
         return [

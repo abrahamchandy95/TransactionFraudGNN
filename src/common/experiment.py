@@ -18,6 +18,8 @@ from typing import TypedDict, cast
 
 import yaml
 
+from common.config import project_root
+
 
 type ConfigValue = (
     None | bool | int | float | str | list[ConfigValue] | dict[str, ConfigValue]
@@ -198,8 +200,12 @@ def record_run(
     Returns the JSON path. The same configuration produces the same hash,
     allowing reruns to be distinguished from configuration edits.
     """
+    # Project-anchored default: this writes a run LEDGER, and a cwd-relative
+    # default scatters it into whichever directory the caller happened to be
+    # in, which defeats the point of a ledger. An explicit results_dir is
+    # honoured as given.
     if results_dir is None:
-        results_dir = Path("results")
+        results_dir = project_root() / "results"
 
     runs_dir = results_dir / "runs"
     runs_dir.mkdir(

@@ -178,7 +178,13 @@ def _attach_embeddings(frame: pd.DataFrame, matrix_root: Path) -> pd.DataFrame:
     would silently undo the forward-chaining fix that turned the graph lift
     positive.
     """
-    directory = Path("artifacts/stage2/embeddings")
+    # Project-anchored, not cwd-anchored, and that distinction is load-bearing
+    # HERE specifically: a miss returns the frame untouched, so reading the
+    # wrong directory is indistinguishable from "Stage 2 has not run" -- the
+    # embedding arm would quietly report a duplicate of raw_plus_graph. Every
+    # other path in this module already resolves through _resolve; this one
+    # was the exception.
+    directory = _resolve("artifacts/stage2/embeddings")
     if not directory.is_dir():
         return frame
 

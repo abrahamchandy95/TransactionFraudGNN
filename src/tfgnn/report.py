@@ -286,11 +286,39 @@ def _panel_loss(axis: Any, stage2: Mapping[str, Any]) -> bool:
     ]
     if not losses:
         return False
+    # The HELD-OUT curve, when the run recorded one. Training loss alone
+    # falls with epochs whether or not anything transferable is being
+    # learned; the two curves DIVERGING is the overfitting signature, and a
+    # val curve that never moves is the starved-model one. Plotted on the
+    # same axis on purpose -- the gap between them is the quantity to read,
+    # and separate axes would hide it.
+    # Keyed on PRESENCE, not on the value: _f defaults a missing key to 0.0,
+    # which would draw a val curve pinned at zero for every run that never
+    # recorded one -- a chart of a number that does not exist.
+    entries = [
+        cast("Mapping[str, Any]", e)
+        for e in cast("Sequence[Any]", history)
+        if isinstance(e, Mapping)
+    ]
+    has_val = any("val_loss" in e for e in entries)
+    val = [_f(e.get("val_loss")) for e in entries]
+
     epochs = list(range(1, len(losses) + 1))
-    axis.plot(epochs, losses, "-o", color=_BAR, linewidth=2.2, markersize=6)
+    axis.plot(
+        epochs, losses, "-o", color=_BAR, linewidth=2.2, markersize=6,
+        label="train" if has_val else None,
+    )
+    if has_val:
+        axis.plot(
+            epochs[: len(val)], val, "-o", color=_NEG, linewidth=2.2,
+            markersize=6, label="held-out val",
+        )
+        axis.legend(frameon=False, fontsize=8.5, labelcolor=_MUTED)
     axis.set_xlabel("epoch", fontsize=9.5, color=_MUTED)
     axis.set_ylabel("loss", fontsize=9.5, color=_MUTED)
     axis.set_xticks(epochs)
+    # Annotate the training curve only: two sets of labels on one axis
+    # collide at exactly the interesting moment, when the curves converge.
     for x, y in zip(epochs, losses):
         axis.annotate(
             f"{y:.4f}", xy=(x, y), xytext=(0, 8), textcoords="offset points",
@@ -298,9 +326,15 @@ def _panel_loss(axis: Any, stage2: Mapping[str, Any]) -> bool:
         )
     guarantee = str(stage2.get("temporal_guarantee", "unknown"))
     _style(
-        axis, "Stage 2 — R-GCN training loss",
+        axis,
+        "Stage 2 — R-GCN loss" if has_val else "Stage 2 — R-GCN training loss",
         f"{guarantee}; a FLAT curve at a suspiciously good value is the "
-        "signature of a leak",
+        "signature of a leak"
+        + (
+            ". Train falling while val flattens is overfitting"
+            if has_val
+            else ""
+        ),
     )
     return True
 
@@ -390,6 +424,13 @@ def summarise(
     return "\n".join(lines)
 
 
+def _resolve(path: Path) -> Path:
+    """Anchor a relative path to the project, never to the shell's cwd."""
+    from common.config import project_root
+
+    return path if path.is_absolute() else project_root() / path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Plot the Stage 1 arms, the lifts and Stage 2 training."
@@ -405,6 +446,12 @@ def main() -> None:
         "--dpi", type=int, default=150, help="raise for print, 150 is screen-sharp"
     )
     args = parser.parse_args()
+    # Project-anchored, like every other artifact path in the repo. A missing
+    # artifact is reported and skipped rather than faked, so a cwd-relative
+    # default would draw an honest-looking chart of nothing at all.
+    args.stage1 = _resolve(args.stage1)
+    args.stage2 = _resolve(args.stage2)
+    args.out = _resolve(args.out)
 
     stage1 = _load(args.stage1)
     stage2 = _load(args.stage2)

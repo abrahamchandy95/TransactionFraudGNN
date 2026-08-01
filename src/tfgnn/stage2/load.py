@@ -35,6 +35,7 @@ Use it to prove the pipeline before paying for the transaction path.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -284,8 +285,18 @@ def export_graph(
 
 def load_edges(
     directory: Path, device: torch.device
-) -> tuple[dict[EdgeTriple, tuple[Tensor, Tensor, Tensor]], dict[str, int]]:
+) -> tuple[
+    dict[EdgeTriple, tuple[Tensor, Tensor, Tensor]],
+    dict[str, int],
+    dict[str, Tensor],
+]:
     """Parquet -> per-triple tensors, with getvid DENSIFIED per node type.
+
+    Returns (edges, node_counts, dense_ids). ``dense_ids[type][i]`` is the
+    getvid of dense node i -- returned rather than kept private because it is
+    the ONLY thing that can align the vertex map and the Stage-1 feature
+    tables to this graph's node ids; deriving it a second time from the
+    vertex map is what silently mislabelled them.
 
     Densification is the step that lets the export use getvid at all: getvid is
     dense per segment but not globally, so the ids are remapped to [0, N) per
@@ -357,11 +368,30 @@ def load_edges(
             f"  NOTE relations not exported and therefore absent from the graph: "
             f"{missing}"
         )
-    return edges, node_counts
+    return edges, node_counts, tables
 
 
-def load_vertex_maps(directory: Path) -> dict[str, Any]:
-    """Card/Merchant primary ids in DENSE id order, for the embedding join."""
+def load_vertex_maps(
+    directory: Path, dense_ids: Mapping[str, Tensor]
+) -> dict[str, Any]:
+    """Card/Merchant primary ids in DENSE id order, for the embedding join.
+
+    *** THE ORDER IS DEFINED BY ``dense_ids``, NOT BY THE VERTEX MAP. ***
+    The dense id space is built from the getvids that actually APPEAR IN
+    EXPORTED EDGES, while the vertex map holds every vertex of the type. The
+    two are equal only when no vertex is edgeless -- and they are routinely
+    NOT equal, most obviously under ``--relations pair``, where only cards
+    holding an interaction edge for the build enter the graph at all.
+
+    Reading the vertex map positionally therefore assigned each embedding the
+    key of whichever vertex sat at that ROW, shifting every key past the
+    first absent vertex. Silent, and it mislabels the embeddings joined onto
+    27M transaction rows -- the same class of failure as a mis-keyed join,
+    with nothing to compare against afterwards.
+
+    Selecting by vid keeps the two in step by construction: dense id i is
+    ``dense_ids[type][i]``, so its key is the vertex map's row for that vid.
+    """
     import pandas as pd
 
     out: dict[str, Any] = {}
@@ -369,8 +399,25 @@ def load_vertex_maps(directory: Path) -> dict[str, Any]:
         path = directory / f"vertexmap_{node_type}.parquet"
         if not path.is_file():
             raise LoadError(f"missing vertex map {path}")
-        frame = pd.read_parquet(path).sort_values("vid").reset_index(drop=True)
-        out[node_type] = frame["key"].astype("string")
+        frame = pd.read_parquet(path)
+        wanted = dense_ids.get(node_type)
+        if wanted is None:
+            # No edge of this run mentions the type, so it has no dense space
+            # and nothing will index into these keys.
+            out[node_type] = pd.Series([], dtype="string")
+            continue
+        keyed = frame.set_index("vid")["key"].astype("string")
+        ordered = keyed.reindex(wanted.cpu().numpy())
+        unknown = int(ordered.isna().sum())
+        if unknown:
+            raise LoadError(
+                f"{node_type}: {unknown} getvid(s) appear in exported edges "
+                f"but not in {path.name}, so their embeddings cannot be "
+                "keyed to a primary id. The vertex map and the edge export "
+                "came from different loads -- re-export with "
+                "--overwrite-export."
+            )
+        out[node_type] = ordered.reset_index(drop=True)
     return out
 
 
@@ -380,6 +427,7 @@ def load_node_features(
     build_id: str,
     node_counts: dict[str, int],
     device: "torch.device",
+    dense_ids: Mapping[str, Tensor],
 ) -> tuple[dict[str, Tensor], dict[str, int]]:
     """Stage 1's dimension features, aligned to DENSE Stage 2 node ids.
 
@@ -412,7 +460,7 @@ def load_node_features(
     )
 
     dimensions = stage1_export / "dimensions" / build_id
-    maps = load_vertex_maps(graph_dir)
+    maps = load_vertex_maps(graph_dir, dense_ids)
 
     # Columns to use: the numeric feature columns of each dimension table, minus
     # join keys and the geography inputs assemble consumes and drops.
@@ -442,6 +490,13 @@ def load_node_features(
         frame = frame.set_index(key)
 
         # Reindex onto the DENSE id order the graph uses. Absent -> NaN.
+        # maps[node_type] is now dense-ordered BY CONSTRUCTION (it is selected
+        # by vid from the dense id table), so row i of this matrix is dense
+        # node i. It used to be the vertex map read positionally, and the
+        # pad/truncate below then silently handed the first `count` rows'
+        # features to whichever nodes held those dense ids -- a mislabelling
+        # whenever any vertex was absent from the exported edges, which is
+        # the NORMAL case under --relations pair.
         ordered = frame.reindex(maps[node_type].to_numpy())[use]
         matrix = ordered.to_numpy(dtype="float32")
         # -1 is Stage 1's "not computed" sentinel; it must not reach a linear
@@ -449,11 +504,13 @@ def load_node_features(
         matrix = np.where(matrix <= -1, np.nan, matrix)
 
         count = node_counts.get(node_type, matrix.shape[0])
-        if matrix.shape[0] < count:
-            pad = np.full((count - matrix.shape[0], matrix.shape[1]), np.nan,
-                          dtype="float32")
-            matrix = np.concatenate([matrix, pad])
-        matrix = matrix[:count]
+        if matrix.shape[0] != count:
+            raise LoadError(
+                f"{node_type}: built {matrix.shape[0]} feature rows for "
+                f"{count} dense nodes. The vertex map and the dense id space "
+                "disagree, so every row past the first gap would be assigned "
+                "to the wrong node. Re-export with --overwrite-export."
+            )
 
         features[node_type] = torch.as_tensor(matrix, device=device)
         raw_dims[node_type] = int(matrix.shape[1])

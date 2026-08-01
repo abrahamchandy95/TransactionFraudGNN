@@ -99,43 +99,48 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     # a one-transaction reset of a materialized projection is what wedged the
     # live engine for 17+ hours on 2026-07-31.
     ScriptSpec("reset_build", "lifecycle/reset_build.gsql", ("reset_build",), CORE),
+    # gsql/identity/ and gsql/projection/ carry NUMERIC FILENAME PREFIXES that
+    # mirror this registry's order (identity 01..08 is the ER chain the module
+    # docstring calls load-bearing; projection 01..04 is density_check ->
+    # builders -> histogram). The prefixes are a reading aid only: the run
+    # order is THIS tuple, and nothing parses a filename for a number.
     ScriptSpec(
-        "reset_identity", "identity/reset_identity.gsql", ("reset_identity",), CORE
+        "reset_identity", "identity/01_reset_identity.gsql", ("reset_identity",), CORE
     ),
     # ---- phase 2: entity resolution ----
     ScriptSpec(
         "measure_pii_degrees",
-        "identity/measure_pii_degrees.gsql",
+        "identity/02_measure_pii_degrees.gsql",
         ("measure_pii_degrees",),
         CORE,
     ),
     ScriptSpec(
-        "match_parties", "identity/match_parties.gsql", ("match_parties",), CORE
+        "match_parties", "identity/03_match_parties.gsql", ("match_parties",), CORE
     ),
     ScriptSpec(
         "stamp_same_as_provenance",
-        "identity/stamp_same_as_provenance.gsql",
+        "identity/04_stamp_same_as_provenance.gsql",
         ("stamp_same_as_provenance",),
         CORE,
     ),
     ScriptSpec(
-        "unify_parties", "identity/unify_parties.gsql", ("unify_parties",), CORE
+        "unify_parties", "identity/05_unify_parties.gsql", ("unify_parties",), CORE
     ),
     ScriptSpec(
         "assert_resolved_entity",
-        "identity/assert_resolved_entity.gsql",
+        "identity/06_assert_resolved_entity.gsql",
         ("assert_resolved_entity",),
         CORE,
     ),
     ScriptSpec(
         "resolved_entity_stats",
-        "identity/resolved_entity_stats.gsql",
+        "identity/07_resolved_entity_stats.gsql",
         ("resolved_entity_stats",),
         CORE,
     ),
     ScriptSpec(
         "stamp_resolved_entity_keys",
-        "identity/stamp_resolved_entity_keys.gsql",
+        "identity/08_stamp_resolved_entity_keys.gsql",
         ("stamp_resolved_entity_keys",),
         CORE,
     ),
@@ -173,7 +178,7 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     ),
     ScriptSpec(
         "density_check",
-        "projection/density_check.gsql",
+        "projection/01_density_check.gsql",
         ("projection_density_check",),
         CORE,
     ),
@@ -192,13 +197,13 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     # ---- phase 4: projections (graph_features.source: projection only) ----
     ScriptSpec(
         "card_card_with_weights",
-        "projection/card_card_with_weights.gsql",
+        "projection/02_card_card_with_weights.gsql",
         ("card_card_with_weights",),
         CORE,
     ),
     ScriptSpec(
         "merchant_merchant_with_weights",
-        "projection/merchant_merchant_with_weights.gsql",
+        "projection/03_merchant_merchant_with_weights.gsql",
         ("merchant_merchant_with_weights",),
         CORE,
     ),
@@ -334,7 +339,7 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     # endpoint partway into the first build.
     ScriptSpec(
         "weight_histogram",
-        "projection/weight_histogram.gsql",
+        "projection/04_weight_histogram.gsql",
         ("projection_weight_histogram",),
         CORE,
     ),

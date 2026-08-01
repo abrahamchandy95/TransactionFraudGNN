@@ -482,15 +482,31 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
             ),
             # Geography onto the interaction edge. It writes only edges
             # build_interaction_edges created, which is what makes it
-            # cutoff-correct while taking no cutoff of its own.
-            QueryCall(
-                "card_home_distance",
-                {"build_id": bid, "cutoff_event_seq": cutoff},
-                "topology",
-                bid,
-                note="fills home_distance_km. TAKES A CUTOFF NOW: cardholders "
-                "relocate, so the home is the tenure live at this rank",
-            ),
+            # cutoff-correct while taking no cutoff of its own. Batched by
+            # card residue like the builder it follows: its write set is one
+            # attribute on every interaction edge of the build, which grows
+            # with every fold; the merchant census gate stays whole per call.
+            *[
+                QueryCall(
+                    "card_home_distance",
+                    {
+                        "build_id": bid,
+                        "cutoff_event_seq": cutoff,
+                        "source_batch": source_batch,
+                        "num_of_source_batches": interaction_batches,
+                    },
+                    "topology",
+                    bid,
+                    detached=False,
+                    expect_present=("source_batch_count",),
+                    note=(
+                        "fills home_distance_km; the home is the tenure live "
+                        f"at this rank. Bounded write transaction "
+                        f"{source_batch + 1}/{interaction_batches}"
+                    ),
+                )
+                for source_batch in range(interaction_batches)
+            ],
             # Read-only. In projection mode it can cancel the whole community
             # stage; in bipartite mode its hub stats still feed the Stage-2
             # fan-out drift check, which is why it runs in BOTH modes.
@@ -2029,7 +2045,10 @@ def main() -> None:
             runner.write_manifest()
 
     print(f"\ncompleted {min(stop, len(flat)) - args.from_index} calls")
-    print(f"manifest: {runner.manifest_path}")
+    # The RESOLVED path: this line is how the operator finds the artifact, and
+    # printing the relative form names a file that only exists if you happen
+    # to be standing in the project root.
+    print(f"manifest: {_resolve_manifest(runner.manifest_path)}")
     if exported:
         print(f"dimension tables exported for: {', '.join(sorted(exported))}")
         print(

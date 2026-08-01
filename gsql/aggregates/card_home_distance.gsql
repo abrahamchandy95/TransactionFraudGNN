@@ -143,9 +143,35 @@ here.
 
 USE GRAPH TF_GNN
 
+/*
+======================================================================
+ONE SOURCE BATCH PER CALL (2026-08-01)
+======================================================================
+Every pass here is CARD-anchored except the merchant location census,
+and the write pass stamps one attribute onto every interaction edge of
+the build -- a write set that GROWS WITH EVERY FOLD, committed at query
+end like every other GSQL write. Same conclusion, same idiom as
+reset_build / build_interaction_edges / card_card_with_weights: the
+pipeline issues one sync call per source batch, cards partitioned by
+getvid residue, and each call commits its own batch's edge writes.
+
+The card-derived counters below are therefore SLICES that telescope to
+the old single-call print. The merchant location census (passes 3/3b)
+deliberately runs UNFILTERED in every batch -- 1,327 merchants, one
+cheap pass -- so merchants_with_multiple_locations_MUST_BE_ZERO keeps
+its full meaning on every call, the same reasoning as the hub census
+in card_card_with_weights' header. Defaults (0, 1) keep a bare call
+byte-identical to the unbatched behaviour, which is also why the
+archived 2026-07-30 verification numbers still carry: they compare
+against a (0, 1) invocation.
+======================================================================
+*/
+
 CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
     STRING build_id,
-    UINT   cutoff_event_seq
+    UINT   cutoff_event_seq,
+    INT    source_batch = 0,
+    INT    num_of_source_batches = 1
 ) FOR GRAPH TF_GNN SYNTAX V2 {
 
   /* THE TENURE PICK. Three passes, for the same reason the merchant side
@@ -220,7 +246,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
   tenured = SELECT c
       FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE z.has_coordinates == TRUE
+      WHERE getvid(c) % num_of_source_batches == source_batch
+        AND z.has_coordinates == TRUE
         AND e2.edge_event_seq < cutoff_event_seq
       ACCUM c.@home_seq += e2.edge_event_seq, c.@tenure_count += 1;
 
@@ -238,7 +265,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
   keyed = SELECT c
       FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE z.has_coordinates == TRUE
+      WHERE getvid(c) % num_of_source_batches == source_batch
+        AND z.has_coordinates == TRUE
       ACCUM
         IF e2.edge_event_seq == c.@home_seq THEN
             c.@home_zip += z.id
@@ -256,7 +284,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
   homed = SELECT c
       FROM Card:c -(Card_Belongs_To_Party>:e1)- Party:p
                   -(Party_Has_Std_Postcode:e2)- Zipcode:z
-      WHERE z.has_coordinates == TRUE
+      WHERE getvid(c) % num_of_source_batches == source_batch
+        AND z.has_coordinates == TRUE
       ACCUM
         IF e2.edge_event_seq == c.@home_seq AND z.id == c.@home_zip THEN
             c.@home_lat += z.lat, c.@home_lon += z.lon, c.@has_home += TRUE
@@ -289,7 +318,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
   /* ---- 4. haversine onto every interaction edge of THIS build ---- */
   written = SELECT c
       FROM Card:c -(Has_Interaction_With_Merchant:e)- Merchant:m
-      WHERE e.build_id == build_id
+      WHERE getvid(c) % num_of_source_batches == source_batch
+        AND e.build_id == build_id
       ACCUM
         CASE WHEN c.@has_home AND m.@has_loc THEN
             DOUBLE dlat = (m.@loc_lat - c.@home_lat) * rad,
@@ -306,6 +336,8 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
             @@edges_missing_geography += 1
         END;
 
+  /* The merchant census is FULL on every batch (see the batching note);
+     every card-derived counter is this batch's slice and telescopes. */
   PRINT @@merchants_with_multiple_locations AS merchants_with_multiple_locations_MUST_BE_ZERO,
         @@edges_written                 AS edges_written,
         @@edges_missing_geography       AS edges_missing_geography,
@@ -314,5 +346,7 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_home_distance(
         @@merchants_with_location       AS merchants_with_location,
         @@distance_max                  AS max_distance_km,
         @@distance_sum                  AS distance_sum_km,
+        source_batch                    AS source_batch,
+        num_of_source_batches           AS source_batch_count,
         build_id                        AS build_id;
 }

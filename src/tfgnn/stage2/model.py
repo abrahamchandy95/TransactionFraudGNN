@@ -139,6 +139,7 @@ class RGCN(nn.Module):
         self._raw_dims = dict(raw_dims)
         self._node_types = tuple(node_types)
         self._out = out
+        self._hidden = hidden
 
     @staticmethod
     def _make_conv(
@@ -160,6 +161,16 @@ class RGCN(nn.Module):
     @property
     def out_dim(self) -> int:
         return self._out
+
+    @property
+    def hidden_dim(self) -> int:
+        """Exposed so the training loop can PRICE a batch's activations.
+
+        ``--max-batch-bytes`` used to measure only the sampler's tensors,
+        which are a small fraction of a step's real footprint; the width of
+        the intermediate representations is what makes the rest.
+        """
+        return self._hidden
 
     def _initial_x(
         self,
@@ -213,4 +224,24 @@ class RGCN(nn.Module):
             for t in h
         }
         h2 = self.conv2(h, edge_index)
-        return {t: h2.get(t, torch.zeros(0, self._out, device=h[t].device)) for t in h}
+        # SAME omission as conv1 above, but the fallback must keep the node
+        # type's ROW COUNT: h2[t] is indexed by local node id downstream
+        # (train._gather_features' inverse, export_embeddings' seed slice), so
+        # a 0-row tensor is not "no signal", it is a shape error that surfaces
+        # as an IndexError on the first batch where a relation sampled
+        # nothing -- which under an early forward-chaining cutoff is the
+        # NORMAL case, not a broken one.
+        #
+        # Zeros are the honest value rather than a filler: conv2 aggregates
+        # over this node's incoming edges, and for a node with none the sum
+        # over an empty set IS zero. HeteroConv simply drops the key instead
+        # of emitting it. The width is self._out, not h's hidden width, so
+        # the previous representation cannot be carried forward the way
+        # conv1's fallback does.
+        return {
+            t: h2.get(
+                t,
+                torch.zeros(h[t].shape[0], self._out, device=h[t].device),
+            )
+            for t in h
+        }

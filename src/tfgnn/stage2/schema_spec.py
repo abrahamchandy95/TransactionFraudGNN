@@ -266,7 +266,7 @@ _SPECS: tuple[EdgeSpec, ...] = (
     # bit; the party-to-party projection is what makes CO-USE readable
     # within two hops. (Device/IP were also removed from the identity
     # match surface for the same underlying reason: co-use is not
-    # identity. See gsql/identity/match_parties.gsql.)
+    # identity. See gsql/identity/03_match_parties.gsql.)
     EdgeSpec(
         name="Party_Shares_Device",
         src=PARTY,

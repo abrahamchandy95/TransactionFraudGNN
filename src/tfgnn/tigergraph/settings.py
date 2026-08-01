@@ -10,10 +10,23 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from common.config import project_root
+
 
 class Settings(BaseSettings):
+    # env_file ANCHORED TO THE PROJECT, not to the shell's cwd. Pydantic
+    # resolves a bare ".env" against the current working directory, so
+    # running any entry point from anywhere but the repo root loaded NO
+    # credentials at all -- and the failure surfaces later as an
+    # authentication error against an empty host, which reads like a bad
+    # secret rather than a file that was never opened. The shell scripts all
+    # cd to the repo root, which is what hid it; `python -m
+    # tfgnn.tigergraph.preflight` from another directory does not.
+    #
+    # Real environment variables still win over the file, which is what a
+    # CI runner or a container without a .env relies on.
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
-        env_file=".env",
+        env_file=project_root() / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,

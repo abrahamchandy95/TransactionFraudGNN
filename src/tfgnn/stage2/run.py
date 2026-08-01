@@ -36,6 +36,7 @@ from pathlib import Path
 
 import torch
 
+from common.config import project_root
 from tfgnn.stage2.embed import write_tables
 from tfgnn.stage2.fanout import NeighborFanout, describe as describe_fanout
 from tfgnn.stage2.graph import ResidentGraph, build_timed_csr
@@ -51,7 +52,32 @@ from tfgnn.stage2.load import (
 from tfgnn.stage2.model import RGCN
 from tfgnn.stage2.sampler import NeighborSampler, Strategy
 from tfgnn.stage2.schema_spec import TARGET_RELATION
-from tfgnn.stage2.train import Seeds, export_embeddings, train_epoch
+from tfgnn.stage2.train import (
+    Seeds,
+    evaluate_epoch,
+    export_embeddings,
+    train_epoch,
+)
+
+
+def _resolve(path: Path) -> Path:
+    """Anchor a relative path to the PROJECT, never to the shell's cwd.
+
+    The defaults below name project-relative locations, and an unanchored
+    relative default silently means a different directory per working
+    directory: run from ``src/`` and Stage 2 writes ``src/artifacts/stage2``,
+    finds no Stage-1 dimension manifests (so ``builds`` is empty, the seed
+    mask degrades to unmasked and the run trains on everything), and exports
+    embeddings where ``baseline.dataset`` will not look for them. The shell
+    scripts all cd to the repo root, which is exactly what hid this; a direct
+    ``python -m tfgnn.stage2.run`` does not.
+
+    Same rule the Stage-1 modules already apply (``common.config._resolve``,
+    ``pipeline._resolve_manifest``, ``export``, ``dataset``): an ABSOLUTE
+    path is honoured untouched, so pointing any of these at scratch space on
+    another machine still works.
+    """
+    return path if path.is_absolute() else project_root() / path
 
 
 def _build_ids(export_root: Path) -> list[tuple[str, int, tuple[int, ...]]]:
@@ -126,11 +152,30 @@ def main() -> None:
         default=NegativeRegime.RANDOM.value,
     )
     _ = parser.add_argument("--max-batch-bytes", type=float, default=4e9)
+    _ = parser.add_argument(
+        "--eval-edges",
+        type=int,
+        default=50_000,
+        help="held-out val-window edges scored after each epoch (0 disables). "
+        "A fixed slice, so the number is comparable across epochs.",
+    )
     _ = parser.add_argument("--log-every", type=int, default=50)
     _ = parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    # Anchor before anything reads them, so every downstream module
+    # (load, embed, the manifest writers) receives an absolute path and
+    # cannot disagree with this one about where the run lives.
+    args.graph_dir = _resolve(args.graph_dir)
+    args.out_dir = _resolve(args.out_dir)
+    args.stage1_export = _resolve(args.stage1_export)
 
     builds = _build_ids(args.stage1_export)
+    if not builds:
+        print(
+            f"  WARNING no Stage-1 dimension manifests under {args.stage1_export}. "
+            "Run Stage 1 first, or pass --stage1-export. Training would fall "
+            "back to unmasked seeds, which is a leak."
+        )
     # The LAST build, not the first: reset_build deletes every
     # Has_Interaction_With_Merchant edge at the start of each build and
     # build_interaction_edges re-stamps them with the current build_id, so
@@ -197,7 +242,10 @@ def main() -> None:
             "within-fold coarsening either."
         )
 
-    edges, node_counts = load_edges(args.graph_dir, device)
+    # dense_ids is what aligns the vertex map and the Stage-1 feature tables
+    # to THIS graph's node ids. It is not derivable from either of them: the
+    # dense space holds only getvids that appear in exported edges.
+    edges, node_counts, dense_ids = load_edges(args.graph_dir, device)
     print(f"  node counts: {node_counts}")
     print(f"  relations loaded: {len(edges)}")
 
@@ -273,6 +321,16 @@ def main() -> None:
         )
         heldout_val_edges = int(val_mask.sum().item())
         seed_time_cutoff = train_cutoff
+        # The held-out set train.py:47 promises. Capped: the val window runs
+        # to ~1.4M edges, and re-sampling all of them every epoch would cost
+        # more than the training pass it is meant to comment on. A fixed slice
+        # (not a fresh random draw) keeps the number COMPARABLE ACROSS
+        # EPOCHS, which is the whole point of watching it.
+        val_seeds = Seeds(
+            card=src[val_mask][: args.eval_edges],
+            merchant=dst[val_mask][: args.eval_edges],
+            time=time[val_mask][: args.eval_edges],
+        )
     else:
         print(
             "  WARNING could not identify the val and test builds from "
@@ -284,6 +342,7 @@ def main() -> None:
         seeds = Seeds(card=src, merchant=dst, time=time)
         heldout_val_edges = 0
         seed_time_cutoff = 0
+        val_seeds = None
     print(
         f"\nseeds: {len(seeds):,} train-window target edges "
         f"(cutoff {seed_time_cutoff:,}; {heldout_val_edges:,} val-window edges "
@@ -312,7 +371,8 @@ def main() -> None:
     features_build = val_build[0] if val_build is not None else build_id
     print(f"\nnode features from Stage 1 dimension tables ({features_build}):")
     features, raw_dims = load_node_features(
-        args.stage1_export, args.graph_dir, features_build, node_counts, device
+        args.stage1_export, args.graph_dir, features_build, node_counts, device,
+        dense_ids,
     )
     if not raw_dims:
         print(
@@ -352,15 +412,34 @@ def main() -> None:
             log_every=args.log_every,
             generator=generator,
         )
+        # Held-out link-prediction loss on the val window: the ONLY selection
+        # signal this stage is allowed (an early stop on downstream AUCPR
+        # would be leak rule 4). Training loss alone falls with epochs
+        # regardless of whether anything transferable is being learned, so a
+        # val loss that stops falling while the train loss keeps going is the
+        # overfitting signature to watch for.
+        if val_seeds is not None and len(val_seeds) > 0:
+            metrics["val_loss"] = evaluate_epoch(
+                model, decoder, sampler, val_seeds, features, pairs,
+                batch_size=args.batch_size,
+                num_merchants=node_counts["Merchant"],
+                num_cards=node_counts["Card"],
+                regime=NegativeRegime(args.negatives),
+                generator=generator,
+            )
         history.append(metrics)
+        val_note = (
+            f"  val {metrics['val_loss']:.4f}" if "val_loss" in metrics else ""
+        )
         print(
-            f"  loss {metrics['loss']:.4f}  steps {int(metrics['steps'])}  "
+            f"  loss {metrics['loss']:.4f}{val_note}  "
+            f"steps {int(metrics['steps'])}  "
             f"peak batch {metrics['peak_batch_bytes'] / 1e6:.1f} MB"
         )
 
     # ---- embeddings, one table per build snapshot ----
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    keys = load_vertex_maps(args.graph_dir)
+    keys = load_vertex_maps(args.graph_dir, dense_ids)
     tables = []
     for build, cutoff, _splits in builds:
         print(f"\nembedding at {build} (cutoff {cutoff:,})")
@@ -370,7 +449,8 @@ def main() -> None:
         # per-build tables would differ only by neighborhood -- half the
         # forward-chaining contract.
         build_features, build_dims = load_node_features(
-            args.stage1_export, args.graph_dir, build, node_counts, device
+            args.stage1_export, args.graph_dir, build, node_counts, device,
+            dense_ids,
         )
         if build_dims != raw_dims:
             raise SystemExit(
