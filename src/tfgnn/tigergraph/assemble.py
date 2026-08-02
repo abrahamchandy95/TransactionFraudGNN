@@ -749,6 +749,13 @@ def load_temporal(export_root: Path) -> pd.DataFrame | None:
         )
     frame = frame.drop(columns=["id"], errors="ignore")
     frame["event_seq"] = pd.to_numeric(frame["event_seq"]).astype("int64")
+    # INDEXED ONCE, HERE, AND THAT IS A PERFORMANCE FIX NOT A STYLE CHOICE.
+    # _join_temporal runs once per fact part -- over a hundred times -- and a
+    # plain `merge(..., on="event_seq")` rebuilds a hash table over this whole
+    # frame on every one of them. At tens of millions of rows that is minutes
+    # of hashing repeated per part. Setting the index once and using .join()
+    # builds the hashtable a single time and turns each part into a lookup.
+    frame = frame.set_index("event_seq")
     print(f"temporal features: {len(frame):,} rows from {len(parts)} part(s)")
     return frame
 
@@ -764,7 +771,10 @@ def _join_temporal(fact: pd.DataFrame, temporal: pd.DataFrame) -> pd.DataFrame:
     """
     keyed = fact.copy()
     keyed["event_seq"] = pd.to_numeric(keyed["event_seq"]).astype("int64")
-    merged = keyed.merge(temporal, how="left", on="event_seq")
+    # .join(on=...) against a frame already indexed on event_seq -- see
+    # load_temporal. A left join, so a fact row with no temporal match keeps
+    # its place and loses only these columns.
+    merged = keyed.join(temporal, on="event_seq")
     if len(merged) != len(fact):
         raise RuntimeError(
             f"the temporal join changed the row count: {len(fact):,} -> "
