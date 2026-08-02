@@ -1268,7 +1268,7 @@ def reusable_builds(
     plan: PipelinePlan,
     builds: Sequence[Build],
     output_root: Path,
-    resident_build_id: str | None,
+    resident: tuple[str, int] | None,
 ) -> dict[str, str]:
     """Which builds already have valid exports, and why each one qualifies.
 
@@ -1286,8 +1286,16 @@ def reusable_builds(
         because assemble reads those tables and nothing else needs its graph
         state;
       * EXCEPT the last build, which Stage 2 exports its edges from. That one
-        is only reusable if the graph still holds it, which is what
-        ``resident_build_id`` answers.
+        is only reusable if the graph still holds it COMPLETELY.
+
+    "Completely" is the load-bearing word and it is why ``resident`` carries a
+    COUNT. ``export_pair_features`` walks the same relation under the same
+    build_id and emits one row per edge, so the pair-row count in that build's
+    manifest and the resident edge count are the same quantity measured at two
+    times. Equal means finished; short means a run died mid-build, which is
+    observed behaviour -- a crash left HIWM at 941,270 edges stamped with a
+    build that should have had millions. An id-only check would have called
+    that resident and handed Stage 2 half a graph.
 
     Returns {build_id: reason}. A build absent from the mapping must run.
     """
@@ -1308,36 +1316,76 @@ def reusable_builds(
         recorded = str(payload.get("fingerprint", ""))
         if not recorded or recorded != build_fingerprint(plan, build):
             continue
-        if build.build_id == last_id and resident_build_id != build.build_id:
-            # Its tables are fine, but Stage 2 reads this build's edges out of
-            # the GRAPH, and the graph is holding something else.
+        if build.build_id == last_id:
+            # Stage 2 reads THIS build's edges out of the graph, so the tables
+            # being right is not enough -- the graph has to hold it, and hold
+            # all of it.
+            if resident is None or resident[0] != build.build_id:
+                continue
+            rows = cast(Mapping[str, object], payload.get("rows") or {})
+            expected = _num(rows, "export_pair_features")
+            if expected is None:
+                # An older manifest that predates the pair table, or an export
+                # that did not run it. Nothing to compare against, so do not
+                # claim completeness.
+                continue
+            if resident[1] != int(expected):
+                print(
+                    f"  build {build.build_id} is resident but INCOMPLETE: "
+                    f"{resident[1]:,} interaction edges in the graph against "
+                    f"{int(expected):,} in its export. A run died mid-build; "
+                    "rebuilding it."
+                )
+                continue
+            reusable[build.build_id] = (
+                f"dimension tables present with matching fingerprint "
+                f"{recorded}, and all {resident[1]:,} of its interaction "
+                "edges are resident"
+            )
             continue
         reusable[build.build_id] = (
             f"dimension tables present with matching fingerprint {recorded}"
-            + (" and its edges are resident" if build.build_id == last_id else "")
         )
     return reusable
 
 
-def resident_build(client: Client) -> str | None:
-    """Which build's interaction edges the graph currently holds, if one does.
+def resident_build(client: Client) -> tuple[str, int] | None:
+    """(build_id, edge_count) the graph currently holds, or None.
 
-    ``reset_build`` deletes every Has_Interaction_With_Merchant edge and
-    ``build_interaction_edges`` re-stamps them, so at most one build_id is
-    present. Read from the edge itself rather than remembered, because the
-    thing that invalidates it -- a crashed or partial run -- is precisely the
-    case where no record would have been written.
+    Read from the edges themselves rather than remembered, because the thing
+    that invalidates a record -- a crashed or partial run -- is precisely the
+    case where no record was written.
+
+    Returns None when nothing is resident OR when MORE THAN ONE build_id is
+    present. A mixture means a reset did not finish, which is the cross-build
+    contamination reset_build exists to prevent, so nothing may be reused.
+
+    The COUNT is what makes the answer trustworthy: an id alone cannot
+    distinguish a finished build from one that crashed halfway, and a
+    half-built graph reported as resident would be skipped and then exported
+    by Stage 2. The caller checks it against the build's recorded pair-row
+    count.
     """
     try:
         result = client.run_installed_with_timeout(
-            "resident_build_id", {}, timeout_s=300.0
+            "resident_build_id", {}, timeout_s=1800.0
         )
     except Exception:  # noqa: BLE001 - a probe must not fail the run
         return None
     record = gate_module.flatten(result)
-    value = record.get("resident_build_id")
-    text = str(value or "").strip()
-    return text or None
+    text = str(record.get("resident_build_id") or "").strip()
+    if not text:
+        return None
+    distinct = record.get("distinct_build_ids")
+    if isinstance(distinct, (list, tuple, set)) and len(cast(Sequence[object], distinct)) > 1:
+        print(
+            "  the graph holds interaction edges from MORE THAN ONE build "
+            f"({sorted(str(x) for x in cast(Sequence[object], distinct))}); a "
+            "reset did not finish, so no build is reusable"
+        )
+        return None
+    count = _num(record, "resident_edge_count")
+    return (text, int(count)) if count is not None else None
 
 
 def _resolve_manifest(path: Path) -> Path:
