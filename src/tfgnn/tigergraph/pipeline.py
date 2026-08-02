@@ -1622,12 +1622,13 @@ def check_projection_partition(
 ) -> dict[str, object]:
     """Refuse a resume that would leave vertices in no source batch at all.
 
-    THREE queries partition their work by ``getvid % num_of_source_batches``:
+    FOUR queries partition their work by ``getvid % num_of_source_batches``:
     ``card_card_with_weights`` (pairs), ``reset_build`` (deletes and attribute
-    resets) and ``build_interaction_edges`` (interaction-edge inserts).
+    resets), ``build_interaction_edges`` (interaction-edge inserts) and
+    ``card_home_distance`` (edge-attribute writes).
     Batches committed under N_old plus batches resumed under N_new leave
-    every vertex whose residue is in neither set uncovered, and for two of
-    the three nothing downstream notices: ``card_card_edges_inserted`` is
+    every vertex whose residue is in neither set uncovered, and for three of
+    the four nothing downstream notices: ``card_card_edges_inserted`` is
     per-invocation and ``projection_weight_histogram`` measures whatever
     exists; an un-reset vertex carries the PREVIOUS build's state into
     exports that filter on the new build_id (the cross-build contamination
@@ -1636,6 +1637,16 @@ def check_projection_partition(
     gate), and a refused resume is still cheaper than a failed gate after N
     batches. This is not a hypothetical modulus change -- raising the batch
     count is the documented recovery from a sync batch timing out.
+
+    ``card_home_distance`` was MISSING from this set until 2026-08-02, and it
+    is the worst of the four to leave out. It shares ``interaction_batches``
+    with ``build_interaction_edges`` (see build_calls), so it inherits every
+    retune of that count -- including the 10 -> 41 raise after the System
+    Memory abort -- and it writes ``home_distance_km`` ON THE EDGE. An
+    uncovered residue therefore leaves that attribute at its -1 sentinel,
+    which exports as NaN rather than as an error, on the feature systemprompt
+    records as the strongest single pair feature in the matrix. Nothing
+    recounts it: ``verify_interaction_build`` audits ``txn_count`` only.
 
     Resuming at or before a build's FIRST call of the query is allowed: that
     build's whole phase re-runs under the new modulus, and the batches
@@ -1655,6 +1666,8 @@ def check_projection_partition(
         guarded["reset_build"] = reset_batches
     if interaction_batches is not None:
         guarded["build_interaction_edges"] = interaction_batches
+        # Same count, same residues, same hole -- see the docstring.
+        guarded["card_home_distance"] = interaction_batches
 
     first_batch: dict[tuple[str, str], int] = {}
     for index, (call, _owner) in enumerate(flat):
@@ -1824,15 +1837,17 @@ def resume_from_manifest(
         return [], {"from_index": from_index, "prior_manifest": "absent"}
 
     records = _manifest_records(payload)
-    evidence = check_projection_partition(
-        records,
-        flat,
-        from_index=from_index,
-        projection_batches=projection_batches,
-        reset_batches=reset_batches,
-        interaction_batches=interaction_batches,
-    )
 
+    # THE LOAD CHECK COMES FIRST, BEFORE EITHER GUARD (moved 2026-08-02).
+    # It used to sit between them, so check_projection_partition graded a
+    # manifest that might describe an entirely different corpus -- and its
+    # refusal says "restore the batch count to the recorded value", which is
+    # unfollowable advice when the recorded value was chosen for data that is
+    # no longer loaded. That turned a reload, which should be a clean start,
+    # into a dead end. The reasoning was already written down one branch
+    # below for check_plan_alignment ("a different load's indices constrain
+    # nothing here"); it applies to the batch counts for exactly the same
+    # reason, and only one of the two checks was placed to honour it.
     same_load = payload.get("graph") == graphname and _num(
         payload, "total_transactions"
     ) == float(total_transactions)
@@ -1843,12 +1858,26 @@ def resume_from_manifest(
             f"different load; archived it as {archived.name} rather than "
             "merging its gate records into this run's"
         )
-        evidence["superseded_manifest"] = archived.name
-        return [], evidence
+        return [], {
+            "from_index": from_index,
+            "superseded_manifest": archived.name,
+            # Say the checks were SKIPPED rather than let their absence read
+            # as a pass. Neither had anything to grade.
+            "partition_check": "skipped: manifest describes a different load",
+            "alignment_check": "skipped: manifest describes a different load",
+        }
+
+    evidence = check_projection_partition(
+        records,
+        flat,
+        from_index=from_index,
+        projection_batches=projection_batches,
+        reset_batches=reset_batches,
+        interaction_batches=interaction_batches,
+    )
 
     # Same load, so the recorded indices claim to be positions in THIS plan:
-    # hold them to it. Runs after the archive branch on purpose -- a
-    # different load's indices constrain nothing here.
+    # hold them to it.
     evidence.update(
         check_plan_alignment(records, flat, from_index=from_index)
     )

@@ -55,9 +55,27 @@ transaction. Three O(1) accumulators do it:
 
 All three holding means the values are a permutation of 1..n, barring a
 duplicate-plus-gap pair that happens to cancel in the sum.
-SumAccum<DOUBLE>, not INT: 27M squared over 2 is 3.6e14 and INT tops out
-near 2.1e9. An overflowed check reads as a small number, which is the
-wrong direction to be wrong in.
+SumAccum<INT>, and the reasoning that used to say DOUBLE was WRONG
+(corrected 2026-08-02). The old comment read "27M squared over 2 is
+3.6e14 and INT tops out near 2.1e9". GSQL INT is an 8-BYTE SIGNED
+integer -- -2^63..2^63-1, about +/-9.22e18 -- not the 4-byte type the
+comment assumed. TigerGraph's Attribute Data Types reference states it
+outright; the 2.1e9 figure is the reflex of someone reading INT as SQL's
+32-bit INT.
+
+So DOUBLE was chosen to dodge an overflow that does not exist, and it
+bought a WORSE ceiling than the one it was avoiding. DOUBLE holds
+integers exactly only to 2^53; the running sum of a dense 1..n passes
+that at n = 134,217,728 -- roughly FOUR TIMES the current load. Past it
+the sum silently rounds, sum_gap comes back as a small non-zero (or a
+zero that cancelled), and THE FIRST GATE OF THE RUN starts lying about
+whether event_seq is a dense permutation. Every cutoff in this repo is
+expressed against that assumption.
+
+Accumulating in INT is exact, and the only overflow risk left is the
+intermediate n*(n+1), which passes 2^63 at n ~ 3.04e9 -- 90x the current
+load, and 23x the DOUBLE it replaces. n*(n+1) is a product of
+consecutive integers so it is always even, and the halving is exact.
 
 ANY NON-ZERO *_MUST_BE_ZERO COUNTER STOPS THE PIPELINE. Do not proceed
 to build_interaction_edges with a failing count and plan to look at it
@@ -72,7 +90,7 @@ CREATE OR REPLACE QUERY assert_cardinality() FOR GRAPH TF_GNN {
   SumAccum<INT>    @@txn_count;
   MinAccum<INT>    @@min_event_seq;
   MaxAccum<INT>    @@max_event_seq;
-  SumAccum<DOUBLE> @@sum_event_seq;
+  SumAccum<INT>    @@sum_event_seq;
   SumAccum<INT>    @@zero_event_seq;
 
   SumAccum<INT> @@bad_card, @@bad_merchant;
@@ -138,9 +156,12 @@ CREATE OR REPLACE QUERY assert_cardinality() FOR GRAPH TF_GNN {
               @@bad_causal_fold += 1
           END;
 
-  DOUBLE n = @@txn_count;
-  DOUBLE expected_sum = (n * (n + 1)) / 2.0;
-  DOUBLE sum_gap = @@sum_event_seq - expected_sum;
+  /* All INT, all exact. n*(n+1) is always even, so the halving loses
+     nothing; see the header for why this is NOT the overflow the old
+     DOUBLE was guarding against. */
+  INT n = @@txn_count;
+  INT expected_sum = (n * (n + 1)) / 2;
+  INT sum_gap = @@sum_event_seq - expected_sum;
 
   PRINT @@txn_count      AS transaction_count,
         @@min_event_seq   AS min_event_seq_MUST_BE_1,
