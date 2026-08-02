@@ -80,14 +80,24 @@
 # whole-pipeline target was a WEAKER duplicate of `make`, with a non-blocking
 # preflight and an install set that omitted the graph exporters.
 #
-#     .venv/bin/python -m tfgnn.tigergraph.preflight        auth + schema
-#     .venv/bin/python -m tfgnn.tigergraph.install_gsql     CREATE + INSTALL
-#     .venv/bin/python -m tfgnn.tigergraph.pipeline         the feature build
-#     .venv/bin/python -m tfgnn.tigergraph.pipeline --list  resolve + print only
-#     .venv/bin/python -m tfgnn.tigergraph.export           the fact table
-#     .venv/bin/python -m tfgnn.tigergraph.assemble         join the matrix
-#     .venv/bin/python -m tfgnn.tigergraph.target_edges     the LP target edge
-#     .venv/bin/python -m baseline.train_xgboost --variant all
+# PYTHONPATH=src IS REQUIRED AND WAS MISSING HERE UNTIL 2026-08-02. Nothing
+# pip-installs this project -- run_all.sh:52 exports PYTHONPATH and that is the
+# only reason the pipeline can import `tfgnn` at all. Every line below used to
+# omit it, so all eight failed with ModuleNotFoundError when run as documented.
+#
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.preflight
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.pipeline
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.pipeline --list
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.export
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.temporal
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.assemble
+#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.target_edges
+#     PYTHONPATH=src .venv/bin/python -m baseline.train_xgboost --variant all
+#
+# Installing queries has a wrapper that already sets it, so prefer:
+#
+#     bash scripts/install_all_gsql.sh          CREATE + INSTALL, core set
+#     bash scripts/install_all_gsql.sh --list   show what would run
 #
 # The feature build is resumable: `pipeline --from-index N` picks up where a
 # failed run stopped, which matters because it is the expensive step.
