@@ -213,6 +213,19 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         ("interaction_strength_histogram",),
         CORE,
     ),
+    # STAGE 3. Per-row temporal features, run ONCE for the whole run rather
+    # than once per build -- it takes no build_id and no cutoff, because a
+    # window anchored at the row's own unix_time is causal by construction and
+    # therefore valid for every build at once (see the query header). CORE
+    # because it is unconditional: nothing in config.yaml turns Stage 3 off,
+    # and an OPTIONAL script is not installed without --include-optional.
+    # Driven by tfgnn.tigergraph.temporal, NOT by pipeline.build_calls.
+    ScriptSpec(
+        "card_row_temporal",
+        "aggregates/card_row_temporal.gsql",
+        ("card_row_temporal",),
+        CORE,
+    ),
     # ---- phase 4: projections (graph_features.source: projection only) ----
     ScriptSpec(
         "card_card_with_weights",
