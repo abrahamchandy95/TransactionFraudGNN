@@ -187,6 +187,20 @@ class TemporalFraudModel(nn.Module):
         contribute to the state used to score itself, which produces an
         excellent loss curve and a worthless model.
         """
+        # PyG's TGNMemory keeps `last_update` as a LONG buffer and index-puts
+        # into it, so a float time raises "Index put requires the source and
+        # destination dtypes match" from inside update_state -- a confusing
+        # place to learn it. Caught here instead, and the fix is free: pass
+        # event_seq, a dense integer rank over (unix_time, id), which is the
+        # ordering this model wants anyway.
+        if torch.is_floating_point(event_time):
+            raise TypeError(
+                "event_time must be an INTEGER tensor -- TGNMemory stores "
+                "last_update as Long. Pass event_seq (a dense rank over "
+                "(unix_time, id)) rather than a float unix_time; it is the "
+                "same order with ties already broken."
+            )
+
         src = self.space.card(card_index)
         dst = self.space.merchant(merchant_index)
 

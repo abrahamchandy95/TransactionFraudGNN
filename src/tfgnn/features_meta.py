@@ -569,6 +569,22 @@ def variant_columns(variant: str) -> list[str]:
         return FACT_FEATURES + AGGREGATE_FEATURES
     if variant == "raw_plus_graph":
         return FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+    if variant == "raw_plus_temporal_embeddings":
+        # STAGE 4b. Stage 3's columns PLUS the TGN memory read-out. Built on
+        # raw_plus_temporal, so its lift isolates what the temporal GNN adds
+        # over the hand-built temporal features it was fed -- the same
+        # discipline that makes the GNN lift measure the R-GCN rather than the
+        # graph features. The embedding columns are registered at runtime by
+        # set_embedding_features, exactly as Stage 2's are.
+        if not EMBEDDING_FEATURES:
+            raise ValueError(
+                "raw_plus_temporal_embeddings needs embedding columns. Run "
+                "`python -m tfgnn.stage4.run` first."
+            )
+        return (
+            FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+            + TEMPORAL_FEATURES + EMBEDDING_FEATURES
+        )
     if variant == "raw_plus_temporal":
         # STAGE 3. Built on raw_plus_graph, NOT on raw -- "no graph" in the
         # architecture doc means no GNN, and Stage 3 is specified as "same

@@ -176,6 +176,7 @@ _CLI_VARIANTS: tuple[str, ...] = (
     "raw_plus_graph",
     "raw_plus_temporal",
     "raw_plus_embeddings",
+    "raw_plus_temporal_embeddings",
 )
 
 
@@ -558,14 +559,20 @@ def run_all(
     # announced: a silently absent arm reads as "Stage 2 added nothing".
     from tfgnn.features_meta import EMBEDDING_FEATURES
 
+    # BOTH embedding arms skip when no tables are on disk. Listing only
+    # raw_plus_embeddings here is how Stage 4b turned every offline run into a
+    # hard failure the moment it was added: "all" means all AVAILABLE arms, and
+    # Stage 1 must keep working before a GNN has ever been trained.
+    _NEEDS_EMBEDDINGS = {"raw_plus_embeddings", "raw_plus_temporal_embeddings"}
     planned = [
         variant
         for variant in VARIANTS
-        if variant != "raw_plus_embeddings" or EMBEDDING_FEATURES
+        if variant not in _NEEDS_EMBEDDINGS or EMBEDDING_FEATURES
     ]
     if "raw_plus_embeddings" not in planned:
         print(
-            "\nNOTE skipping raw_plus_embeddings: no Stage 2 embeddings found in "
+            "\nNOTE skipping raw_plus_embeddings and raw_plus_temporal_embeddings: "
+            "no embeddings found in "
             "artifacts/stage2/embeddings. Run `python -m tfgnn.stage2.run` and "
             "re-run this trainer to add the GNN arm."
         )
@@ -634,6 +641,26 @@ def run_all(
                 "features. Each window is anchored at the row's own "
                 "unix_time, not at a build cutoff, so it carries no signal "
                 "about which snapshot served the row.",
+                resamples=evaluation["bootstrap_resamples"],
+                level=evaluation["bootstrap_level"],
+                seed=seed,
+            )
+        )
+
+    # STAGE 4b. Based on raw_plus_temporal, so it isolates what the TGN adds
+    # over the hand-built temporal block it consumes as its message vector --
+    # not what temporal and the GNN add together.
+    if "raw_plus_temporal_embeddings" in predictions:
+        lifts.append(
+            _lift(
+                labels,
+                ("raw_plus_temporal", predictions["raw_plus_temporal"]),
+                ("raw_plus_temporal_embeddings",
+                 predictions["raw_plus_temporal_embeddings"]),
+                "THE TEMPORAL GNN LIFT (Stage 4b). TGN memory on top of the "
+                "same rows and the same per-row temporal features the model "
+                "was fed. Stage 4a's supervised head is NOT here: it trains "
+                "on the label and is not comparable to arms that do not.",
                 resamples=evaluation["bootstrap_resamples"],
                 level=evaluation["bootstrap_level"],
                 seed=seed,

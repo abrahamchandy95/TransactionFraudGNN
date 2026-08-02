@@ -28,6 +28,7 @@ type Variant = Literal[
     "raw_plus_graph",
     "raw_plus_temporal",
     "raw_plus_embeddings",
+    "raw_plus_temporal_embeddings",
 ]
 
 type FloatArray = npt.NDArray[np.float64]
@@ -42,6 +43,7 @@ VARIANTS: tuple[Variant, ...] = (
     "raw_plus_graph",
     "raw_plus_temporal",
     "raw_plus_embeddings",
+    "raw_plus_temporal_embeddings",
 )
 
 
