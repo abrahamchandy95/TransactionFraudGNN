@@ -40,7 +40,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from pathlib import Path
-from typing import SupportsFloat, SupportsInt, TypedDict, cast
+from typing import NotRequired, SupportsFloat, SupportsInt, TypedDict, cast
 
 import numpy as np
 import pandas as pd
@@ -62,6 +62,18 @@ from tfgnn.features_meta import (
 class DataSource(TypedDict):
     matrix_dir: str
     require_all_feature_columns: bool
+    # Where Stage 2's embedding tables live. Optional, defaulting to the
+    # project-anchored path, because production has exactly one location and
+    # config.yaml should not have to name it.
+    #
+    # IT IS OVERRIDABLE SO THE OFFLINE SMOKE CAN BE HERMETIC. It used to be
+    # hardcoded, so the smoke -- which builds a synthetic matrix in a temp
+    # workspace -- read the developer's REAL artifacts/stage2/embeddings.
+    # Those tables key on real card_numbers and real build_ids, so on any
+    # machine that had run Stage 2 the smoke joined 128 all-NaN columns and
+    # trained its embedding arm on them. It passed, every time, having tested
+    # nothing. The null-share gate below is what surfaced it.
+    embeddings_dir: NotRequired[str]
 
 
 DATASOURCE_ADAPTER = TypeAdapter(DataSource)
@@ -168,7 +180,9 @@ def _validate(frame: pd.DataFrame, require_features: bool) -> None:
             print(f"    {str(name):<40s} {float(cast(SupportsFloat, fraction)):.4f}")
 
 
-def _attach_embeddings(frame: pd.DataFrame, matrix_root: Path) -> pd.DataFrame:
+def _attach_embeddings(
+    frame: pd.DataFrame, matrix_root: Path, embeddings_dir: str
+) -> pd.DataFrame:
     """Join Stage 2 embeddings if they exist, and register their columns.
 
     Absent embeddings are NOT an error: three of the four arms do not use them,
@@ -190,7 +204,7 @@ def _attach_embeddings(frame: pd.DataFrame, matrix_root: Path) -> pd.DataFrame:
     # embedding arm would quietly report a duplicate of raw_plus_graph. Every
     # other path in this module already resolves through _resolve; this one
     # was the exception.
-    directory = _resolve("artifacts/stage2/embeddings")
+    directory = _resolve(embeddings_dir)
     if not directory.is_dir():
         return frame
 
@@ -292,7 +306,9 @@ def load(source: DataSource) -> pd.DataFrame:
             frame[column] = frame[column].fillna("").astype("string")
     frame[LABEL] = frame[LABEL].astype("int8")
 
-    frame = _attach_embeddings(frame, root)
+    frame = _attach_embeddings(
+        frame, root, source.get("embeddings_dir", "artifacts/stage2/embeddings")
+    )
     _validate(frame, source["require_all_feature_columns"])
     return frame
 

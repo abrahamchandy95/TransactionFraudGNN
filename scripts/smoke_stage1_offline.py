@@ -1412,6 +1412,15 @@ def main() -> None:
         smoke_config["data"] = {
             "matrix_dir": str(matrix),
             "require_all_feature_columns": True,
+            # POINT AT THE TEMP WORKSPACE, WHICH HAS NO EMBEDDINGS. This used
+            # to be hardcoded to the project's artifacts/stage2/embeddings, so
+            # on any machine that had run Stage 2 the smoke joined REAL
+            # embedding tables -- keyed on real card_numbers and real
+            # build_ids -- onto its synthetic matrix. Nothing matched, 128
+            # all-NaN columns went in, the embedding arm trained on them, and
+            # the smoke passed having tested nothing. Absent embeddings make
+            # the arm skip with a NOTE, which is the honest offline state.
+            "embeddings_dir": str(workspace / "stage2-embeddings"),
         }
         smoke_config["stage1"] = {
             "output_dir": str(workspace / "artifacts"),

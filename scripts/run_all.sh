@@ -183,7 +183,7 @@ if [[ "${GNN_ONLY}" -eq 0 ]]; then
     step "6b/8  Stage 3: per-row temporal features"
     "${PYTHON}" -m tfgnn.tigergraph.temporal
   else
-    step "4-6/8  skipped (--from-export): reusing the build and fact table"
+    step "4-6b/8  skipped (--from-export): reusing the build, fact table and temporal table"
     echo "  NOTE this also skips the INSTALL. Only safe when no .gsql file has"
     echo "  changed since the build being reused: a query whose signature grew"
     echo "  would silently serve its old body, because TigerGraph ignores"
