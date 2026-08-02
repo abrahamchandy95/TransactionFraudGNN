@@ -175,6 +175,13 @@ if [[ "${GNN_ONLY}" -eq 0 ]]; then
 
     step "6/8  fact table export"
     "${PYTHON}" -m tfgnn.tigergraph.export
+
+    # STAGE 3. Runs ONCE, not per build: every window is anchored at the row's
+    # own unix_time, so one table serves every snapshot. Sits AFTER the fact
+    # export because it reconciles against the transaction count, and BEFORE
+    # assemble because assemble joins it on event_seq.
+    step "6b/8  Stage 3: per-row temporal features"
+    "${PYTHON}" -m tfgnn.tigergraph.temporal
   else
     step "4-6/8  skipped (--from-export): reusing the build and fact table"
     echo "  NOTE this also skips the INSTALL. Only safe when no .gsql file has"

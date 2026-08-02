@@ -174,6 +174,7 @@ _CLI_VARIANTS: tuple[str, ...] = (
     "raw",
     "raw_plus_aggregates",
     "raw_plus_graph",
+    "raw_plus_temporal",
     "raw_plus_embeddings",
 )
 
@@ -595,6 +596,33 @@ def run_all(
     # raw_plus_graph, NOT raw: the GNN's credit is what it adds ON TOP OF the
     # hand-specified graph features, and basing it on raw would fold the entire
     # +0.0286 graph lift into the GNN's number.
+    # THE TEMPORAL LIFT (Stage 3). Same base as the GNN lift, deliberately:
+    # raw_plus_temporal and raw_plus_embeddings are SIBLINGS off
+    # raw_plus_graph, which is what makes the four-stage 2x2 legible -- one
+    # cell adds time, the other adds a GNN, and they are directly comparable
+    # because they are measured from the same point.
+    #
+    # NOT comparable against raw. The baseline already carries t_month, t_day,
+    # t_hour, t_dayofweek and the forward-chaining target encodings, so this
+    # is not "what time-awareness adds" -- it is what PER-ROW INTER-ARRIVAL
+    # AND VELOCITY add on top of calendar components.
+    if "raw_plus_temporal" in predictions:
+        lifts.append(
+            _lift(
+                labels,
+                ("raw_plus_graph", predictions["raw_plus_graph"]),
+                ("raw_plus_temporal", predictions["raw_plus_temporal"]),
+                "THE TEMPORAL LIFT. Per-row backward-looking time features on "
+                "top of the same rows, the same group-bys AND the same graph "
+                "features. Each window is anchored at the row's own "
+                "unix_time, not at a build cutoff, so it carries no signal "
+                "about which snapshot served the row.",
+                resamples=evaluation["bootstrap_resamples"],
+                level=evaluation["bootstrap_level"],
+                seed=seed,
+            )
+        )
+
     if "raw_plus_embeddings" in predictions:
         lifts.append(
             _lift(

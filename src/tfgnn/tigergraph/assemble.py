@@ -702,6 +702,77 @@ def finalise(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def load_temporal(export_root: Path) -> pd.DataFrame | None:
+    """Stage 3's per-row temporal table, or None when it was never exported.
+
+    NOT BUILD-SCOPED, which is why it is loaded once here rather than through
+    ``load_dimensions``. Each window is anchored at the row's own unix_time,
+    so one table serves every snapshot.
+
+    MERGED ON ``event_seq``, NOT ON ``id``. Both sides carry both, but
+    ``assert_cardinality`` gates that event_seq is a dense permutation of
+    1..n -- unique by construction -- so an int64 join key is available and a
+    string one is not worth its memory at this row count. ``id`` is dropped
+    on load for the same reason.
+
+    Returns None rather than raising when the directory or its manifest is
+    absent: Stage 3 is additive, and a run that predates it must still
+    assemble. ``finalise`` is what fails closed if the columns are then
+    missing from the contract.
+    """
+    directory = export_root / "temporal"
+    manifest = directory / "manifest.json"
+    if not manifest.is_file():
+        return None
+
+    payload = cast(
+        "dict[str, object]", json.loads(manifest.read_text(encoding="utf-8"))
+    )
+    expected = int(cast("int", payload.get("rows", 0)))
+    parts = sorted(directory.glob("part-*.parquet"))
+    if not parts:
+        return None
+
+    frame = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+    if expected and len(frame) != expected:
+        raise RuntimeError(
+            f"the temporal export's manifest records {expected:,} rows but "
+            f"{len(frame):,} are on disk. A part was added or removed after "
+            "the export; re-run `python -m tfgnn.tigergraph.temporal`."
+        )
+    if frame["event_seq"].duplicated().any():
+        raise RuntimeError(
+            "the temporal table has duplicate event_seq values, so the join "
+            "below would MULTIPLY transaction rows rather than annotate "
+            "them. event_seq is supposed to be a dense unique rank -- run "
+            "assert_cardinality."
+        )
+    frame = frame.drop(columns=["id"], errors="ignore")
+    frame["event_seq"] = pd.to_numeric(frame["event_seq"]).astype("int64")
+    print(f"temporal features: {len(frame):,} rows from {len(parts)} part(s)")
+    return frame
+
+
+def _join_temporal(fact: pd.DataFrame, temporal: pd.DataFrame) -> pd.DataFrame:
+    """LEFT JOIN, never inner -- same rule as the pair distance.
+
+    A transaction with no temporal row would keep its place in the matrix and
+    lose only these columns. In practice that cannot happen (the export
+    refuses to write a manifest unless it produced one row per transaction),
+    which is exactly why an inner join here would be a silent row-count
+    change rather than a visible failure.
+    """
+    keyed = fact.copy()
+    keyed["event_seq"] = pd.to_numeric(keyed["event_seq"]).astype("int64")
+    merged = keyed.merge(temporal, how="left", on="event_seq")
+    if len(merged) != len(fact):
+        raise RuntimeError(
+            f"the temporal join changed the row count: {len(fact):,} -> "
+            f"{len(merged):,}."
+        )
+    return merged
+
+
 def assemble(plan: AssemblePlan) -> Path:
     export_root = resolve(plan["export_dir"])
     matrix_root = resolve(plan["matrix_dir"])
@@ -774,8 +845,15 @@ def assemble(plan: AssemblePlan) -> Path:
     running_min: pd.Series | None = None
     running_max: pd.Series | None = None
 
+    temporal = load_temporal(export_root)
+
     for index, part in enumerate(parts):
         fact = pd.read_parquet(part)
+        # BEFORE routing, so every build's piece carries the columns. The
+        # table is not build-scoped, so this is one join per fact part rather
+        # than one per (part, build).
+        if temporal is not None:
+            fact = _join_temporal(fact, temporal)
         pieces: list[pd.DataFrame] = []
 
         split_ids = pd.to_numeric(fact["split_id"], errors="coerce").astype("int64")

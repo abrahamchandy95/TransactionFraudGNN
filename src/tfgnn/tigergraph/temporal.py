@@ -89,19 +89,19 @@ def _scalar(result: list[object], key: str) -> int:
 def _rows(result: list[object]) -> list[dict[str, Any]]:
     """The ``temporal_rows`` block, flattened.
 
-    The query PRINTs a ``ListAccum<TUPLE>``, which comes back as a list of
-    plain objects rather than the ``{v_id, attributes}`` shape a vertex set
-    produces. ``vertex_rows`` already tolerates both -- it falls back to the
-    record's own keys when there is no ``attributes`` mapping -- so this
-    reuses it rather than growing a second parser that could drift.
+    ``vertex_rows`` takes the WHOLE result and finds the single list-valued
+    entry itself. An earlier version of this function dug out the
+    ``temporal_rows`` key first and passed the extracted list in, which made
+    ``vertex_rows`` scan each ROW for list-valued fields, find none, and
+    return [] -- so a batch that had counted 166,185 rows reported zero back
+    over REST and the reconciliation blamed the transport. The query was
+    fine both times.
+
+    The query's second PRINT is scalars only, so exactly one populated list
+    exists and ``vertex_rows``' own "expected one row-list" check still means
+    what it says. This is the same call the pair-table export makes.
     """
-    for block in result:
-        if not isinstance(block, dict):
-            continue
-        payload = cast("dict[str, Any]", block).get("temporal_rows")
-        if isinstance(payload, list):
-            return vertex_rows(cast("list[object]", payload))
-    return []
+    return vertex_rows(result)
 
 
 def export_temporal(

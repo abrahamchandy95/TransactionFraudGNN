@@ -17,8 +17,17 @@ type Part = Literal["train", "val", "test"]
 # `raw_plus_graph -> raw_plus_embeddings` is the number that may be called the
 # GNN's contribution -- NOT raw -> raw_plus_embeddings, which would fold the
 # whole graph feature block into the GNN's credit.
+# raw_plus_temporal (Stage 3) and raw_plus_embeddings (Stage 2) are SIBLINGS,
+# both measured against raw_plus_graph. The chain stops being linear here and
+# becomes a tree, which is what the four-stage 2x2 actually is: {no-GNN, GNN}
+# x {no-temporal, temporal}. The lift list below is explicit pairs rather than
+# a chain walk, so a tree needs no restructuring.
 type Variant = Literal[
-    "raw", "raw_plus_aggregates", "raw_plus_graph", "raw_plus_embeddings"
+    "raw",
+    "raw_plus_aggregates",
+    "raw_plus_graph",
+    "raw_plus_temporal",
+    "raw_plus_embeddings",
 ]
 
 type FloatArray = npt.NDArray[np.float64]
@@ -31,6 +40,7 @@ VARIANTS: tuple[Variant, ...] = (
     "raw",
     "raw_plus_aggregates",
     "raw_plus_graph",
+    "raw_plus_temporal",
     "raw_plus_embeddings",
 )
 

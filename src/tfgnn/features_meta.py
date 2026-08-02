@@ -430,7 +430,39 @@ SENTINEL_AT_MINUS_ONE = (
             "max_pair_score",
         ],
     )
+    # STAGE 3, and ONLY THE TWO GAPS. A card's first transaction has no
+    # previous one, so both gaps are UNDEFINED and -1 is correct. The counts,
+    # the amount and the tenure are 0 on a first transaction, and 0 is the
+    # TRUE, KNOWABLE answer -- zero prior transactions, zero prior spend, zero
+    # elapsed tenure. Coding those as -1 would discard a real observation and
+    # make "no history" indistinguishable from "not computed", which is the
+    # distinction wcc_bipartite's cc_degree header draws for exactly this
+    # reason. Listed as literals because TEMPORAL_FEATURES is defined below.
+    + ["row_card_gap_seconds", "row_pair_gap_seconds"]
 )
+
+# ======================================================================
+# STAGE 3. Per-row temporal features, from gsql/aggregates/card_row_temporal.
+# ======================================================================
+# PREFIX IS ``row_``, NOT ``t_``. baseline/features.py already emits t_month,
+# t_day, t_hour and t_dayofweek into EVERY arm including raw, so a t_ prefix
+# here would make the double-counting audit unreadable -- and the distinction
+# is the whole point of Stage 3: raw already has CALENDAR time, and these add
+# INTER-ARRIVAL and VELOCITY.
+#
+# Unlike every other family in this file these are PER-ROW, not per-entity.
+# They are keyed on the transaction, joined by `id`, and carry no build_id:
+# each window is anchored at the row's own unix_time, which makes it causal by
+# construction and identical under every build. See the query header for why a
+# cutoff-anchored version would encode which snapshot served the row.
+TEMPORAL_FEATURES = [
+    "row_card_gap_seconds",
+    "row_pair_gap_seconds",
+    "row_card_txn_count_1h",
+    "row_card_txn_count_24h",
+    "row_card_amount_24h",
+    "row_card_tenure_seconds",
+]
 
 # (guard, dependents). An amount of -1.0 is legal for a refund, so amounts
 # are never tested directly. Each producing query writes its amount block
@@ -485,7 +517,9 @@ SENTINEL_GROUPS: list[tuple[str, list[str]]] = [
 
 METADATA_COLUMNS = [FACT_ID] + FACT_JOIN_KEYS + FACT_ORDERING + ["build_id"]
 
-ALL_FEATURE_COLUMNS = FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+ALL_FEATURE_COLUMNS = (
+    FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES + TEMPORAL_FEATURES
+)
 
 ASSEMBLED_COLUMNS = METADATA_COLUMNS + ALL_FEATURE_COLUMNS + [LABEL]
 
@@ -535,6 +569,16 @@ def variant_columns(variant: str) -> list[str]:
         return FACT_FEATURES + AGGREGATE_FEATURES
     if variant == "raw_plus_graph":
         return FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+    if variant == "raw_plus_temporal":
+        # STAGE 3. Built on raw_plus_graph, NOT on raw -- "no graph" in the
+        # architecture doc means no GNN, and Stage 3 is specified as "same
+        # data and schema as Stage 1, plus temporal". So this is a SIBLING of
+        # raw_plus_embeddings off the same base, and the two together are the
+        # 2x2's temporal and GNN cells. Stage 4 is the interaction of both.
+        return (
+            FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+            + TEMPORAL_FEATURES
+        )
     if variant == "raw_plus_embeddings":
         # Stage 1's full column set PLUS the GNN. Built on raw_plus_graph, not
         # on raw, so the lift measures what the GNN adds to the graph features

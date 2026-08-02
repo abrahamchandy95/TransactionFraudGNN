@@ -555,16 +555,31 @@ def check_contract() -> None:
         ALL_FEATURE_COLUMNS,
         ASSEMBLED_COLUMNS,
         GRAPH_FEATURES,
+        TEMPORAL_FEATURES,
         variant_columns,
     )
 
-    total = len(variant_columns("raw_plus_graph"))
+    # THE REFERENCE ARM IS THE WIDEST NON-GNN ONE, and that is now
+    # raw_plus_temporal (Stage 3), not raw_plus_graph. The check is "some arm
+    # accounts for every assembled feature column", which catches a family
+    # added to ALL_FEATURE_COLUMNS and then never routed to a variant -- it
+    # would be exported, assembled, and read by nothing.
+    #
+    # raw_plus_embeddings is deliberately NOT the reference: its extra columns
+    # are registered at RUNTIME by set_embedding_features, so offline it is
+    # exactly raw_plus_graph and would make this vacuous.
+    total = len(variant_columns("raw_plus_temporal"))
     if total != len(ALL_FEATURE_COLUMNS):
-        raise Failure("raw_plus_graph does not cover every feature column")
+        raise Failure(
+            "raw_plus_temporal does not cover every feature column: "
+            f"{total} in the arm against {len(ALL_FEATURE_COLUMNS)} in "
+            "ALL_FEATURE_COLUMNS. A feature family was added to the contract "
+            "without being routed to a variant."
+        )
     print(
         f"  contract: {len(ASSEMBLED_COLUMNS)} columns, "
         f"{len(AGGREGATE_FEATURES)} aggregate + {len(GRAPH_FEATURES)} graph "
-        f"= {total} features"
+        f"+ {len(TEMPORAL_FEATURES)} temporal = {total} features"
     )
 
 

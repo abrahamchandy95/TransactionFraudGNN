@@ -1374,6 +1374,8 @@ def main() -> None:
         )
         print(f"  {manifest.rows:,} rows, {manifest.frauds:,} frauds, {manifest.parts} parts")
 
+        _write_fake_temporal(workspace / "export")
+
         print("\n--- 4. assembly ---------------------------------------------")
         # Assemble TWICE, so the rank+bin transform is a tested path rather
         # than something only the live run exercises. The raw pass goes first
@@ -1389,6 +1391,7 @@ def main() -> None:
                 "entity_rank_bins": 0,
             }
         )
+        _assert_temporal_joined(raw_matrix)
         _assert_entity_binning(workspace / "export", bins=8)
         matrix = assemble_module.assemble(
             {
@@ -1455,6 +1458,7 @@ def main() -> None:
             workspace / "manifest-other.json", bipartite=other_source == "bipartite"
         )
         _ = export_module.export_fact(other_client, facts, other_root, export_plan)
+        _write_fake_temporal(other_root)
         _ = assemble_module.assemble(
             {
                 "export_dir": str(other_root),
@@ -1472,6 +1476,113 @@ def main() -> None:
         )
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _write_fake_temporal(export_root: Path) -> None:
+    """Stage 3's per-row table, in the exact shape tfgnn.tigergraph.temporal
+    writes: one part per batch plus a manifest whose row count must match.
+
+    Written from the FACT parts rather than invented, so the join key is real
+    and ``_join_temporal``'s row-count assertion is a live check. A fake that
+    made up its own event_seq values would left-join to all-NaN and still
+    "pass" -- the same vacuous shape as a gate nothing evaluates.
+    """
+    import json as _json
+
+    import pandas as pd
+
+    from tfgnn.tigergraph.temporal import FEATURE_COLUMNS
+
+    fact_parts = sorted((export_root / "fact").glob("part-*.parquet"))
+    # event_seq ONLY. The fact table's `id` is a pyarrow large_string and
+    # reading it back here trips the reader on some pyarrow builds -- and the
+    # join key is event_seq anyway, since load_temporal drops `id`.
+    seqs = pd.concat(
+        [pd.read_parquet(p, columns=["event_seq"]) for p in fact_parts],
+        ignore_index=True,
+    )
+    frame = pd.DataFrame({"event_seq": seqs["event_seq"]})
+    frame["id"] = "t" + frame["event_seq"].astype(str)
+    # A card's first transaction has undefined gaps (-1) and genuinely zero
+    # counts -- the sentinel split the query header argues for. Alternating
+    # rows exercise both branches.
+    first = frame.index % 3 == 0
+    frame["row_card_gap_seconds"] = np.where(first, -1.0, 120.0)
+    frame["row_pair_gap_seconds"] = np.where(first, -1.0, 300.0)
+    frame["row_card_txn_count_1h"] = np.where(first, 0, 2)
+    frame["row_card_txn_count_24h"] = np.where(first, 0, 5)
+    frame["row_card_amount_24h"] = np.where(first, 0.0, 42.5)
+    frame["row_card_tenure_seconds"] = np.where(first, 0.0, 86400.0)
+
+    target = export_root / "temporal"
+    target.mkdir(parents=True, exist_ok=True)
+    half = len(frame) // 2
+    frame.iloc[:half].to_parquet(target / "part-00000.parquet", index=False)
+    frame.iloc[half:].to_parquet(target / "part-00001.parquet", index=False)
+    _ = (target / "manifest.json").write_text(
+        _json.dumps(
+            {
+                "query": "card_row_temporal",
+                "rows": len(frame),
+                "transactions": len(frame),
+                "key_columns": ["id", "event_seq"],
+                "feature_columns": list(FEATURE_COLUMNS),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"  temporal: {len(frame):,} per-row features across 2 parts")
+
+
+def _assert_temporal_joined(matrix_dir: Path) -> None:
+    """The temporal columns reached the matrix with real values.
+
+    Presence alone is not enough: a left join on a mismatched key produces
+    the columns and fills them with NaN, and ``finalise`` would pass. So
+    check the sentinel split actually survived -- some rows at -1 (undefined
+    gap on a first transaction) AND some rows positive.
+    """
+    import pandas as pd
+
+    from tfgnn.tigergraph.temporal import FEATURE_COLUMNS
+
+    parts = sorted(matrix_dir.glob("part-*.parquet"))
+    frame = pd.concat(
+        [pd.read_parquet(p, columns=list(FEATURE_COLUMNS)) for p in parts],
+        ignore_index=True,
+    )
+    gaps = pd.to_numeric(frame["row_card_gap_seconds"], errors="coerce")
+    if gaps.isna().all():
+        raise AssertionError(
+            "every row_card_gap_seconds is NaN, so the temporal join matched "
+            "nothing. The key is event_seq on both sides -- check the fact "
+            "export and the temporal export describe the same load."
+        )
+    # The sentinel is NaN BY THIS POINT, not -1: row_card_gap_seconds is in
+    # SENTINEL_AT_MINUS_ONE, so apply_sentinels has already converted it. So
+    # the two branches to see here are "some NaN" (undefined gap on a card's
+    # first transaction, converted) and "some positive" (a real measured
+    # gap). A matrix with only one of them means either the join matched
+    # nothing or the sentinel conversion silently ate every value.
+    if (gaps == -1).any():
+        raise AssertionError(
+            "row_card_gap_seconds still holds a literal -1 in the assembled "
+            "matrix. It is registered in SENTINEL_AT_MINUS_ONE, so "
+            "apply_sentinels should have converted it to NaN -- the "
+            "registration is not taking effect."
+        )
+    if not (gaps.isna().any() and (gaps > 0).any()):
+        raise AssertionError(
+            "row_card_gap_seconds has no NaN sentinel or no positive value, "
+            "so the join collapsed to one branch and the sentinel handling "
+            "is untested."
+        )
+    print(
+        f"  temporal join: {int(gaps.isna().sum()):,} rows at the sentinel "
+        f"(NaN), {int((gaps > 0).sum()):,} with a measured gap"
+    )
 
 
 if __name__ == "__main__":
