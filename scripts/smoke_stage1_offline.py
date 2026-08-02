@@ -517,6 +517,28 @@ class FakeGraph:
             },
         ]
 
+    def _q_assert_edge_stamp(self, params: dict[str, object]) -> list[object]:
+        # Healthy load: the edge stamp equals the transaction's event_seq on
+        # every edge, and none sit at the 0 default. Returned with the real
+        # gate key names so gates.evaluate actually evaluates them -- a
+        # handler that omitted them would let the load gate pass vacuously,
+        # which is the failure mode this file exists to prevent.
+        del params
+        return [
+            {
+                "card_send_transaction_stamp_mismatch_MUST_BE_ZERO": 0,
+                "card_send_transaction_stamp_zero_MUST_BE_ZERO": 0,
+                "transaction_to_merchant_stamp_mismatch_MUST_BE_ZERO": 0,
+                "transaction_to_merchant_stamp_zero_MUST_BE_ZERO": 0,
+            },
+            {
+                "card_send_transaction_edges": TRANSACTIONS,
+                "transaction_to_merchant_edges": TRANSACTIONS,
+                "card_send_transaction_max_abs_difference": 0,
+                "transaction_to_merchant_max_abs_difference": 0,
+            },
+        ]
+
     def _q_assert_cardinality(self, params: dict[str, object]) -> list[object]:
         del params
         n = TRANSACTIONS
@@ -1322,6 +1344,16 @@ def main() -> None:
         runner.run_call(
             index,
             pipeline_module.QueryCall("assert_cardinality", {}, "validate", "-", False),
+            None,
+        )
+        # BOTH load gates, matching pipeline.main's validate_calls. Listing
+        # only one here is how a gate ends up untested offline: its FakeGraph
+        # handler is never invoked, so nothing checks that the query names its
+        # invariants in keys the gate machinery recognises.
+        index += 1
+        runner.run_call(
+            index,
+            pipeline_module.QueryCall("assert_edge_stamp", {}, "validate", "-", False),
             None,
         )
         for build in builds:

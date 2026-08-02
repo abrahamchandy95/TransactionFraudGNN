@@ -37,9 +37,57 @@ cannot.
 
 That guarantee is worth exactly as much as the predicate below:
 
-    t.event_seq > 0                  excludes the unknown sentinel
-    t.event_seq < cutoff_event_seq   STRICT. The cutoff is defined as
-                                     the first rank NOT included.
+    edge_event_seq > 0                  excludes the unknown sentinel
+    edge_event_seq < cutoff_event_seq   STRICT. The cutoff is defined as
+                                        the first rank NOT included.
+
+======================================================================
+THE PREDICATE READS THE HOP-1 EDGE, NOT THE HOP-1 DESTINATION
+(2026-08-02, after a System-Memory abort on b_train_f2 batch 3/10)
+======================================================================
+It used to say `t.event_seq`. `t` is the hop-1 DESTINATION, so the
+engine had to reach the Payment_Transaction record before it could
+decide the row was above the cutoff -- and this is a TWO-hop pattern
+under ONE WHERE, so the transaction->merchant hop expanded for
+above-cutoff transactions too. Every build paid the whole corpus no
+matter how early its cutoff was, and the six per-card maps, the
+intermediate frontier and the second hop were all sized by the corpus
+rather than by the window.
+
+`e1.edge_event_seq` is carried ON the Card_Send_Transaction edge, so the
+predicate is decidable while walking the adjacency: an above-cutoff
+transaction is never dereferenced and never reaches hop 2. Admitted
+fraction per build runs ~.18/.36/.54/.72/.90/.95 across the six builds,
+so ~39% of the old expansion was discarded work.
+
+WHY THIS NEEDS NO FEATURE FLAG, NO CONFIG KEY, AND NO MEASUREMENT
+ROUND-TRIP. The substitution is legitimate iff edge_event_seq equals the
+transaction's own event_seq, and TWO already-wired gates enforce exactly
+that, at two different times:
+
+  1. gsql/validate/assert_edge_stamp.gsql counts the mismatches directly
+     and prints them as *_MUST_BE_ZERO. gates.py enforces that suffix
+     with no per-call wiring, and the call sits at flat index 1 -- ahead
+     of every build. A divergent stamp halts the run before one
+     interaction edge is written.
+  2. verify_interaction_build re-counts the admitted transactions from
+     the DESTINATION side (t.event_seq < cutoff) and gates
+     interaction_txn_sum_MUST_EQUAL_transactions_under_cutoff. Because
+     the writer now filters on the EDGE and the verifier still counts on
+     the VERTEX, that equality is an independent per-build re-check of
+     this very substitution. A divergence that somehow appears after the
+     load gate ran fails on the build that hits it, before its export.
+
+So the fast path is not conditional on a flag someone might forget to
+set; it is conditional on a fact two gates refuse to let be false. Note
+that this makes assert_edge_stamp LOAD-BEARING rather than advisory --
+it must not be skippable, which is why it now runs even under
+--skip-validate.
+
+NOT CLAIMED: this does not change the exponent. The adjacency walk is
+still Theta(all Card_Send_Transaction edges) per build; what goes away
+is the vertex dereference for rejected rows, the second hop for rejected
+rows, and the intermediate frontier those rows used to occupy.
 
 ======================================================================
 ONE SOURCE BATCH PER CALL (2026-08-01). num_of_source_batches BOUNDS
@@ -112,10 +160,12 @@ CREATE OR REPLACE DISTRIBUTED QUERY build_interaction_edges(
   card_batch = SELECT c FROM Card:c
           WHERE getvid(c) % num_of_source_batches == source_batch;
 
+  /* THE CUTOFF IS EVALUATED ON THE HOP-1 EDGE, NOT THE DESTINATION.
+     e1.edge_event_seq, not t.event_seq -- see the header section above. */
   pairs = SELECT c
           FROM card_batch:c -(Card_Send_Transaction>:e1)- Payment_Transaction:t
                        -(Transaction_To_Merchant>:e2)- Merchant:m
-          WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+          WHERE e1.edge_event_seq > 0 AND e1.edge_event_seq < cutoff_event_seq
           ACCUM c.@cnt       += (m -> 1),
                 c.@amt       += (m -> t.amount),
                 c.@first_seq += (m -> t.event_seq),

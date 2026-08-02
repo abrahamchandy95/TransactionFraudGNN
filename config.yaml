@@ -46,7 +46,7 @@ stage1_pipeline:
     drop_conflicts: false
 
   topology:
-    interaction_batches: 10
+    interaction_batches: 41
 
   graph_features:
     source: bipartite

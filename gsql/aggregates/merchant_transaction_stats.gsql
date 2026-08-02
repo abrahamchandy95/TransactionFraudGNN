@@ -29,9 +29,14 @@ CREATE OR REPLACE DISTRIBUTED QUERY merchant_transaction_stats(
   MinAccum<DOUBLE> @min;
   SumAccum<INT>    @@with_history, @@without_history;
 
+  /* Cutoff on the EDGE, not the destination -- see build_interaction_edges'
+     header. Merchant_Received_Transaction is the declared REVERSE_EDGE of
+     Transaction_To_Merchant (schema.gsql:584) and a reverse edge carries the
+     same attributes, so the edge_event_seq read here is the SAME value
+     assert_edge_stamp gates on the forward direction. */
   agg = SELECT m
         FROM Merchant:m -(Merchant_Received_Transaction>:e)- Payment_Transaction:t
-        WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+        WHERE e.edge_event_seq > 0 AND e.edge_event_seq < cutoff_event_seq
         ACCUM m.@cnt += 1,
               m.@sum += t.amount,
               m.@max += t.amount,

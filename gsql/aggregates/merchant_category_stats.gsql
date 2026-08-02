@@ -9,6 +9,45 @@ Writes six attributes on Merchant_Category. Nothing on
 Payment_Transaction.
 
 ======================================================================
+2026-08-02: THE TRANSACTION WALK IS GONE. AGGREGATES COMPOSE.
+======================================================================
+This query used to expand
+    Merchant_Category -(Merchant_Assigned)- Merchant
+                      -(Merchant_Received_Transaction>)- Payment_Transaction
+per build. That hop 2 is CUTOFF-BLIND -- the cutoff sits on the hop-2
+DESTINATION, so every build expanded all 27,404,317 transaction edges
+however early its cutoff was -- and it then funnelled ~100M accumulator
+updates into TEN Merchant_Category vertices. Measured on the archived
+run it was 232.9 s, the third-largest query in the pipeline, and it grew
+monotonically 15.99 -> 46.62 s across the six builds while its expansion
+count stayed constant: the cost was the contended ACCUM, not the scan.
+
+It is now ONE pass over Merchant_Assigned -- 1,157 expansions per build,
+a factor of ~23,700 -- summing the per-merchant aggregates
+merchant_transaction_stats already computed.
+
+WHY THAT IS EXACT, not an approximation:
+  * every Payment_Transaction has exactly ONE Merchant, asserted by
+    assert_cardinality, so summing per-merchant counts over a category's
+    members counts each transaction exactly once;
+  * merchant_transaction_stats applies the SAME cutoff predicate over the
+    SAME relation with NO seen filter, so the population is identical;
+  * a merchant in two categories contributed its transactions to both
+    under the old walk and contributes its aggregates to both now --
+    same behaviour, and merchants_with_multiple_categories still reports
+    it;
+  * max and min compose; count and total sum; AVG IS RECOMPUTED from the
+    summed total and count, never averaged from the members' averages.
+
+THE ORDERING IS NOW LOAD-BEARING. This query READS attributes
+merchant_transaction_stats WRITES, so it must run after it. build_calls
+emits them adjacently and validate_stage1_static asserts the order in
+both graph_features modes -- checked there because no gate inside this
+query can see it: run first and every merchant reads its -1 sentinel,
+every category falls to the no-transactions branch, and the output looks
+like a build with no history rather than like a bug.
+
+======================================================================
 THE CHANGE: distinct_merchant_count WAS WRITTEN UNCONDITIONALLY
 ======================================================================
 The old line 327 sat OUTSIDE the IF:
@@ -92,21 +131,38 @@ CREATE OR REPLACE DISTRIBUTED QUERY merchant_category_stats(
   SumAccum<INT> @@with_merchants, @@without_merchants;
   SumAccum<INT> @@with_history, @@without_history;
   SumAccum<INT> @@merchants_multi_category;
+  SumAccum<INT> @@member_merchants_with_history, @@member_merchants_at_sentinel;
 
+  /* MEMBERSHIP AND AGGREGATION IN ONE PASS. The transaction walk this
+     replaced is described in the header block above; it expanded every
+     merchant's full Payment_Transaction adjacency -- 27.4M edges per
+     build, CUTOFF-BLIND, since the cutoff sits on the hop-2 destination
+     -- and funnelled ~100M accumulator updates into TEN Merchant_Category
+     vertices. Now it reads five attributes off each member merchant:
+     1,157 expansions per build instead of 27,404,317. */
   members = SELECT k FROM Merchant_Category:k -(Merchant_Assigned:e)- Merchant:m
-            ACCUM k.@merchants += 1, m.@cat_degree += 1;
+            ACCUM
+              k.@merchants += 1,
+              m.@cat_degree += 1,
+              /* GATED ON THE SIBLING COUNT, not on the amounts. -1 is the
+                 "this build did not compute it" sentinel and a merchant with
+                 no pre-cutoff transactions keeps it on all five attributes;
+                 folding that -1 into @min would report a category minimum of
+                 -1, which is the silent corruption the sentinel convention
+                 exists to prevent. txn_count is the count its producing query
+                 writes in the same IF branch, so it is the honest guard. */
+              IF m.txn_count > 0 THEN
+                  k.@cnt += m.txn_count,
+                  k.@sum += m.total_amount,
+                  k.@max += m.max_txn_amount,
+                  k.@min += m.min_txn_amount,
+                  @@member_merchants_with_history += 1
+              ELSE
+                  @@member_merchants_at_sentinel += 1
+              END;
 
   chk = SELECT m FROM Merchant:m WHERE m.@cat_degree > 1
         POST-ACCUM @@merchants_multi_category += 1;
-
-  agg = SELECT k
-        FROM Merchant_Category:k -(Merchant_Assigned:e1)- Merchant:m
-                                 -(Merchant_Received_Transaction>:e2)- Payment_Transaction:t
-        WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
-        ACCUM k.@cnt += 1,
-              k.@sum += t.amount,
-              k.@max += t.amount,
-              k.@min += t.amount;
 
   w = SELECT k FROM Merchant_Category:k
       POST-ACCUM
@@ -126,6 +182,9 @@ CREATE OR REPLACE DISTRIBUTED QUERY merchant_category_stats(
             k.total_amount   = k.@sum,
             k.max_txn_amount = k.@max,
             k.min_txn_amount = k.@min,
+            /* RECOMPUTED from the summed total and count. Averaging the
+               members' avg_txn_amount would weight every merchant equally
+               regardless of volume and is a different quantity. */
             k.avg_txn_amount = k.@sum / k.@cnt,
             @@with_history += 1
         ELSE
@@ -135,7 +194,15 @@ CREATE OR REPLACE DISTRIBUTED QUERY merchant_category_stats(
   /* merchants_with_multiple_categories is the real finding here. See
      the header: non-zero means every metapath through Merchant_Assigned
      is ambiguous for those merchants. */
-  PRINT @@merchants_multi_category AS merchants_with_multiple_categories,
+  /* member_merchants_with_history is the ORDERING WITNESS. This query now
+     reads attributes merchant_transaction_stats writes, so it MUST run after
+     it -- build_calls emits them adjacently and validate_stage1_static
+     asserts the order. If that ever breaks, every merchant reads -1, this
+     counter reads 0 while categories_with_merchants is positive, and the
+     categories all fall to the no-txns sentinel branch. */
+  PRINT @@member_merchants_with_history AS member_merchants_with_history,
+        @@member_merchants_at_sentinel  AS member_merchants_at_sentinel,
+        @@merchants_multi_category AS merchants_with_multiple_categories,
         @@with_merchants           AS categories_with_merchants,
         @@without_merchants        AS categories_left_at_sentinel_no_merchant,
         @@with_history             AS categories_with_history,

@@ -167,7 +167,14 @@ def plan_queries() -> list[str]:
     # these -- the exporter and the load gate do -- and every one of them is
     # CORE today, so they add nothing. Listed anyway so that moving one out of
     # CORE cannot quietly drop it from the install set.
-    names.extend(["assert_cardinality", "derive_build_plan", "export_transaction_rows"])
+    names.extend(
+        [
+            "assert_cardinality",
+            "assert_edge_stamp",
+            "derive_build_plan",
+            "export_transaction_rows",
+        ]
+    )
     names.extend(DIMENSION_TABLES)
     names.extend(PAIR_TABLES)
     return names

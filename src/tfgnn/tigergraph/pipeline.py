@@ -548,6 +548,40 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
         ]
     )
 
+    # ---- phase 3b: per-entity aggregates. THEY RUN BEFORE THE COMMUNITY
+    # AND CENTRALITY PHASES, and that order is load-bearing. community_stats
+    # and merchant_category_stats no longer walk transactions -- they COMPOSE
+    # their aggregates from Card.txn_count / Merchant.txn_count and the amount
+    # attributes these three queries write. Run them after the readers and
+    # every entity reads its -1 sentinel: the readers complete, report no
+    # history, and say nothing. validate_stage1_static asserts this order in
+    # both graph_features modes, and community_stats carries
+    # member_cards_at_sentinel_MUST_BE_ZERO as the runtime witness.
+    calls.extend(
+        [
+            QueryCall(
+                "card_transaction_stats",
+                {"build_id": bid, "cutoff_event_seq": cutoff},
+                "aggregates",
+                bid,
+            ),
+            QueryCall(
+                "merchant_transaction_stats",
+                {"build_id": bid, "cutoff_event_seq": cutoff},
+                "aggregates",
+                bid,
+            ),
+            QueryCall(
+                "merchant_category_stats",
+                {"build_id": bid, "cutoff_event_seq": cutoff},
+                "aggregates",
+                bid,
+                note="composed from Merchant.txn_count; the 27.4M-edge "
+                "transaction walk is gone",
+            ),
+        ]
+    )
+
     if bipartite:
         calls.extend(
             [
@@ -579,18 +613,11 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 ),
                 QueryCall(
                     "community_stats",
-                    # merchant_txn_pass False: in a bipartite build every
-                    # merchant-bearing community also holds a card, so the
-                    # merchant-side aggregate branch is dead and activity
-                    # comes off the interaction edges (~130x fewer visits
-                    # than the 33.7M-transaction walk).
-                    {
-                        "build_id": bid,
-                        "cutoff_event_seq": cutoff,
-                        "merchant_txn_pass": False,
-                    },
+                    {"build_id": bid, "cutoff_event_seq": cutoff},
                     "community",
                     bid,
+                    note="composes from the per-entity aggregates written "
+                    "in phase 3b; both transaction walks are gone",
                 ),
                 # ---- phase 6: centrality. ONE PageRank: mass alternates sides. ----
                 QueryCall(
@@ -727,16 +754,11 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 ),
                 QueryCall(
                     "community_stats",
-                    # merchant_txn_pass True: merchant-only communities are
-                    # real under wcc_merchant and their aggregates need the
-                    # transaction walk.
-                    {
-                        "build_id": bid,
-                        "cutoff_event_seq": cutoff,
-                        "merchant_txn_pass": True,
-                    },
+                    {"build_id": bid, "cutoff_event_seq": cutoff},
                     "community",
                     bid,
+                    note="composes from the per-entity aggregates written "
+                    "in phase 3b; both transaction walks are gone",
                 ),
                 # ---- phase 6: centrality ----
                 QueryCall(
@@ -798,28 +820,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 )
 
     # ---- phase 6b: one-hop aggregates. NOT graph features. ----
-    calls.extend(
-        [
-            QueryCall(
-                "card_transaction_stats",
-                {"build_id": bid, "cutoff_event_seq": cutoff},
-                "aggregates",
-                bid,
-            ),
-            QueryCall(
-                "merchant_transaction_stats",
-                {"build_id": bid, "cutoff_event_seq": cutoff},
-                "aggregates",
-                bid,
-            ),
-            QueryCall(
-                "merchant_category_stats",
-                {"build_id": bid, "cutoff_event_seq": cutoff},
-                "aggregates",
-                bid,
-            ),
-        ]
-    )
 
     if optional["card_interval_max"]:
         calls.append(
@@ -1928,6 +1928,9 @@ def _parse_args() -> argparse.Namespace:
 _WHY_HERE: dict[str, str] = {
     "assert_cardinality": "gate on the load; community_stats and "
     "merchant_category_stats depend on exactly-one-Card / one-Merchant",
+    "assert_edge_stamp": "gate on the load; Stage 2 filters its two largest "
+    "relations on edge_event_seq and nothing else checks it equals the "
+    "transaction's own event_seq",
     "reset_identity": "unconditional: a partial reset is how stale "
     "provenance stamps survive into the next build",
     "stamp_same_as_provenance": "<-- MUST be between match_parties and "
@@ -2180,6 +2183,27 @@ def main() -> None:
                 note="run once per load. Any failing gate stops the pipeline.",
             )
         )
+    # NOT under --skip-validate, deliberately. Three queries now evaluate their
+    # cutoff on edge_event_seq instead of the transaction's own event_seq
+    # (build_interaction_edges, card_transaction_stats,
+    # merchant_transaction_stats), and this gate is the ONLY thing establishing
+    # that those are the same number. Skipping it would not merely skip a check,
+    # it would let the whole feature build run on an unverified premise -- and
+    # the failure is silent: every column is present and every value plausible.
+    # Two passes over the transaction edges, once per RUN, against a run
+    # measured in hours.
+    validate_calls.append(
+        QueryCall(
+            "assert_edge_stamp",
+            {},
+            "validate",
+            "-",
+            detached=False,
+            note="run once per load, NOT skippable: does edge_event_seq equal "
+            "the transaction's event_seq? Three cutoff predicates and Stage 2's "
+            "D3a filter all depend on the answer",
+        )
+    )
 
     # (call, owning build). The validate call belongs to no build, so its
     # slot is None; that is also what tells the loop below not to treat it as

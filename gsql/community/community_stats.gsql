@@ -112,28 +112,54 @@ NaN. It is not the same thing as a community that does not exist, which
 is why export_community_features returns it anyway.
 
 ======================================================================
-merchant_txn_pass — SKIP THE 33.7M-ROW WALK WHERE IT COMPUTES A BOOLEAN
+2026-08-02: BOTH TRANSACTION WALKS ARE GONE. AGGREGATES COMPOSE.
 ======================================================================
-In a bipartite build every community that contains a merchant also
-contains a card (wcc_bipartite's minimum component is 1 card + 1
-merchant), so k.@from_card is TRUE for all of them and the merchant-side
-aggregate branch below is provably dead. The tm pass then visits every
-pre-cutoff transaction — ~33.7M path bindings per invocation, once per
-build — to compute nothing but ~1,327 per-merchant activity booleans.
+This query used to walk Community -> Card -> Payment_Transaction (and,
+for merchant-only families, Community -> Merchant -> Payment_Transaction)
+under the cutoff: up to 27.4M path bindings per build, the single largest
+term in it. The short-lived `merchant_txn_pass` parameter, which swapped
+the merchant walk for an interaction-edge pass, is retired with them --
+there is no walk left for it to skip.
 
-merchant_txn_pass = FALSE (the pipeline sets it in bipartite mode)
-replaces that walk with one pass over Has_Interaction_With_Merchant:
-a merchant had >= 1 under-cutoff transaction iff it holds >= 1
-interaction edge for this build, EXACTLY — build_interaction_edges is
-the cutoff guard and every transaction has exactly one card
-(assert_cardinality), so pair existence == activity. ~130x fewer edge
-visits. (The one daylight: a transaction at event_seq 0, which the tm
-pass excludes; a gate elsewhere asserts that set is empty.)
+Every quantity those passes produced composes from the per-entity
+aggregates card_transaction_stats and merchant_transaction_stats already
+write, so the query is now three passes over Has_Community, which is
+MEMBER-sized rather than TRANSACTION-sized.
 
-In projection mode the parameter stays TRUE: merchant-only communities
-are real there and their aggregates need the transaction walk. A stale
-installed endpoint ignores the unknown parameter and runs the walk —
-the slow-but-correct direction, per §0a's silent-parameter rule.
+WHY THE COMPOSITION IS EXACT:
+  * every Payment_Transaction has exactly ONE Card and ONE Merchant,
+    asserted by assert_cardinality -- the same invariant the old passes
+    relied on to avoid double-counting;
+  * the per-entity writers apply the SAME cutoff over the SAME relations
+    with no seen filter, so the populations are identical;
+  * counts and totals sum, max and min compose, and AVG IS RECOMPUTED
+    from the summed total and count -- never averaged from the members'
+    averages, which would weight every entity equally regardless of
+    volume and is a different quantity;
+  * merchant-side aggregates still accrue ONLY where no card reached the
+    community, so a bipartite community cannot count a transaction twice.
+
+DISTINCT COUNTS ARE FREE NOW. distinct_card_count / distinct_merchant_count
+counted members that transacted under the cutoff. Membership already
+implies that: a card joins a community only through an interaction edge
+(directly in bipartite mode, via Card_Card in projection mode), and that
+edge exists only if the pair transacted below the cutoff. So the active
+count and the member count are the same number, and both are read off the
+membership passes. Neither column is exported -- COMMUNITY_DIM_COLUMNS is
+cid, build_id, entity_family, member_count, txn_count, total_amount,
+max_amount, min_amount, avg_amount -- they are kept only to preserve the
+attribute surface.
+
+*** THE ORDERING IS NOW LOAD-BEARING. *** This query READS attributes
+card_transaction_stats and merchant_transaction_stats WRITE, so the
+aggregates phase MUST precede the community phase. build_calls emits it
+that way and validate_stage1_static asserts it in both graph_features
+modes. The runtime witness is member_cards_at_sentinel_MUST_BE_ZERO: by
+the paragraph above every member has history, so a member at the -1
+sentinel means either the order broke or the membership invariant did.
+Without it the failure is silent -- every member reads -1, every
+community reports no transactions, and the output looks like a quiet
+build rather than a bug.
 ======================================================================
 */
 
@@ -141,8 +167,7 @@ USE GRAPH TF_GNN
 
 CREATE OR REPLACE QUERY community_stats(
     STRING build_id,
-    UINT   cutoff_event_seq,
-    BOOL   merchant_txn_pass = TRUE
+    UINT   cutoff_event_seq
 ) FOR GRAPH TF_GNN SYNTAX V2 {
 
   SumAccum<INT>    @members;
@@ -155,73 +180,77 @@ CREATE OR REPLACE QUERY community_stats(
   OrAccum          @from_card;
   OrAccum          @from_merchant;
 
-  /* on Card / Merchant: did this member transact under the cutoff */
-  OrAccum          @txn_active;
-
   SumAccum<INT> @@card_communities, @@merchant_communities, @@bipartite_communities;
   SumAccum<INT> @@empty_communities;
+  SumAccum<INT> @@cards_at_sentinel, @@merchants_at_sentinel;
 
-  /* ---------- membership ---------- */
+  /* ---------- membership AND card-side aggregates, one pass ----------
+     The transaction walk this replaced expanded
+       Community -(Has_Community)- Card -(Card_Send_Transaction>)- Payment_Transaction
+     -- up to 27.4M path bindings per build. It is gone: every quantity it
+     produced composes from the per-card aggregates card_transaction_stats
+     already wrote, so this is one pass over Has_Community instead.
+
+     EXACT, not approximate: every Payment_Transaction has exactly ONE Card
+     (assert_cardinality), so summing member cards' counts counts each
+     transaction exactly once -- the same argument the old pass relied on to
+     avoid its own double-counting. card_transaction_stats applies the SAME
+     cutoff to the SAME relation, so the population is identical. */
   mc = SELECT k FROM Community:k -(Has_Community:e)- Card:c
-       ACCUM k.@members += 1, k.@from_card += TRUE;
+       ACCUM
+         k.@members += 1,
+         k.@from_card += TRUE,
+         /* GATED ON THE SIBLING COUNT. -1 means "this build did not compute
+            it"; folded into @amt_min it would report a community minimum of
+            -1, the silent corruption the sentinel convention exists to
+            prevent. */
+         IF c.txn_count > 0 THEN
+             k.@active_cards += 1,
+             k.@txn_cnt += c.txn_count,
+             k.@amt_sum += c.total_amount,
+             k.@amt_max += c.max_txn_amount,
+             k.@amt_min += c.min_txn_amount
+         ELSE
+             @@cards_at_sentinel += 1
+         END;
 
   mm = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
-       ACCUM k.@members += 1, k.@from_merchant += TRUE;
+       ACCUM
+         k.@members += 1,
+         k.@from_merchant += TRUE,
+         IF m.txn_count > 0 THEN
+             k.@active_merchants += 1
+         ELSE
+             @@merchants_at_sentinel += 1
+         END;
 
-  /* ---------- transaction aggregates, card side ---------- */
-  tc = SELECT k
-       FROM Community:k -(Has_Community:e1)- Card:c
-                        -(Card_Send_Transaction>:e2)- Payment_Transaction:t
-       WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
-       ACCUM k.@txn_cnt += 1,
-             k.@amt_sum += t.amount,
-             k.@amt_max += t.amount,
-             k.@amt_min += t.amount,
-             c.@txn_active += TRUE;
+  /* ---------- merchant-only families ----------
+     Aggregates accrue from the merchant side ONLY where no card reached the
+     community, exactly as before -- adding them to a bipartite community
+     would double-count every transaction whose card is also a member.
+     k.@from_card is final here: both membership passes have run.
 
-  /* ---------- transaction aggregates, merchant side ----------
-     Community aggregates accrue ONLY for merchant-only families
-     (k.@from_card is final: the membership passes above have run).
-     For bipartite communities the card-side pass has already counted
-     every reachable transaction exactly once, and adding the merchant
-     side would double-count; this pass still marks merchant ACTIVITY
-     for every family, which is per-merchant, not per-community.
+     In bipartite mode this is structurally dead (every merchant-bearing
+     community also holds a card, so @from_card is TRUE) and costs one pass
+     over Has_Community, which is member-sized rather than
+     transaction-sized. In projection mode wcc_merchant produces genuinely
+     merchant-only communities and it is what fills them. */
+  mo = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
+       ACCUM
+         IF k.@from_card == FALSE AND m.txn_count > 0 THEN
+             k.@txn_cnt += m.txn_count,
+             k.@amt_sum += m.total_amount,
+             k.@amt_max += m.max_txn_amount,
+             k.@amt_min += m.min_txn_amount
+         END;
 
-     When merchant_txn_pass is FALSE the walk is replaced by the
-     interaction-edge pass below — see the header for why that is
-     exact, and why bipartite builds owe none of the aggregate work. */
-  IF merchant_txn_pass THEN
-      tm = SELECT k
-           FROM Community:k -(Has_Community:e1)- Merchant:m
-                            -(Merchant_Received_Transaction>:e2)- Payment_Transaction:t
-           WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
-           ACCUM
-             IF k.@from_card == FALSE THEN
-                 k.@txn_cnt += 1,
-                 k.@amt_sum += t.amount,
-                 k.@amt_max += t.amount,
-                 k.@amt_min += t.amount
-             END,
-             m.@txn_active += TRUE;
-  ELSE
-      /* Activity only, off the cutoff guard: one visit per interaction
-         edge (~130x fewer than transactions). Marks every interacting
-         merchant, member or not; @txn_active is only ever read through
-         Has_Community, so the extra marks are inert. */
-      tm2 = SELECT m
-            FROM Merchant:m -(Has_Interaction_With_Merchant:e)- Card:c
-            WHERE e.build_id == build_id
-            ACCUM m.@txn_active += TRUE;
-  END;
-
-  /* ---------- active member counts, per type ---------- */
-  ac = SELECT k FROM Community:k -(Has_Community:e)- Card:c
-       WHERE c.@txn_active == TRUE
-       ACCUM k.@active_cards += 1;
-
-  am = SELECT k FROM Community:k -(Has_Community:e)- Merchant:m
-       WHERE m.@txn_active == TRUE
-       ACCUM k.@active_merchants += 1;
+  /* The two per-type activity passes that used to sit here are GONE with
+     the @txn_active accumulator that fed them: @active_cards and
+     @active_merchants are now counted in the membership passes above, off
+     the same sibling-count guard. Neither column is exported anyway --
+     COMMUNITY_DIM_COLUMNS is cid, build_id, entity_family, member_count,
+     txn_count, total_amount, max_amount, min_amount, avg_amount -- so they
+     are kept only because the attribute surface is part of the schema. */
 
   /* ---------- write ---------- */
   w = SELECT k FROM Community:k
@@ -276,7 +305,15 @@ CREATE OR REPLACE QUERY community_stats(
       END;
   END;
 
-  PRINT @@card_communities      AS card_communities,
+  /* THE ORDERING WITNESS, and it is a gate rather than a diagnostic
+     because it cannot fire on healthy data: membership implies an
+     interaction edge implies transactions under the cutoff, so every
+     member has a computed txn_count. Non-zero means the aggregates phase
+     did not run before this query, or the membership invariant broke.
+     Either way the aggregates below are wrong and silently plausible. */
+  PRINT @@cards_at_sentinel     AS member_cards_at_sentinel_MUST_BE_ZERO,
+        @@merchants_at_sentinel AS member_merchants_at_sentinel_MUST_BE_ZERO,
+        @@card_communities      AS card_communities,
         @@merchant_communities  AS merchant_communities,
         @@bipartite_communities AS bipartite_communities,
         mode_mixture            AS mode_mixture_communities_MUST_BE_ZERO,

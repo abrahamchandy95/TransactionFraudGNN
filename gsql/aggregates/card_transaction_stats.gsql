@@ -53,9 +53,14 @@ CREATE OR REPLACE DISTRIBUTED QUERY card_transaction_stats(
   SumAccum<INT>    @@with_history, @@without_history;
   SumAccum<INT>    @@txns_counted;
 
+  /* Cutoff on the EDGE, not the destination -- identical substitution to
+     build_interaction_edges (see its header for the full argument). The
+     ACCUM still reads t.amount, so a SURVIVING row is dereferenced as
+     before; a REJECTED row now never is. assert_edge_stamp measures this
+     relation directly and gates it before any build runs. */
   agg = SELECT c
         FROM Card:c -(Card_Send_Transaction>:e)- Payment_Transaction:t
-        WHERE t.event_seq > 0 AND t.event_seq < cutoff_event_seq
+        WHERE e.edge_event_seq > 0 AND e.edge_event_seq < cutoff_event_seq
         ACCUM c.@cnt += 1,
               c.@sum += t.amount,
               c.@max += t.amount,

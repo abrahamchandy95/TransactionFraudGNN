@@ -384,6 +384,7 @@ def check_pipeline(catalogue: dict[str, Query]) -> None:
     # and everything the exporter calls by name.
     for name in (
         "assert_cardinality",
+        "assert_edge_stamp",
         "derive_build_plan",
         "export_transaction_rows",
     ):
@@ -415,6 +416,51 @@ def check_pipeline(catalogue: dict[str, Query]) -> None:
             problems.append(
                 f"{name} does not take build_id, but the exporter passes it"
             )
+
+    # ---- READ-AFTER-WRITE ORDER BETWEEN QUERIES ----
+    # These pairs are ordering dependencies created by composing an aggregate
+    # from a STORED ATTRIBUTE another query writes, rather than by re-walking
+    # the transactions. Composition is what makes them cheap -- and it is also
+    # what makes the order load-bearing in a way no gate inside either query
+    # can see: run the reader first and every attribute reads its -1 sentinel,
+    # so the reader completes, writes plausible zeros-and-sentinels, and says
+    # nothing. Checked HERE because the order lives in build_calls, which is
+    # exactly what this file already reconstructs.
+    for mode in ("bipartite", "projection"):
+        mode_plan = dict(plan)
+        mode_plan["graph_features"] = {"source": mode}
+        names = [
+            call.name
+            for call in build_calls(mode_plan, probe)  # type: ignore[arg-type]
+        ]
+        for writer, reader, what in (
+            (
+                "merchant_transaction_stats",
+                "merchant_category_stats",
+                "category aggregates are summed from Merchant.txn_count and "
+                "the four amount attributes",
+            ),
+            (
+                "card_transaction_stats",
+                "community_stats",
+                "community aggregates are summed from Card.txn_count and the "
+                "four amount attributes",
+            ),
+            (
+                "merchant_transaction_stats",
+                "community_stats",
+                "merchant-only communities sum their aggregates from "
+                "Merchant.txn_count and the four amount attributes",
+            ),
+        ):
+            if writer not in names or reader not in names:
+                continue
+            if names.index(writer) > names.index(reader):
+                problems.append(
+                    f"[{mode}] {reader} runs BEFORE {writer}, but {what}. "
+                    "Every merchant would read -1 and every category would "
+                    "fall to its no-transactions sentinel, silently."
+                )
 
     if problems:
         raise Failure("\n".join(problems))

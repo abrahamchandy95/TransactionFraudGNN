@@ -88,6 +88,16 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         ("assert_cardinality",),
         CORE,
     ),
+    # Same lifetime and purpose as assert_cardinality: a load gate, run once,
+    # answering a question worth answering before hours are spent. It is the
+    # only thing that checks the column Stage 2's D3a guarantee rests on for
+    # its two largest relations.
+    ScriptSpec(
+        "assert_edge_stamp",
+        "validate/assert_edge_stamp.gsql",
+        ("assert_edge_stamp",),
+        CORE,
+    ),
     ScriptSpec(
         "derive_build_plan",
         "prepare/derive_build_plan.gsql",
