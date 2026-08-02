@@ -235,8 +235,15 @@ def export_dimensions(
     build: Build,
     root: Path,
     plan: ExportPlan,
+    fingerprint: str = "",
 ) -> dict[str, int]:
-    """Export all five dimension tables for one resident build."""
+    """Export all five dimension tables for one resident build.
+
+    ``fingerprint`` identifies the configuration these tables were produced
+    under and is recorded in the manifest, so a later run can tell whether
+    they are still valid for its own plan. Empty means "unknown", which the
+    reuse gate treats as not reusable.
+    """
     target = build_dir(root, build.build_id)
     target.mkdir(parents=True, exist_ok=True)
     counts: dict[str, int] = {}
@@ -311,6 +318,12 @@ def export_dimensions(
         "serves_from": build.serves_from,
         "serves_until": build.serves_until,
         "rows": counts,
+        # What configuration produced these tables. The reuse gate in
+        # pipeline.main compares it against the current plan's fingerprint;
+        # a mismatch means the features would differ and the build must run
+        # again. Absent (an older manifest) reads as "unknown" and never
+        # matches, so the conservative direction is the default.
+        "fingerprint": fingerprint,
     }
     _ = (target / "manifest.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"

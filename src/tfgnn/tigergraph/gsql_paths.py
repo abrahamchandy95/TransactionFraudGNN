@@ -99,6 +99,15 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
     # a one-transaction reset of a materialized projection is what wedged the
     # live engine for 17+ hours on 2026-07-31.
     ScriptSpec("reset_build", "lifecycle/reset_build.gsql", ("reset_build",), CORE),
+    # Read-only probe: which build's edges the graph holds. The build-reuse
+    # gate needs it to decide whether the LAST build can be skipped, since
+    # Stage 2 exports that build's edges out of the graph.
+    ScriptSpec(
+        "resident_build_id",
+        "lifecycle/resident_build_id.gsql",
+        ("resident_build_id",),
+        CORE,
+    ),
     # gsql/identity/ and gsql/projection/ carry NUMERIC FILENAME PREFIXES that
     # mirror this registry's order (identity 01..08 is the ER chain the module
     # docstring calls load-bearing; projection 01..04 is density_check ->

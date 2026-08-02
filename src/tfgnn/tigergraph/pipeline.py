@@ -62,6 +62,7 @@ build_interaction_edges with a failing count and plan to look at it later.``
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -77,6 +78,7 @@ from tfgnn.tigergraph.client import Client
 from tfgnn.tigergraph.export import (
     EXPORT_PLAN_ADAPTER,
     ExportPlan,
+    build_dir,
     export_dimensions,
     prune_stale_builds,
     resolve as resolve_output,
@@ -388,7 +390,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 },
                 "reset",
                 bid,
-                detached=False,
                 expect_present=("source_batch_count",),
                 note=f"bounded reset transaction {source_batch + 1}/{reset_batches}",
             )
@@ -446,7 +447,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                     },
                     "topology",
                     bid,
-                    detached=False,
                     expect_present=("source_batch_count",),
                     note=(
                         "bounded insert transaction "
@@ -460,7 +460,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 {"build_id": bid, "cutoff_event_seq": cutoff},
                 "topology",
                 bid,
-                detached=False,
                 # The comparand must be present too: gates.py treats a
                 # MISSING comparand for a *_MUST_EQUAL_* key as passed
                 # ("cannot check"), so without this a renamed or dropped
@@ -497,7 +496,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                     },
                     "topology",
                     bid,
-                    detached=False,
                     expect_present=("source_batch_count",),
                     note=(
                         "fills home_distance_km; the home is the tenure live "
@@ -607,7 +605,6 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                     },
                     "centrality",
                     bid,
-                    detached=False,
                 ),
             ]
         )
@@ -639,9 +636,18 @@ def build_calls(plan: PipelinePlan, build: Build) -> list[QueryCall]:
                 # mid-projection now resumes at --from-index instead of
                 # redoing the whole pass.
                 #
-                # detached=False is deliberate: detached polling has a fixed
-                # delay that made nearly every small batch appear to take
-                # ~16 seconds. If a single sync batch times out, raise
+                # DETACHED, not sync, and the reason sync was ever chosen is
+                # gone: the ~16 s that detached polling used to add per small
+                # batch was a FLAT poll interval, now fixed by the backoff in
+                # Client.run_installed_detached. Sync is actively worse here
+                # because read_timeout_s is 86,520 s -- a query that dies or
+                # is aborted server-side leaves the client blocked for 24
+                # HOURS with no status, which is exactly how a run appeared
+                # "stuck on build_interaction_edges" while the instance was
+                # running nothing at all. Detached polls checkQueryStatus and
+                # raises on aborted/failed.
+                #
+                # If a single batch times out, raise
                 # projection.num_of_source_batches -- it changes transaction
                 # boundaries, never the produced graph -- BUT re-run the
                 # build's whole projection phase from its FIRST batch, never
@@ -1197,6 +1203,143 @@ def advise(
 # ======================================================================
 
 
+# Config keys that change HOW the work is executed but not WHAT it produces.
+# Excluded from the fingerprint so that raising a batch count after a timeout
+# does not invalidate finished builds -- every one of these is documented in
+# its own query header as "changes transaction boundaries, never the produced
+# graph". Everything else in stage1_pipeline is included, so a threshold, a
+# cutoff, a mode switch or an optional family all force a rebuild.
+_FINGERPRINT_IGNORED: tuple[tuple[str, ...], ...] = (
+    ("reset_batches",),
+    ("enforce_gates",),
+    ("export_dimensions",),
+    ("topology", "interaction_batches"),
+    ("projection", "num_of_source_batches"),
+    ("projection", "density_top_k"),
+    ("identity", "num_of_source_batches"),
+    ("optional", "card_interval_batches"),
+)
+
+
+def build_fingerprint(plan: PipelinePlan, build: Build) -> str:
+    """What a build's dimension tables depend on, as one hash.
+
+    Two runs whose fingerprints agree for a build would compute byte-identical
+    features for it, so the second can reuse the first's exported tables. The
+    inputs are the build's own cutoff and window plus every feature-affecting
+    config key; execution-only keys are excluded (see _FINGERPRINT_IGNORED).
+
+    Deliberately CONSERVATIVE: anything not explicitly ignored is included, so
+    a new config key invalidates prior builds until someone decides otherwise.
+    Reusing a stale build silently serves features fitted under a different
+    threshold, which is the kind of failure this repo has no way to detect
+    downstream -- the columns are all present and all plausible.
+    """
+    payload = {
+        key: value
+        for key, value in sorted(plan.items())
+        if (key,) not in _FINGERPRINT_IGNORED
+    }
+    for path in _FINGERPRINT_IGNORED:
+        if len(path) != 2:
+            continue
+        section = payload.get(path[0])
+        if isinstance(section, Mapping):
+            payload[path[0]] = {
+                k: v
+                for k, v in cast(Mapping[str, object], section).items()
+                if k != path[1]
+            }
+    # `builds` in the config is the whole plan; the build's OWN identity is
+    # what matters here, and it already carries the resolved cutoff.
+    payload.pop("builds", None)
+    payload["_build"] = {
+        "build_id": build.build_id,
+        "cutoff_event_seq": build.cutoff_event_seq,
+        "serves_splits": list(build.serves_splits),
+        "serves_from": build.serves_from,
+        "serves_until": build.serves_until,
+    }
+    blob = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def reusable_builds(
+    plan: PipelinePlan,
+    builds: Sequence[Build],
+    output_root: Path,
+    resident_build_id: str | None,
+) -> dict[str, str]:
+    """Which builds already have valid exports, and why each one qualifies.
+
+    THE PROBLEM THIS SOLVES. Every build opens with ``reset_build``, so the
+    feature build is idempotent in its RESULT but not in its WORK: re-running
+    after a completed Stage 1 destroys a known-good graph and redoes hours of
+    compute. Worse, it destroys it BEFORE producing the replacement, so an
+    interruption leaves neither -- which is exactly how a run that only needed
+    Stage 2 ended up with b_test wiped and Stage 2 unable to start.
+
+    WHAT MAKES A BUILD REUSABLE. Its durable output is the dimension export on
+    disk; the graph state is transient and only the LAST build's survives. So:
+
+      * any build whose manifest records the current fingerprint is reusable,
+        because assemble reads those tables and nothing else needs its graph
+        state;
+      * EXCEPT the last build, which Stage 2 exports its edges from. That one
+        is only reusable if the graph still holds it, which is what
+        ``resident_build_id`` answers.
+
+    Returns {build_id: reason}. A build absent from the mapping must run.
+    """
+    reusable: dict[str, str] = {}
+    if not builds:
+        return reusable
+    last_id = builds[-1].build_id
+    for build in builds:
+        manifest = build_dir(output_root, build.build_id) / "manifest.json"
+        if not manifest.is_file():
+            continue
+        try:
+            payload = cast(
+                dict[str, object], json.loads(manifest.read_text(encoding="utf-8"))
+            )
+        except (OSError, json.JSONDecodeError):
+            continue
+        recorded = str(payload.get("fingerprint", ""))
+        if not recorded or recorded != build_fingerprint(plan, build):
+            continue
+        if build.build_id == last_id and resident_build_id != build.build_id:
+            # Its tables are fine, but Stage 2 reads this build's edges out of
+            # the GRAPH, and the graph is holding something else.
+            continue
+        reusable[build.build_id] = (
+            f"dimension tables present with matching fingerprint {recorded}"
+            + (" and its edges are resident" if build.build_id == last_id else "")
+        )
+    return reusable
+
+
+def resident_build(client: Client) -> str | None:
+    """Which build's interaction edges the graph currently holds, if one does.
+
+    ``reset_build`` deletes every Has_Interaction_With_Merchant edge and
+    ``build_interaction_edges`` re-stamps them, so at most one build_id is
+    present. Read from the edge itself rather than remembered, because the
+    thing that invalidates it -- a crashed or partial run -- is precisely the
+    case where no record would have been written.
+    """
+    try:
+        result = client.run_installed_with_timeout(
+            "resident_build_id", {}, timeout_s=300.0
+        )
+    except Exception:  # noqa: BLE001 - a probe must not fail the run
+        return None
+    record = gate_module.flatten(result)
+    value = record.get("resident_build_id")
+    text = str(value or "").strip()
+    return text or None
+
+
 def _resolve_manifest(path: Path) -> Path:
     """Where a manifest path actually lands. Shared with the resume reader.
 
@@ -1703,6 +1846,15 @@ def _parse_args() -> argparse.Namespace:
         help="comma-separated build_ids to run; defaults to all",
     )
     _ = parser.add_argument(
+        "--force-rebuild",
+        action="store_true",
+        help="recompute every build even if its exports are already valid "
+        "for this config. Without it, a build whose dimension tables carry "
+        "the current fingerprint is skipped -- and the last build is only "
+        "skipped if its edges are still resident, since Stage 2 reads them "
+        "from the graph.",
+    )
+    _ = parser.add_argument(
         "--from-index",
         type=int,
         default=0,
@@ -1917,6 +2069,14 @@ def main() -> None:
         client = Client(settings)
         facts, builds = _resolve_plan(client, plan)
 
+    # THE WHOLE PLAN'S IDS, captured before ANY filtering. prune_stale_builds
+    # moves aside every directory not in the list it is given, so handing it a
+    # filtered list deletes the exports of builds this run is deliberately not
+    # running -- both the --builds subset and the reuse gate's remainder.
+    # assemble needs all of them, and Stage 2's embedding export reads
+    # dimensions/<build_id>/ for EVERY build, so losing them breaks both.
+    planned_ids = [item.build_id for item in builds]
+
     selected_ids = {name.strip() for name in args.builds.split(",") if name.strip()}
     if selected_ids:
         unknown = selected_ids - {item.build_id for item in builds}
@@ -1926,13 +2086,39 @@ def main() -> None:
 
     output_root = resolve_output(export_plan["output_dir"])
 
+    # ---- reuse gate: do not redo builds that are already correct ----
+    # Every build opens with reset_build, so without this the pipeline is
+    # idempotent in RESULT but not in WORK: a re-run destroys a known-good
+    # graph and recomputes hours of features, and because the destruction
+    # happens FIRST, an interruption leaves neither the old state nor the new.
+    # Skipping is keyed on a fingerprint of the feature-affecting config, so a
+    # changed threshold still forces the rebuild it must.
+    skipped: dict[str, str] = {}
+    if client is not None and not args.force_rebuild:
+        skipped = reusable_builds(plan, builds, output_root, resident_build(client))
+        if skipped:
+            for build_id, reason in sorted(skipped.items()):
+                print(f"  reusing build {build_id}: {reason}")
+            print(
+                f"  {len(skipped)} of {len(builds)} builds reused. Pass "
+                "--force-rebuild to recompute them."
+            )
+        builds = [item for item in builds if item.build_id not in skipped]
+        if not builds:
+            print(
+                "\nevery build in the plan is already built and exported; "
+                "nothing to do. The graph still holds the last build's edges, "
+                "so Stage 2 can run."
+            )
+            return
+
     # Prune build exports from a PREVIOUS plan before writing this one's.
     # assemble globs dimensions/ and cannot tell a leftover from a current
     # build, so a stale directory silently collides -- and it is only caught
     # after the whole feature build has run. Done here because the pipeline
     # owns dimensions/; the exports are moved to _stale/, not deleted.
     if plan["export_dimensions"] and not args.no_export:
-        _ = prune_stale_builds(output_root, [item.build_id for item in builds])
+        _ = prune_stale_builds(output_root, planned_ids)
 
     validate_calls: list[QueryCall] = []
     if not args.skip_validate:
@@ -2031,7 +2217,13 @@ def main() -> None:
             and build.build_id not in exported
         ):
             print(f"  exporting dimension tables for build {build.build_id}")
-            counts = export_dimensions(client, build, output_root, export_plan)
+            counts = export_dimensions(
+                client,
+                build,
+                output_root,
+                export_plan,
+                fingerprint=build_fingerprint(plan, build),
+            )
             exported.add(build.build_id)
             runner.records.append(
                 {

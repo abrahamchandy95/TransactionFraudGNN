@@ -1,0 +1,68 @@
+/*
+======================================================================
+resident_build_id — READ-ONLY. Which build the graph currently holds.
+======================================================================
+WHY THIS EXISTS
+
+The feature build is idempotent in its RESULT but not in its WORK: every
+build opens with reset_build, so re-running a completed pipeline
+destroys a known-good graph and recomputes it. Worse, it destroys it
+BEFORE producing the replacement, so an interruption leaves NEITHER --
+which is how a run that only needed Stage 2 ended up with b_test's
+edges deleted and Stage 2 unable to start.
+
+pipeline.reusable_builds fixes that by skipping builds whose dimension
+exports are already on disk under the current fingerprint. For every
+build but the last that is sufficient: assemble reads the tables and
+nothing needs the build's graph state again. THE LAST BUILD IS
+DIFFERENT -- Stage 2 exports its edges out of the GRAPH -- so skipping
+it is only safe if the graph is still holding it. This query is what
+answers that, and it has to be asked of the DATA rather than of a
+record, because the situation that invalidates the record (a crash
+mid-build) is exactly the one where no record was written.
+
+======================================================================
+WHY IT READS ONE EDGE AND NOT A GROUP-BY
+======================================================================
+reset_build deletes every Has_Interaction_With_Merchant edge and
+build_interaction_edges re-stamps them, so AT MOST ONE build_id is
+present in a healthy graph. A MaxAccum over a bounded sample is
+therefore the whole answer, and it costs a partial scan rather than a
+full aggregation over ~1.4M edges.
+
+`distinct_build_ids` is the honesty check on that claim: more than one
+means a reset did not complete, and the caller must NOT reuse anything
+-- the mixture is the cross-build contamination reset_build exists to
+prevent. It is capped by the same sample, so it detects a mixture
+without pricing an exact count.
+
+Empty output (no edges at all) is the normal post-reset state and the
+caller reads it as "nothing resident", which forces a rebuild. That is
+the safe direction.
+======================================================================
+*/
+
+USE GRAPH TF_GNN
+
+CREATE OR REPLACE QUERY resident_build_id(
+    INT sample_edges = 200000
+) FOR GRAPH TF_GNN SYNTAX V2 {
+
+  MaxAccum<STRING> @@seen_build;
+  SetAccum<STRING> @@distinct_builds;
+  SumAccum<INT>    @@edges_examined;
+
+  /* Bounded by getvid rather than by a LIMIT clause: the point is a cheap
+     probe, and cards are dense from 0 so a low vid window finds edges
+     immediately on any non-empty graph. */
+  cards = SELECT c FROM Card:c WHERE getvid(c) < sample_edges;
+
+  probe = SELECT c FROM cards:c -(Has_Interaction_With_Merchant:e)- Merchant:m
+          ACCUM @@seen_build += e.build_id,
+                @@distinct_builds += e.build_id,
+                @@edges_examined += 1;
+
+  PRINT @@seen_build      AS resident_build_id,
+        @@distinct_builds AS distinct_build_ids,
+        @@edges_examined  AS edges_examined;
+}
