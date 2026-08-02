@@ -265,6 +265,23 @@ class XGBoostTrainer:
         )
         self._booster = booster
         self._best_iteration = int(cast(SupportsInt, booster.best_iteration))
+
+        # TOP FEATURES BY TOTAL GAIN. Added 2026-08-03 because nothing in this
+        # repo reported them, and the first time an arm moved by a suspicious
+        # amount -- raw_plus_temporal at +0.3115 against +0.0098 for the whole
+        # 37-column graph family -- there was no way to ask WHICH feature did
+        # it. A large lift from a velocity count is a credible fraud result; a
+        # large lift from a tenure or first-seen quantity is a CALENDAR PROXY
+        # on a temporally split dataset, and systemprompt already disqualified
+        # first_seen_unix_time as a node feature for exactly that. Those two
+        # look identical in an AUCPR table and completely different here.
+        gains = cast("dict[str, float]", booster.get_score(importance_type="gain"))
+        if gains:
+            total = sum(gains.values()) or 1.0
+            ranked = sorted(gains.items(), key=lambda kv: kv[1], reverse=True)
+            print("  top features by gain:")
+            for name, gain in ranked[:8]:
+                print(f"    {name:<40s} {gain / total:6.1%}")
         if self._best_iteration + 1 >= self._num_boost_round:
             print(
                 f"  ! early stopping never fired: best_iteration="
