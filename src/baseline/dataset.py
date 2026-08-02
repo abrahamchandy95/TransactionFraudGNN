@@ -69,6 +69,12 @@ DATASOURCE_ADAPTER = TypeAdapter(DataSource)
 # An uninitialised MinAccum<FLOAT> holds ~3.4e38.
 _ACCUMULATOR_DEFAULT = 1.0e30
 
+# Above this share of rows with no Stage 2 embedding, the tables are assumed to
+# describe a different matrix rather than an unusually inductive one. See
+# _attach_embeddings for why it is loose: the honest value is 0.0% and the
+# failure value is near 1.0, with nothing meaningful in between.
+_EMBEDDING_NULL_LIMIT = 0.60
+
 
 def _resolve(path_value: str) -> Path:
     path = Path(path_value)
@@ -224,6 +230,30 @@ def _attach_embeddings(frame: pd.DataFrame, matrix_root: Path) -> pd.DataFrame:
             f"({null_share:.1%} of rows have no embedding -- an entity the "
             "snapshot never saw, which is the inductive case and stays NaN)"
         )
+        # A GATE, not a note (2026-08-02). This number was computed and
+        # printed and nothing acted on it, which made it useless in the one
+        # case it exists for: embeddings that do not correspond to this
+        # matrix. The join is on (key, build_id), so a mismatched set does not
+        # error -- it MISSES, and a near-total miss reads as "the inductive
+        # case" in the line above while the arm trains on a column of NaN and
+        # reports a number.
+        #
+        # The threshold is deliberately loose. A genuine inductive share is
+        # entities the snapshot never saw; a wrong-embeddings share is close
+        # to everything. There is a wide gap between those and no reason to
+        # tune inside it -- the observed value on a correct run is 0.0%.
+        if null_share > _EMBEDDING_NULL_LIMIT:
+            raise ValueError(
+                f"{null_share:.1%} of rows got no Stage 2 embedding, above "
+                f"the {_EMBEDDING_NULL_LIMIT:.0%} limit. The join is on "
+                "(card_number, build_id) and (merchant_id, build_id), so this "
+                "means the embedding tables do not describe this matrix's "
+                "builds -- most likely Stage 2 ran against a different "
+                "feature build, or only some builds were exported. Re-run "
+                "`python -m tfgnn.stage2.run`, which now clears the "
+                "directory, or delete artifacts/stage2/embeddings to drop "
+                "the arm entirely."
+            )
     return frame
 
 

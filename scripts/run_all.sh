@@ -248,8 +248,15 @@ step "STAGE 2  fourth arm + THE GNN LIFT"
 # identical rows -- which is also why all four are retrained rather than
 # reloaded. This shipped as the single-variant form, so a full `make` run
 # produced the embedding arm and never the number that justifies it.
+# NOT `|| echo` (changed 2026-08-02). It used to swallow a non-zero exit and
+# carry on to the report, so a FAILED fourth arm produced a three-arm chart
+# that reads exactly like "the GNN added nothing" -- the most expensive
+# possible way to be wrong about this project's headline number. The absent-
+# tables case it was guarding is already handled inside the trainer, which
+# skips the arm with a NOTE and exits 0; anything that reaches this line as a
+# failure is a real one and must stop the run.
 "${PYTHON}" -m baseline.train_xgboost --variant all || \
-  echo "  NOTE the embedding arm needs the Stage 2 run to have produced tables"
+  fail "Stage 2 fourth arm (baseline.train_xgboost --variant all)"
 
 # The full picture: all four arms, every lift with its interval, and the R-GCN
 # loss curve. Re-run any time with `make report` -- it only reads artifacts.

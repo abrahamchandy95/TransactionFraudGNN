@@ -148,8 +148,36 @@ def normalize_within_build(table: EmbeddingTable) -> EmbeddingTable:
 
 
 def write_tables(tables: list[EmbeddingTable], directory: Path) -> Path:
-    """One parquet per (node_type, build_id), mirroring the dimension exports."""
+    """One parquet per (node_type, build_id), mirroring the dimension exports.
+
+    THE DIRECTORY IS CLEARED FIRST, AND THAT IS A CORRECTNESS FIX, NOT TIDYING
+    (2026-08-02). It used to ``mkdir(exist_ok=True)`` and write over whatever
+    was there. The reader globs ``{node_type}__*.parquet`` and concatenates
+    everything it finds (baseline/dataset.py), so files from an EARLIER run
+    survived and were joined as if this run had produced them.
+
+    The join is on ``(key, build_id)``, which defends the easy case: a stale
+    file for a build_id this plan no longer has simply misses the join and
+    comes back NaN. What it CANNOT defend is a stale file carrying the SAME
+    build_id -- b_train_f3 from before a query rewrite, say. That joins
+    cleanly and silently attaches embeddings trained on a graph that no longer
+    exists. ``build_id`` is a NAME, not a fingerprint; Stage 1 has
+    ``build_fingerprint`` for exactly this class of problem and the embeddings
+    had no equivalent.
+
+    Clearing makes the directory the product of exactly one Stage 2 run, which
+    is the invariant the reader was already assuming.
+    """
     directory.mkdir(parents=True, exist_ok=True)
+    stale = sorted(directory.glob("*__*.parquet"))
+    for path in stale:
+        path.unlink()
+    if stale:
+        print(
+            f"  cleared {len(stale)} embedding table(s) from a previous run; "
+            "the reader concatenates every parquet it finds, so a leftover "
+            "with a matching build_id would have joined silently"
+        )
     for table in tables:
         prefix = (
             CARD_EMBED_PREFIX if table.node_type == "Card" else MERCHANT_EMBED_PREFIX

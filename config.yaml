@@ -106,7 +106,7 @@ split:
 features:
   amount: true
   is_online: true
-  time_components: [year, month, day, hour, dayofweek]
+  time_components: [month, day, hour, dayofweek]
   onehot: [use_chip, error]
   target_encode:
     columns: [mer_cat, merchant_id]
