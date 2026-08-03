@@ -1522,6 +1522,12 @@ def _write_fake_temporal(export_root: Path) -> None:
     frame["row_card_txn_count_24h"] = np.where(first, 0, 5)
     frame["row_card_amount_24h"] = np.where(first, 0.0, 42.5)
     frame["row_card_tenure_seconds"] = np.where(first, 0.0, 86400.0)
+    # gap_ratio shares the -1 sentinel; amount_z is guarded by the gap, so its
+    # value on a first row is irrelevant but must be present; pair_txn_count is
+    # a genuine 0 on a first visit.
+    frame["row_card_gap_ratio"] = np.where(first, -1.0, 1.4)
+    frame["row_amount_z"] = np.where(first, -1.0, 0.8)
+    frame["row_pair_txn_count"] = np.where(first, 0, 3)
 
     target = export_root / "temporal"
     target.mkdir(parents=True, exist_ok=True)

@@ -48,7 +48,7 @@ import pandas as pd
 import torch
 
 from common.config import project_root
-from tfgnn.features_meta import TEMPORAL_FEATURES
+from tfgnn.features_meta import GRAPH_FEATURES, TEMPORAL_FEATURES
 from tfgnn.stage4.model import NodeSpace
 from tfgnn.stage4.train import StreamBatch
 
@@ -59,7 +59,25 @@ from tfgnn.stage4.train import StreamBatch
 #: duplicate that and drag a build cutoff into a stream that has none.
 FACT_MESSAGE_COLUMNS = ["amount", "is_online"]
 
-MESSAGE_COLUMNS = FACT_MESSAGE_COLUMNS + list(TEMPORAL_FEATURES)
+#: WIDENED 2026-08-03, and the previous version was an UNFAIR COMPARISON I ran
+#: and then reported. The TGN saw 11 columns (amount, is_online + 9 temporal)
+#: while raw_plus_temporal saw 57, and I published the 0.13 AUC-PR gap as
+#: though the architectures were being compared. They were not.
+#:
+#: The exclusion was reasoned -- aggregates and graph features are per-entity
+#: and build-scoped, and TGN's memory is supposed to LEARN per-entity state, so
+#: feeding it a precomputed summary duplicates that. That argument holds for the
+#: aggregates. It does NOT hold for the graph block: PageRank,
+#: cre_distinct_pii_count (28.1% of the graph arm's gain) and
+#: pair_home_distance_km cannot be derived from an event stream by any amount of
+#: memory. Withholding them and then reporting the model as losing was the
+#: error.
+#:
+#: Streaming is unaffected: these are per-ROW after the star-schema join, so the
+#: footprint stays O(batch). Only the width changes.
+MESSAGE_COLUMNS = (
+    FACT_MESSAGE_COLUMNS + list(GRAPH_FEATURES) + list(TEMPORAL_FEATURES)
+)
 
 
 @dataclass(frozen=True)

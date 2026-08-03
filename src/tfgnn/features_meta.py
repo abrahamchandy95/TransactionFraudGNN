@@ -438,7 +438,15 @@ SENTINEL_AT_MINUS_ONE = (
     # make "no history" indistinguishable from "not computed", which is the
     # distinction wcc_bipartite's cc_degree header draws for exactly this
     # reason. Listed as literals because TEMPORAL_FEATURES is defined below.
-    + ["row_card_gap_seconds", "row_pair_gap_seconds"]
+    + [
+        "row_card_gap_seconds",
+        "row_pair_gap_seconds",
+        # gap_ratio needs a MEAN of prior gaps, so it is undefined until two
+        # priors exist. row_amount_z is NOT here: a z-score of -1.0 is a
+        # legitimate value, so it cannot be tested against the sentinel --
+        # it is guarded in SENTINEL_GROUPS instead, exactly as amounts are.
+        "row_card_gap_ratio",
+    ]
 )
 
 # ======================================================================
@@ -462,6 +470,11 @@ TEMPORAL_FEATURES = [
     "row_card_txn_count_24h",
     "row_card_amount_24h",
     "row_card_tenure_seconds",
+    # Added 2026-08-03, all from the SAME scan -- no new traversal. Aimed at
+    # the mechanism that actually worked (+0.3115) rather than at another GNN.
+    "row_card_gap_ratio",
+    "row_amount_z",
+    "row_pair_txn_count",
 ]
 
 # (guard, dependents). An amount of -1.0 is legal for a refund, so amounts
@@ -469,6 +482,11 @@ TEMPORAL_FEATURES = [
 # in the same ``IF count > 0`` branch as the guard count, so a guard still
 # at -1 means the whole block was never computed.
 SENTINEL_GROUPS: list[tuple[str, list[str]]] = [
+    # STAGE 3. A z-score of -1.0 is legal, so row_amount_z cannot be tested
+    # directly. row_card_gap_seconds is -1 exactly when there is no prior
+    # transaction, which is also exactly when no mean or variance exists, so
+    # it is the correct guard.
+    ("row_card_gap_seconds", ["row_amount_z"]),
     (
         f"{CARD_PREFIX}txn_count",
         _pref(

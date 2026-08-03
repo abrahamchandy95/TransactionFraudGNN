@@ -175,7 +175,16 @@ class GraphAttentionEmbedding(nn.Module):
         # t is PER EDGE, not per node: edge_index[0] indexes edges, so a
         # per-node t mismatches the moment a batch has more nodes than edges
         # -- which the very first batch does, with zero neighbours.
-        rel = (last_update[edge_index[0]] - t).to(memory.dtype).unsqueeze(-1)
+        # LOG1P OF A CLAMPED DELTA, not the raw difference. event_seq is a
+        # dense rank reaching ~2.7e7, so `last_update - t` fed a linear layer
+        # inputs of that magnitude and the 2026-08-03 attention run diverged:
+        # loss 45.99 -> 4.07 -> 115.93, ROC-AUC exactly 0.5000, test lift 1.1x
+        # against memory-only's 0.3964. Identical bug class to the unscaled
+        # message vector fixed the same day, in the one place I did not look.
+        # log1p bounds it to ~17; clamp guards the negative deltas that appear
+        # when a neighbour edge is newer than the seed time.
+        delta = (last_update[edge_index[0]] - t).to(memory.dtype).clamp(min=0)
+        rel = torch.log1p(delta).unsqueeze(-1)
         return self.conv(memory, edge_index, self.time_encoder(rel))
 
 
@@ -227,7 +236,7 @@ class TemporalFraudModel(nn.Module):
         memory_dim: int = 100,
         time_dim: int = 100,
         neighbours: int = 10,
-        attention: bool = True,
+        attention: bool = False,
     ) -> None:
         super().__init__()
         self.space = space

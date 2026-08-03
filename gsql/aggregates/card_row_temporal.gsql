@@ -118,7 +118,10 @@ CREATE OR REPLACE QUERY card_row_temporal(
                 INT    row_card_txn_count_1h,
                 INT    row_card_txn_count_24h,
                 DOUBLE row_card_amount_24h,
-                DOUBLE row_card_tenure_seconds> TemporalRow;
+                DOUBLE row_card_tenure_seconds,
+                DOUBLE row_card_gap_ratio,
+                DOUBLE row_amount_z,
+                INT    row_pair_txn_count> TemporalRow;
 
   HeapAccum<TxnPoint>(heap_capacity, ut ASC) @heap;
   ListAccum<TxnPoint>                        @sorted;
@@ -128,6 +131,10 @@ CREATE OR REPLACE QUERY card_row_temporal(
      defaults to 0 and a real unix_time is never 0, so get() == 0 means
      "not seen yet" -- no containsKey needed. */
   MapAccum<STRING, MaxAccum<UINT>> @last_seen;
+  /* Prior visits to each merchant, incremented AFTER the emit like @last_seen.
+     Gives row_pair_txn_count: depth of the relationship, where
+     row_pair_gap_seconds gives its recency. */
+  MapAccum<STRING, SumAccum<INT>>  @pair_count;
   SumAccum<INT>                    @txn_total;
 
   ListAccum<TemporalRow> @@rows;
@@ -164,6 +171,18 @@ CREATE OR REPLACE QUERY card_row_temporal(
         DOUBLE gap = -1,
         DOUBLE pgap = -1,
         UINT seen_at = 0,
+        /* Running moments over PRIOR rows only, advanced after each emit.
+           gap_sum/gap_n give the mean prior gap; amt_sum/amt_sq give the mean
+           and variance of prior amounts. All three new features are functions
+           of these, so they cost no extra traversal. */
+        DOUBLE gap_sum = 0,
+        DOUBLE gap_n = 0,
+        DOUBLE amt_sum = 0,
+        DOUBLE amt_sq = 0,
+        DOUBLE ratio = -1,
+        DOUBLE zscore = -1,
+        DOUBLE mean_amt = 0,
+        DOUBLE var_amt = 0,
 
         IF n > 0 THEN
             @@cards_with_history += 1,
@@ -194,6 +213,28 @@ CREATE OR REPLACE QUERY card_row_temporal(
                     pgap = c.@sorted.get(hi).ut - seen_at
                 END,
 
+                /* NORMALISED velocity. A card that transacts hourly and one
+                   that transacts monthly are not comparable on raw gap; they
+                   are on gap over its own mean. -1 until a mean exists, which
+                   needs two prior rows. */
+                ratio = -1,
+                IF gap_n > 0 AND gap > 0 THEN
+                    ratio = gap / (gap_sum / gap_n)
+                END,
+
+                /* "Unusually large FOR THIS CARD". amount is absolute today,
+                   which cannot express that. Population variance over priors;
+                   needs two priors for a non-zero denominator. */
+                zscore = -1,
+                IF gap_n > 1 THEN
+                    mean_amt = amt_sum / (gap_n + 1),
+                    var_amt = amt_sq / (gap_n + 1) - mean_amt * mean_amt,
+                    IF var_amt > 0 THEN
+                        zscore = (c.@sorted.get(hi).amt - mean_amt)
+                                 / sqrt(var_amt)
+                    END
+                END,
+
                 @@rows += TemporalRow(
                     c.@sorted.get(hi).tid,
                     c.@sorted.get(hi).eseq,
@@ -202,7 +243,10 @@ CREATE OR REPLACE QUERY card_row_temporal(
                     hi - lo1,
                     hi - lo24,
                     amt24,
-                    c.@sorted.get(hi).ut - c.@sorted.get(0).ut
+                    c.@sorted.get(hi).ut - c.@sorted.get(0).ut,
+                    ratio,
+                    zscore,
+                    c.@pair_count.get(c.@sorted.get(hi).mid)
                 ),
                 @@rows_emitted += 1,
 
@@ -210,11 +254,16 @@ CREATE OR REPLACE QUERY card_row_temporal(
                    happen AFTER the emit, which is what keeps the window
                    strictly earlier than the row it describes. */
                 c.@last_seen += (c.@sorted.get(hi).mid -> c.@sorted.get(hi).ut),
-                amt24 = amt24 + c.@sorted.get(hi).amt
+                c.@pair_count += (c.@sorted.get(hi).mid -> 1),
+                amt24 = amt24 + c.@sorted.get(hi).amt,
+                IF gap > 0 THEN gap_sum = gap_sum + gap, gap_n = gap_n + 1 END,
+                amt_sum = amt_sum + c.@sorted.get(hi).amt,
+                amt_sq = amt_sq + c.@sorted.get(hi).amt * c.@sorted.get(hi).amt
             END
         END,
 
-        c.@heap.clear(), c.@sorted.clear(), c.@last_seen.clear();
+        c.@heap.clear(), c.@sorted.clear(),
+        c.@last_seen.clear(), c.@pair_count.clear();
 
   PRINT @@rows AS temporal_rows;
 

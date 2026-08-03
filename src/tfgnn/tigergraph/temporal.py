@@ -61,6 +61,9 @@ FEATURE_COLUMNS = (
     "row_card_txn_count_24h",
     "row_card_amount_24h",
     "row_card_tenure_seconds",
+    "row_card_gap_ratio",
+    "row_amount_z",
+    "row_pair_txn_count",
 )
 
 #: One 1-hop expansion plus a per-card sort, per batch. Detached, so this is
