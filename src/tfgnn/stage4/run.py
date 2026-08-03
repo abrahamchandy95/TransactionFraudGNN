@@ -53,7 +53,14 @@ def _device(requested: str) -> torch.device:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 4: temporal GNN (TGN)")
-    _ = parser.add_argument("--epochs", type=int, default=3)
+    # 50 with early stopping, not a fixed 3. The old 3 was inherited from Stage
+    # 2's default and was arbitrary; every XGBoost arm in this project stops on
+    # val with early_stopping_rounds: 50, and the TGN is held to the same rule.
+    _ = parser.add_argument("--epochs", type=int, default=50)
+    _ = parser.add_argument(
+        "--patience", type=int, default=5,
+        help="epochs without a val AUC-PR gain before stopping",
+    )
     _ = parser.add_argument("--batch-size", type=int, default=4096)
     _ = parser.add_argument("--memory-dim", type=int, default=100)
     _ = parser.add_argument("--time-dim", type=int, default=100)
@@ -86,6 +93,7 @@ def main() -> None:
         device,
         epochs=int(args.epochs),
         learning_rate=float(args.lr),
+        patience=int(args.patience),
     )
 
     test_aucpr, test_roc, labels, scores = evaluate(model, stream.test, device)
@@ -123,7 +131,9 @@ def main() -> None:
             "at-arrival situation. An XGBoost arm scores a frozen model; the "
             "two answer different questions."
         ),
-        "epochs": int(args.epochs),
+        "epochs_max": int(args.epochs),
+        "epochs_run": len(history),
+        "patience": int(args.patience),
         "memory_dim": int(args.memory_dim),
         "time_dim": int(args.time_dim),
         "raw_dim": stream.raw_dim,

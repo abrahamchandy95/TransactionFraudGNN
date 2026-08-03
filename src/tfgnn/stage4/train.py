@@ -203,21 +203,53 @@ def evaluate(
     return aucpr, roc_auc, labels, scores
 
 
+def rebuild_memory(
+    model: TemporalFraudModel,
+    batches: list[StreamBatch],
+    device: torch.device,
+) -> None:
+    """Replay a stream through memory with no gradient and no scoring.
+
+    NEEDED AFTER EARLY STOPPING, and this is the TGN-specific trap. Restoring
+    the best WEIGHTS is not enough: memory is state, and the memory sitting in
+    the model was built by the LAST epoch's weights, not the best ones. The 4b
+    embedding export reads that memory directly, so without this replay it
+    would export vectors produced by weights that were thrown away -- which
+    trains, scores and exports without any error.
+    """
+    model.eval()
+    model.reset()
+    with torch.no_grad():
+        for batch in batches:
+            item = batch.to(device)
+            _ = model.step(item.card, item.merchant, item.event_time, item.raw)
+
+
 def fit(
     model: TemporalFraudModel,
     train_batches: list[StreamBatch],
     val_batches: list[StreamBatch],
     device: torch.device,
-    epochs: int = 3,
+    epochs: int = 50,
     learning_rate: float = 1e-3,
+    patience: int = 5,
+    min_delta: float = 1e-4,
 ) -> list[EpochReport]:
-    """Train, reporting AUC-PR and ROC-AUC on val after every epoch.
+    """Train until val AUC-PR stops improving, then restore the best weights.
 
-    Memory is reset at the START of each epoch by train_epoch, then val is
-    scored on the state that epoch's training pass produced. So val genuinely
-    follows train in stream order, which is what forward chaining means here --
-    the same discipline the Stage 1 builds enforce with cutoffs, expressed as
-    ordering instead.
+    EARLY STOPPING ON val AUC-PR, not on loss. Loss falls monotonically here
+    whether or not anything transferable is being learned -- Stage 2's header
+    makes the same point -- and at 0.13% prevalence a falling BCE is entirely
+    compatible with a model that ranks nothing. AUC-PR is the quantity the
+    project reports, so it is the quantity to stop on.
+
+    `patience` epochs without an improvement of at least `min_delta` ends the
+    run. The best state_dict is kept and restored, then MEMORY IS REPLAYED
+    under those weights -- see rebuild_memory for why that second step is not
+    optional.
+
+    With no val stream there is nothing to stop on, so it runs the full
+    `epochs` and says so rather than silently stopping on training loss.
     """
     labels = torch.cat([b.label for b in train_batches])
     weight = positive_weight(labels)
@@ -225,22 +257,64 @@ def fit(
         f"  pos_weight {weight:,.1f} "
         f"({int(labels.sum()):,} positives in {labels.numel():,} train events)"
     )
+    if not val_batches:
+        print(
+            "  no val stream: early stopping is DISABLED and all "
+            f"{epochs} epochs will run"
+        )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     history: list[EpochReport] = []
 
+    best_score = -float("inf")
+    best_epoch = -1
+    best_state: dict[str, torch.Tensor] | None = None
+    stale = 0
+
     for epoch in range(epochs):
-        print(f"\n  epoch {epoch + 1}/{epochs}")
         report = train_epoch(model, train_batches, optimizer, weight, device)
         if val_batches:
             aucpr, roc_auc, _, _ = evaluate(model, val_batches, device)
             report.val_aucpr = aucpr
             report.val_roc_auc = roc_auc
-        print(
-            f"  epoch {epoch + 1}  loss {report.loss:.4f}  "
-            f"val AUC-PR {report.val_aucpr:.4f}  "
-            f"val ROC-AUC {report.val_roc_auc:.4f}"
-        )
         history.append(report)
+
+        marker = ""
+        if val_batches and report.val_aucpr > best_score + min_delta:
+            best_score = report.val_aucpr
+            best_epoch = epoch
+            best_state = {
+                k: v.detach().clone() for k, v in model.state_dict().items()
+            }
+            stale = 0
+            marker = "  <- best"
+        elif val_batches:
+            stale += 1
+
+        print(
+            f"  epoch {epoch + 1:>3d}/{epochs}  loss {report.loss:.4f}  "
+            f"val AUC-PR {report.val_aucpr:.4f}  "
+            f"val ROC-AUC {report.val_roc_auc:.4f}{marker}"
+        )
+
+        if val_batches and stale >= patience:
+            print(
+                f"  early stop: {patience} epochs without a val AUC-PR gain "
+                f"above {min_delta:g}. Best was epoch {best_epoch + 1} at "
+                f"{best_score:.4f}."
+            )
+            break
+    else:
+        if val_batches and best_epoch == epochs - 1:
+            print(
+                "  ! val AUC-PR was still improving at the last epoch; raise "
+                "--epochs"
+            )
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"  restored epoch {best_epoch + 1} (val AUC-PR {best_score:.4f})")
+        # Weights changed, so the memory they produced is stale. Replay.
+        rebuild_memory(model, train_batches, device)
 
     return history
