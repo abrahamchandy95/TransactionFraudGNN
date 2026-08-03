@@ -267,6 +267,36 @@ def rebuild_memory(
             _ = model.step(item.card, item.merchant, item.event_time, item.raw)
 
 
+def plan_snapshots(
+    batches: list[StreamBatch],
+    cutoffs: list[tuple[str, int, int | None]],
+) -> list[tuple[str, int, int | None, int | None]]:
+    """Resolve where each build's read-out will fire, WITHOUT training.
+
+    ADDED BECAUSE THE CHECK USED TO RUN AFTER `fit`. A 2026-08-04 link run spent
+    22 epochs -- about two and a half hours -- and then aborted in the export
+    pass on an ordering violation that is a pure function of the batch boundaries
+    and the manifest. Nothing about it needed a trained model. Called from run.py
+    before the model is built, it fails in seconds instead.
+
+    Returns (build_id, cutoff, serves_from, firing_boundary), where the boundary
+    is the event_seq that memory will stand strictly below when the read-out is
+    taken, or None if the cutoff sits past the end of the replayed stream (that
+    build gets the final state, which is safe -- the replay covers train and val
+    only).
+    """
+    bounds = [(int(b.event_time[0]), int(b.event_time[-1])) for b in batches]
+    resolved: list[tuple[str, int, int | None, int | None]] = []
+    for build_id, cutoff, serves_from in sorted(cutoffs, key=lambda i: i[1]):
+        boundary: int | None = None
+        for first, last in bounds:
+            if cutoff <= last:
+                boundary = first
+                break
+        resolved.append((build_id, cutoff, serves_from, boundary))
+    return resolved
+
+
 @torch.no_grad()
 def replay_with_snapshots(
     model: TemporalFraudModel,
@@ -331,20 +361,45 @@ def replay_with_snapshots(
     all_labels: list[np.ndarray] = []
 
     for position, batch in enumerate(batches):
-        now = int(batch.event_time[0])
-        while pending and pending[0][1] <= now:
+        first = int(batch.event_time[0])
+        last = int(batch.event_time[-1])
+        # FIRE BEFORE PROCESSING ANY BATCH THAT REACHES THE CUTOFF, not on the
+        # first batch that opens past it. The difference is the whole gate.
+        #
+        # Opening-based firing overshoots whenever a cutoff falls mid-batch, and
+        # for these builds cutoff == serves_from exactly, so ANY overshoot trips
+        # the check: a 2026-08-04 link run aborted on b_train_f2 at cutoff
+        # 9,797,235 having fired at 9,797,434 -- 199 event_seq units, which is
+        # ordinary batch granularity, not a stream gap. event_seq is a rank over
+        # all 27.4M loaded transactions while the matrix holds 22.5M, so a
+        # 4,096-row batch spans roughly 4,990 event_seq units and a cutoff lands
+        # mid-batch almost every time. "Lower --batch-size" was bad advice: it
+        # shrinks the overshoot and never removes it, at 10x the runtime.
+        #
+        # Firing before the containing batch is EXACT, not merely smaller.
+        # Memory then holds only events at or below the previous batch's last
+        # event, and the previous batch did not reach the cutoff, so every event
+        # in memory is strictly below it. Same one-batch conservatism as before,
+        # zero overshoot, no cost.
+        while pending and pending[0][1] <= last:
             build_id, cutoff, serves_from = pending.pop(0)
-            if serves_from is not None and now > serves_from:
+            if serves_from is not None and first > serves_from:
+                # Now a genuine tripwire rather than a near-certainty: reaching
+                # this means memory crossed the first row the build describes,
+                # which the firing rule above should make impossible.
                 raise RuntimeError(
-                    f"build {build_id}: the memory snapshot fired at event_seq "
-                    f"{now:,} but the build serves rows from {serves_from:,}. "
-                    f"Its cutoff is {cutoff:,}, so a stream gap wider than one "
-                    "batch pushed the read-out past the first row it describes "
-                    "-- those rows would get embeddings encoding their own "
-                    "future. Lower --batch-size, or snapshot mid-batch."
+                    f"build {build_id}: memory reached event_seq {first:,} "
+                    f"before the read-out, but the build serves rows from "
+                    f"{serves_from:,} (cutoff {cutoff:,}). Those rows would get "
+                    "embeddings encoding their own future. The firing rule "
+                    "should prevent this, so treat it as a bug in the snapshot "
+                    "ordering rather than something to tune around."
                 )
             take(build_id)
-            print(f"  snapshot {build_id} at cutoff {cutoff:,} (fired {now:,})")
+            print(
+                f"  snapshot {build_id} at cutoff {cutoff:,} "
+                f"(memory as of < {first:,})"
+            )
 
         item = batch.to(device)
         assert_ordered(item.event_time)
@@ -459,10 +514,17 @@ def fit(
         elif val_batches:
             stale += 1
 
+        # LABELLED BY OBJECTIVE. Under `link` these are LINK-prediction scores on
+        # a BALANCED target -- base rate 0.5, so chance is AUC-PR 0.5 and ROC-AUC
+        # 0.5 -- while under `fraud` they are fraud scores at a 0.129% base rate
+        # where chance is AUC-PR 0.00129. A bare "val AUC-PR 0.62" from a link run
+        # reads as a huge improvement on a fraud run's 0.38 and is in fact barely
+        # above chance on an easier task. The numbers must carry their task.
+        task = "link" if model.objective == "link" else "fraud"
         print(
             f"  epoch {epoch + 1:>3d}/{epochs}  loss {report.loss:.4f}  "
-            f"val AUC-PR {report.val_aucpr:.4f}  "
-            f"val ROC-AUC {report.val_roc_auc:.4f}  "
+            f"val {task} AUC-PR {report.val_aucpr:.4f}  "
+            f"ROC-AUC {report.val_roc_auc:.4f}  "
             f"{report.median_step_ms:.1f} ms/step  "
             f"{report.wall_seconds / 60:.1f} min{marker}"
         )

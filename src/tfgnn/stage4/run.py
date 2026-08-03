@@ -64,7 +64,7 @@ from common.config import project_root
 from tfgnn.stage4 import cugraph_sampler
 from tfgnn.stage4.model import TemporalFraudModel
 from tfgnn.stage4.stream import load_stream
-from tfgnn.stage4.train import evaluate, fit, replay_with_snapshots
+from tfgnn.stage4.train import evaluate, fit, plan_snapshots, replay_with_snapshots
 
 # Imported, not redeclared. baseline.dataset reads these to recognise the TGN
 # embedding family, and it cannot import this module (torch). One definition.
@@ -189,10 +189,29 @@ def main() -> None:
 
     stream = load_stream(batch_size=int(args.batch_size), limit=args.limit)
     cutoffs = _build_cutoffs(stream.matrix_dir)
-    print(
-        "  build snapshots: "
-        + ", ".join(f"{b}@{c:,}" for b, c, _ in sorted(cutoffs, key=lambda i: i[1]))
-    )
+    # RESOLVED AND CHECKED HERE, before a model exists. This is a pure function
+    # of the batch boundaries and the manifest, and it used to be checked only
+    # inside the export pass -- which meant a violation surfaced after a full
+    # training run rather than in the first few seconds.
+    print("  build snapshots (memory stands strictly below the boundary):")
+    for build_id, cutoff, serves_from, boundary in plan_snapshots(
+        stream.train + stream.val, cutoffs
+    ):
+        if boundary is None:
+            print(
+                f"    {build_id:<14s} cutoff {cutoff:>12,}  -> final state "
+                "(cutoff past the end of train+val)"
+            )
+            continue
+        margin = "" if serves_from is None else f"  margin {serves_from - boundary:>8,}"
+        print(f"    {build_id:<14s} cutoff {cutoff:>12,}  -> < {boundary:,}{margin}")
+        if serves_from is not None and boundary > serves_from:
+            raise RuntimeError(
+                f"build {build_id}: the read-out would fire with memory at "
+                f"event_seq {boundary:,}, past the {serves_from:,} where its rows "
+                "start, so those rows would get embeddings encoding their own "
+                "future. Refusing to train for hours before failing on this."
+            )
 
     model = TemporalFraudModel(
         stream.space,
