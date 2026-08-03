@@ -419,9 +419,10 @@ CPU box   make ARGS=--lift-only
 |---|---|
 | `SUMMARY.md` | measured results, all stages, with the leak audit |
 | `systemprompt.md` | working state and hard-won facts; every reversal recorded |
-| `docs/DECISIONS_DRAFT.md` | the original four-stage specification |
+| **`docs/PLAN_VS_BUILT.md`** | **every design commitment vs what shipped, and why it moved** |
+| `docs/DECISIONS_DRAFT.md` | the original four-stage specification — **preserved unedited** |
+| `docs/ARCHITECTURE.md` | the original intended module layout — **preserved unedited** |
 | `docs/DECISIONS_LEAK_CONTROL.md` | D3a, D3c, D5, D6 — the leak rules |
-| `docs/ARCHITECTURE.md` | intended module layout |
 | `gsql/*/[query].gsql` | every query carries its own reasoning in the header |
 
 The GSQL headers are the primary documentation. They record what was tried, what

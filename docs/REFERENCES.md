@@ -64,4 +64,6 @@ We do not use, and are not coupled to, any AWS-specific service: CDK, SageMaker,
 - The **NVIDIA 2022 blog** is the methodology we mirror (GNN embeddings → XGBoost). The dataset differs, so the numbers are **not** comparable — see README §7; the **2024 blog** is its productized successor, kept for context.
 - The **AWS sample** contributes nothing but a Makefile-ergonomics precedent.
 
-The current system, the engineering choices and the measured results are in [`../README.md`](../README.md) and [`../SUMMARY.md`](../SUMMARY.md). [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`DECISIONS_DRAFT.md`](DECISIONS_DRAFT.md) are pre-build design records and are superseded on many specifics — read their status headers first.
+The current system, the engineering choices and the measured results are in [`../README.md`](../README.md) and [`../SUMMARY.md`](../SUMMARY.md).
+
+[`ARCHITECTURE.md`](ARCHITECTURE.md) and [`DECISIONS_DRAFT.md`](DECISIONS_DRAFT.md) are the **pre-build design records, preserved unedited**. They are superseded on many specifics and should not be read as descriptions of the code. [`PLAN_VS_BUILT.md`](PLAN_VS_BUILT.md) is the reconciliation: every design commitment in those two documents, classified against what was actually built, with the reason for each departure.

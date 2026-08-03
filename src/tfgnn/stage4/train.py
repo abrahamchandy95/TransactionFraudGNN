@@ -271,7 +271,7 @@ def rebuild_memory(
 def replay_with_snapshots(
     model: TemporalFraudModel,
     batches: list[StreamBatch],
-    cutoffs: list[tuple[str, int]],
+    cutoffs: list[tuple[str, int, int | None]],
     device: torch.device,
     score_from: int | None = None,
 ) -> tuple[dict[str, tuple[Tensor, Tensor]], float, float]:
@@ -296,10 +296,19 @@ def replay_with_snapshots(
     build ``b``'s vectors depend only on events below ``b``'s cutoff. That is the
     same forward-chaining rule the GSQL feature builds follow.
 
-    BATCH GRANULARITY IS THE ONE APPROXIMATION, and it errs safe: the snapshot
-    fires on the first batch whose opening event_seq is at or past the cutoff, so
-    memory may be missing up to one batch of events that sit just below it. It
-    can never contain an event above it.
+    BATCH GRANULARITY IS THE ONE APPROXIMATION, and it usually errs safe: the
+    snapshot fires on the first batch whose opening event_seq is at or past the
+    cutoff, so memory is typically missing up to one batch of events that sit
+    just below it rather than containing any above it.
+
+    "USUALLY" IS NOT "ALWAYS", WHICH IS WHY ``serves_from`` IS CHECKED. If the
+    stream has a gap wider than one batch just above a cutoff, the firing point
+    can land past the first row that build serves -- and then the build's vectors
+    encode events at or after the rows they are attached to, which is a leak that
+    joins cleanly and reports a better number. ``plan.py`` already guarantees
+    ``cutoff <= serves_from`` for the GSQL features; this asserts the same
+    property for the memory read-out, which is a different mechanism and needs
+    its own check.
 
     ``score_from`` scores the tail of the stream from that batch index onward, so
     the val split can be replayed and scored in the same pass rather than in a
@@ -324,9 +333,18 @@ def replay_with_snapshots(
     for position, batch in enumerate(batches):
         now = int(batch.event_time[0])
         while pending and pending[0][1] <= now:
-            build_id, cutoff = pending.pop(0)
+            build_id, cutoff, serves_from = pending.pop(0)
+            if serves_from is not None and now > serves_from:
+                raise RuntimeError(
+                    f"build {build_id}: the memory snapshot fired at event_seq "
+                    f"{now:,} but the build serves rows from {serves_from:,}. "
+                    f"Its cutoff is {cutoff:,}, so a stream gap wider than one "
+                    "batch pushed the read-out past the first row it describes "
+                    "-- those rows would get embeddings encoding their own "
+                    "future. Lower --batch-size, or snapshot mid-batch."
+                )
             take(build_id)
-            print(f"  snapshot {build_id} at cutoff {cutoff:,}")
+            print(f"  snapshot {build_id} at cutoff {cutoff:,} (fired {now:,})")
 
         item = batch.to(device)
         assert_ordered(item.event_time)
@@ -341,8 +359,11 @@ def replay_with_snapshots(
                 all_labels.append(item.label.detach().cpu().numpy())
 
     # A cutoff at or beyond the end of the replayed stream gets the final state.
+    # Safe by construction: the replay covers train and val only, so "the final
+    # state" contains no test event, and a build whose cutoff sits above that is
+    # getting strictly less information than its GSQL features had, never more.
     while pending:
-        build_id, cutoff = pending.pop(0)
+        build_id, cutoff, _ = pending.pop(0)
         take(build_id)
         print(f"  snapshot {build_id} at cutoff {cutoff:,} (end of stream)")
 

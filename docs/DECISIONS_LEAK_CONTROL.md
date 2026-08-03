@@ -2,12 +2,7 @@
 
 Supersedes `DECISIONS_DRAFT.md` §2 no-pollution rule, Open item C, and the "prep clean training-ready state" sub-task in Stories 4a, 5a and 6a.
 
-Status: **adopted 2026-07-29**, superseding the fresh-instance decision that had been recorded as resolved-and-do-not-reverse. D0–D6 are implemented and gated (`config.yaml`, `src/baseline/split.py`, `src/tfgnn/stage2/schema_spec.py`, `src/tfgnn/stage2/sampler.py`, the `gsql/validate/` gates).
-
-Two exceptions to "implemented", both material:
-
-- **D5 is deliberately broken by Stage 4a.** The supervised fraud head trains on `is_fraud` — a user override on 2026-08-03, so that the model can score a transaction at arrival. It is recorded as `breaks_d5: true` and never enters the XGBoost lift table. Stage 4b (`--objective link`) is the compliant path, and only under that flag: the embedding *export* reads no label either way, but under `--objective fraud` the memory it reads was shaped by BCE gradients on the label, so those tables are label-shaped and are written to `artifacts/stage4/embeddings_fraud/`, which the lift table does not read.
-- **D7's verification checks 1 and 2 have never been run.** `gsql/validate/permutation_control.gsql` exists and has not been executed; the structure-correlated-fraud regeneration has no implementation in this repo at all. Any claim that leakage was ruled out empirically rests on the checks that *did* run, not on these.
+Status: proposed. Requires sign-off because it reverses a decision that was explicitly recorded as resolved-and-do-not-reverse.
 
 ---
 

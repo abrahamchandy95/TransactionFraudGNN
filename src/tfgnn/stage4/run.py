@@ -82,8 +82,8 @@ def _device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
-def _build_cutoffs(matrix_dir: Path) -> list[tuple[str, int]]:
-    """(build_id, cutoff_event_seq) for every feature snapshot behind the matrix.
+def _build_cutoffs(matrix_dir: Path) -> list[tuple[str, int, int | None]]:
+    """(build_id, cutoff_event_seq, serves_from) for every snapshot behind the matrix.
 
     REQUIRED, not optional. The lift table joins embeddings on
     ``(key, build_id)``, so an export without build_id cannot be consumed at all
@@ -107,7 +107,7 @@ def _build_cutoffs(matrix_dir: Path) -> list[tuple[str, int]]:
             f"{manifest} has no `builds` list, so there is no cutoff to snapshot "
             "at. Re-assemble the matrix."
         )
-    out: list[tuple[str, int]] = []
+    out: list[tuple[str, int, int | None]] = []
     for entry in builds:
         build_id = entry.get("build_id")
         cutoff = entry.get("cutoff_event_seq")
@@ -116,7 +116,13 @@ def _build_cutoffs(matrix_dir: Path) -> list[tuple[str, int]]:
                 f"a build entry in {manifest} is missing build_id or "
                 f"cutoff_event_seq: {entry!r}"
             )
-        out.append((str(build_id), int(cutoff)))
+        # serves_from is the first event_seq this build's rows start at. Optional
+        # in the manifest (a whole-split build has none), and where it exists it
+        # is what `replay_with_snapshots` checks the firing point against.
+        serves = entry.get("serves_from")
+        out.append((
+            str(build_id), int(cutoff), None if serves is None else int(serves)
+        ))
     return out
 
 
@@ -140,6 +146,20 @@ def main() -> None:
     _ = parser.add_argument("--memory-dim", type=int, default=100)
     _ = parser.add_argument("--time-dim", type=int, default=100)
     _ = parser.add_argument("--lr", type=float, default=1e-3)
+    # SEEDED, and it was not until 2026-08-03. Stage 2 has taken a --seed since
+    # it was written; Stage 4 did not, which made its runs unrepeatable and any
+    # A/B between two configurations uninterpretable. It cost a real conclusion:
+    # the attention time-encoder fix was compared against a prior run at a
+    # different seed AND a different scoring regime, so the 0.3824 -> 0.3241 move
+    # could not be attributed to either change.
+    #
+    # This does NOT buy bitwise determinism. TGN's memory update is a scatter
+    # reduction, and scatter-add on CUDA is order-nondeterministic, so residual
+    # run-to-run variance survives the seed. It buys a controlled comparison:
+    # hold the seed, change one thing. To claim an effect, vary the seed and
+    # check the direction holds -- a single pair of runs cannot separate a 0.06
+    # AUC-PR change from noise.
+    _ = parser.add_argument("--seed", type=int, default=13)
     _ = parser.add_argument("--device", type=str, default="auto")
     _ = parser.add_argument(
         "--limit", type=int, default=None, help="first N events only, for a smoke"
@@ -156,8 +176,13 @@ def main() -> None:
     args = parser.parse_args()
     objective = str(args.objective)
 
+    seed = int(args.seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
     device = _device(str(args.device))
-    print(f"device: {device}")
+    print(f"device: {device}  seed: {seed}")
     # PRINTED, not assumed. This project believed cuGraph was in use while it
     # was PyG throughout; a run log should say which.
     print(cugraph_sampler.describe())
@@ -166,7 +191,7 @@ def main() -> None:
     cutoffs = _build_cutoffs(stream.matrix_dir)
     print(
         "  build snapshots: "
-        + ", ".join(f"{b}@{c:,}" for b, c in sorted(cutoffs, key=lambda i: i[1]))
+        + ", ".join(f"{b}@{c:,}" for b, c, _ in sorted(cutoffs, key=lambda i: i[1]))
     )
 
     model = TemporalFraudModel(
@@ -274,9 +299,16 @@ def main() -> None:
             "different questions."
         ),
         "embeddings_dir": str(embed_dir.relative_to(project_root())),
+        "seed": seed,
+        "seed_note": (
+            "TGN's memory update is a scatter reduction and scatter-add on CUDA "
+            "is order-nondeterministic, so the seed gives a controlled "
+            "comparison, not bitwise reproducibility. Vary it before claiming "
+            "an effect."
+        ),
         "build_snapshots": [
-            {"build_id": b, "cutoff_event_seq": c}
-            for b, c in sorted(cutoffs, key=lambda i: i[1])
+            {"build_id": b, "cutoff_event_seq": c, "serves_from": s}
+            for b, c, s in sorted(cutoffs, key=lambda i: i[1])
         ],
         "epochs_max": int(args.epochs),
         "epochs_run": len(history),

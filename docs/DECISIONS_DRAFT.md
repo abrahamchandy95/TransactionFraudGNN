@@ -1,27 +1,5 @@
 # Decisions draft
 
-> ## ⚠️ PRE-BUILD PLAN — SUPERSEDED ON MANY SPECIFICS
->
-> Kept as the record of what was decided and when. It is **not** a description of
-> the code; for that read [`../README.md`](../README.md) and
-> [`../SUMMARY.md`](../SUMMARY.md), and for the leak controls that reversed §2
-> read [`DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md).
->
-> An audit on 2026-08-03 confirmed 14 claims here that contradict the repository.
-> The ones that would mislead a reader into acting wrongly:
->
-> | this document says | actually |
-> |---|---|
-> | dataset is **IBM TabFormer**, 24M txns, giving a published 0.79/0.90 reference | the corpus is **not TabFormer** — 27,404,317 loaded / 22,505,700 assembled, 68,618 cards, 1,027 merchants, plus PII vertices TabFormer has no columns for. NVIDIA's numbers are context, not targets |
-> | split boundaries match NVIDIA's calendar years (train < 2018 …) | **`event_seq` forward chaining**, six builds each fitted strictly below its own `cutoff_event_seq` |
-> | Stage 4's temporal model "not yet decided" | decided and built: **TGN + graph attention** (`src/tfgnn/stage4/model.py`), attention on by default |
-> | Story 4d exports via tg-gnn metadata | tg-gnn **was not adopted**; export is this repo's GSQL + `src/tfgnn/stage2/load.py`, PyG single-process |
-> | feature queries write to `Payment_Transaction` | schema r3 makes it **read-only after load**; features live on the dimension vertices |
-> | "Option 1, fresh instance", recorded as do-not-reverse | **reversed** 2026-07-29 — one instance, `split_id` + `event_seq` separation |
-> | links to `TABFORMER_MATRIX.md`, `SCHEMA_TABFORMER_GAP.md`, `MARKETING_NOTES.md`, `DOC_REVISIONS.md` | none of these files exist |
->
-> Treat any specific below as a claim to check against `src/` and `gsql/`.
-
 These are the step-by-step action items / Stories for implementing this solution. They need to be as clear as possible and they must be followed exactly as is. Anything that is not defined or not clear in this doc must be raised, designed, and added to this doc. This will be the base for the SDD (Solution Design Document) and is itself based on the SRD.
 
 ---
