@@ -35,6 +35,7 @@ import numpy as np
 import torch
 
 from common.config import project_root
+from tfgnn.stage4 import cugraph_sampler
 from tfgnn.stage4.model import TemporalFraudModel
 from tfgnn.stage4.stream import load_stream
 from tfgnn.stage4.train import evaluate, fit
@@ -79,10 +80,19 @@ def main() -> None:
     _ = parser.add_argument(
         "--out-dir", type=Path, default=Path("artifacts/stage4")
     )
+    _ = parser.add_argument(
+        "--objective", choices=("fraud", "link"), default="fraud",
+        help="fraud = 4a, the supervised head, BREAKS D5. link = 4b, "
+             "self-supervised link prediction, D5-COMPLIANT and the only "
+             "version whose embeddings belong in the XGBoost lift table.",
+    )
     args = parser.parse_args()
 
     device = _device(str(args.device))
     print(f"device: {device}")
+    # PRINTED, not assumed. This project believed cuGraph was in use while it
+    # was PyG throughout; a run log should say which.
+    print(cugraph_sampler.describe())
 
     stream = load_stream(batch_size=int(args.batch_size), limit=args.limit)
     model = TemporalFraudModel(
@@ -93,6 +103,7 @@ def main() -> None:
         neighbours=int(args.neighbours),
         attention=not bool(args.no_attention),
     ).to(device)
+    model.objective = str(args.objective)
 
     print("\n=== 4a: supervised fraud head (BREAKS D5 by design) ===")
     history = fit(
@@ -130,7 +141,9 @@ def main() -> None:
 
     payload = {
         "model": "TGN",
-        "breaks_d5": True,
+        "objective": str(args.objective),
+        "breaks_d5": str(args.objective) == "fraud",
+        "cugraph": cugraph_sampler.available(),
         "d5_note": (
             "4a trains on the fraud label. Not comparable to Stage 2's arms on "
             "that axis, and never reported inside the XGBoost lift table."

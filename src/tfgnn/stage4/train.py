@@ -139,8 +139,12 @@ def train_epoch(
     model.train()
     model.reset()
 
-    weight = torch.tensor(pos_weight, device=device)
-    criterion = nn.BCEWithLogitsLoss(pos_weight=weight)
+    # Balanced under the link objective, so pos_weight would distort it.
+    criterion = (
+        nn.BCEWithLogitsLoss()
+        if model.objective == "link"
+        else nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight, device=device))
+    )
 
     total_loss = 0.0
     steps = 0
@@ -156,7 +160,17 @@ def train_epoch(
         assert_ordered(item.event_time)
 
         logits = model.step(item.card, item.merchant, item.event_time, item.raw)
-        loss = criterion(logits, item.label.float())
+        if model.objective == "link":
+            # D5: the fraud label is NEVER read here. Targets are structural --
+            # the first half are real pairs, the second half sampled negatives,
+            # in the order model.step concatenates them.
+            n = len(item)
+            target = torch.cat([
+                torch.ones(n, device=device), torch.zeros(n, device=device)
+            ])
+        else:
+            target = item.label.float()
+        loss = criterion(logits, target)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -217,8 +231,13 @@ def evaluate(
         item = batch.to(device)
         assert_ordered(item.event_time)
         logits = model.step(item.card, item.merchant, item.event_time, item.raw)
-        all_scores.append(logits.detach().cpu().numpy())
-        all_labels.append(item.label.detach().cpu().numpy())
+        if model.objective == "link":
+            n = len(item)
+            all_scores.append(logits.detach().cpu().numpy())
+            all_labels.append(np.concatenate([np.ones(n), np.zeros(n)]))
+        else:
+            all_scores.append(logits.detach().cpu().numpy())
+            all_labels.append(item.label.detach().cpu().numpy())
 
     scores = np.concatenate(all_scores) if all_scores else np.array([])
     labels = np.concatenate(all_labels) if all_labels else np.array([])

@@ -245,6 +245,8 @@ class TemporalFraudModel(nn.Module):
         super().__init__()
         self.space = space
         self.attention = attention
+        #: "fraud" = 4a (breaks D5). "link" = 4b (D5-compliant).
+        self.objective = "fraud"
         self.memory = ChunkedTGNMemory(
             num_nodes=space.total,
             raw_msg_dim=raw_dim,
@@ -264,6 +266,9 @@ class TemporalFraudModel(nn.Module):
             else None
         )
         self.head = FraudHead(memory_dim, raw_dim)
+        # 4b's D5-compliant head. Both exist on one model so the memory can be
+        # trained under either objective without a second architecture.
+        self.link_head = LinkHead(memory_dim)
 
     def reset(self) -> None:
         """Clear memory. Call at the start of every epoch.
@@ -339,7 +344,16 @@ class TemporalFraudModel(nn.Module):
             card_memory = embedded[local[: src.numel()]]
             merchant_memory = embedded[local[src.numel() :]]
 
-        logits = self.head(card_memory, merchant_memory, raw)
+        if self.objective == "link":
+            # Positives are the real pairs; negatives shuffle the merchant
+            # side within the batch. No label is read on this path.
+            shuffled = merchant_memory[torch.randperm(merchant_memory.size(0))]
+            logits = torch.cat([
+                self.link_head(card_memory, merchant_memory),
+                self.link_head(card_memory, shuffled),
+            ])
+        else:
+            logits = self.head(card_memory, merchant_memory, raw)
 
         # --- write: only now do these events exist ---
         self.memory.update_state(src, dst, event_time, raw)
@@ -357,6 +371,31 @@ class TemporalFraudModel(nn.Module):
         index = torch.arange(self.space.total, device=self.memory.memory.device)
         memory, _ = self.memory(index)
         return memory[: self.space.n_cards], memory[self.space.n_cards :]
+
+
+class LinkHead(nn.Module):
+    """4b's objective. D5-COMPLIANT: the fraud label never enters it.
+
+    THIS EXISTS BECAUSE 4b WAS NOT D5-COMPLIANT AND WAS DOCUMENTED AS THOUGH IT
+    WERE. The embedding EXPORT never reads a label -- which is what was
+    checked -- but the memory it exports was shaped by gradients from
+    BCEWithLogitsLoss on is_fraud. Label-trained weights produce label-shaped
+    embeddings, so `raw_plus_temporal_embeddings` was being compared against
+    Stage 2's genuinely self-supervised arm on unequal terms.
+
+    Scores whether a (card, merchant) interaction is real, against a sampled
+    negative -- the same DistMult-free formulation as Stage 2's decoder, over
+    TGN memory instead of static embeddings. Trained with BCE on
+    positives-vs-negatives, so the only supervision is the graph's own
+    structure.
+    """
+
+    def __init__(self, memory_dim: int) -> None:
+        super().__init__()
+        self.relation = nn.Parameter(torch.ones(memory_dim))
+
+    def forward(self, card_memory: Tensor, merchant_memory: Tensor) -> Tensor:
+        return (card_memory * self.relation * merchant_memory).sum(dim=-1)
 
 
 def assert_ordered(event_time: Tensor) -> None:
