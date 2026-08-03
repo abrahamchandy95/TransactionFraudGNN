@@ -172,19 +172,45 @@ class GraphAttentionEmbedding(nn.Module):
         # Relative time, not absolute: an absolute stamp is a calendar proxy on
         # a temporally split dataset, which is the mistake t_year made in
         # Stage 1 and cost 0.011 AUC-PR to undo.
-        # t is PER EDGE, not per node: edge_index[0] indexes edges, so a
+        # t is shaped PER EDGE, not per node: edge_index[0] indexes edges, so a
         # per-node t mismatches the moment a batch has more nodes than edges
-        # -- which the very first batch does, with zero neighbours.
-        # LOG1P OF A CLAMPED DELTA, not the raw difference. event_seq is a
-        # dense rank reaching ~2.7e7, so `last_update - t` fed a linear layer
-        # inputs of that magnitude and the 2026-08-03 attention run diverged:
-        # loss 45.99 -> 4.07 -> 115.93, ROC-AUC exactly 0.5000, test lift 1.1x
-        # against memory-only's 0.3964. Identical bug class to the unscaled
-        # message vector fixed the same day, in the one place I did not look.
-        # log1p bounds it to ~17; clamp guards the negative deltas that appear
-        # when a neighbour edge is newer than the seed time.
-        delta = (last_update[edge_index[0]] - t).to(memory.dtype).clamp(min=0)
-        rel = torch.log1p(delta).unsqueeze(-1)
+        # -- which the very first batch does, with zero neighbours. Its VALUES
+        # are batch-constant ("now" = this batch's first event_seq), which is
+        # the standard TGN batching approximation; at 4,096 events out of 22.5M
+        # a batch spans a narrow slice, so the error is small. The recency that
+        # matters comes from last_update varying per neighbour, not from t.
+        # *** THE SUBTRACTION ORDER IS NOT COSMETIC. *** It was backwards until
+        # 2026-08-03 and the clamp then destroyed the entire time signal.
+        #
+        # `t` is NOW (this batch's event_seq); `last_update[neighbour]` is when
+        # that neighbour was last active. The stream is non-decreasing and the
+        # read happens BEFORE update_state, so last_update <= t ALWAYS. The old
+        # `last_update - t` was therefore <= 0 everywhere, `.clamp(min=0)` sent
+        # every edge to exactly 0, and `time_encoder(0)` is just its bias --
+        # one identical vector for every edge in the batch.
+        #
+        # Measured on a synthetic ordered stream: 0 of 20,507 edges got a
+        # non-zero time feature, raw delta ranging [-708, -1]. So the attention
+        # module was aggregating neighbour memory with a CONSTANT edge
+        # attribute -- structure but no recency -- while this class's docstring
+        # claimed the time encoding was "what lets attention prefer recent
+        # neighbours over old ones". It could not. That is the honest reading of
+        # why attention + 27 clean columns (0.3824) landed at parity with
+        # memory-only + 11 columns (0.3964) instead of above it.
+        #
+        # Flipped, `t - last_update[neighbour]` is the AGE of that neighbour's
+        # state: non-negative by construction, and it varies across a node's
+        # neighbours, which is exactly the per-edge recency the attention needs.
+        # An unseen neighbour has last_update 0 and so reads as maximally
+        # stale, which is correct.
+        #
+        # log1p stays, and it is load-bearing: event_seq is a dense rank
+        # reaching ~2.7e7, and feeding a raw delta of that magnitude into a
+        # linear layer is what diverged the first attention run (loss
+        # 45.99 -> 4.07 -> 115.93, ROC-AUC exactly 0.5000). log1p bounds it to
+        # ~17. The clamp now guards only the tie case (last_update == t).
+        age = (t - last_update[edge_index[0]]).to(memory.dtype).clamp(min=0)
+        rel = torch.log1p(age).unsqueeze(-1)
         return self.conv(memory, edge_index, self.time_encoder(rel))
 
 
@@ -365,8 +391,15 @@ class TemporalFraudModel(nn.Module):
         """4b. Current memory, split back into (cards, merchants).
 
         Read AFTER a pass over a build's stream, so it is the state implied by
-        every event below that build's cutoff and nothing later. Exported as
-        `raw_plus_temporal_embeddings`; no label has touched this path.
+        every event below that build's cutoff and nothing later.
+        `replay_with_snapshots` is what calls this at each cutoff.
+
+        "NO LABEL HAS TOUCHED THIS PATH" USED TO BE WRITTEN HERE AND IT WAS ONLY
+        HALF TRUE. The read is label-free, but under `--objective fraud` the
+        memory being read was shaped by BCE gradients on is_fraud, so the vectors
+        are label-shaped even though the export is not. Only `--objective link`
+        gives a D5-compliant table; run.py sends a fraud run's export to
+        embeddings_fraud/, which the lift table does not read.
         """
         index = torch.arange(self.space.total, device=self.memory.memory.device)
         memory, _ = self.memory(index)

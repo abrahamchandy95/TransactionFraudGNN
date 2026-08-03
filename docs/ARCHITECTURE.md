@@ -1,5 +1,29 @@
 # Architecture
 
+> ## ⚠️ PRE-BUILD DESIGN RECORD — SUPERSEDED ON MANY SPECIFICS
+>
+> This is the design as planned, kept because the reasoning is still useful and
+> because the deliberate departures from it are part of the story. It is **not**
+> a description of the code. For what was actually built and measured, read
+> [`../README.md`](../README.md) and [`../SUMMARY.md`](../SUMMARY.md).
+>
+> An audit on 2026-08-03 confirmed 14 claims in this file that contradict the
+> repository. The largest:
+>
+> | this document says | the code does |
+> |---|---|
+> | modules `ml/`, `gnn/`, `ml_temporal/`, `gnn_temporal/` | `src/baseline/`, `src/tfgnn/stage2/`, `src/tfgnn/stage4/`; Stage 3 is GSQL (`gsql/aggregates/card_row_temporal.gsql`), not a Python module |
+> | tg-gnn supplies the GNN path; cuGraph + PyG | tg-gnn is **not imported anywhere**; both GNN stages are bespoke PyG. cuGraph is probed and logged, never called |
+> | Stage 4's model "not final", pending a decision | decided and built: **TGN with graph attention**, and its primary goal changed to scoring a transaction **at arrival** with a supervised fraud head, not to feeding XGBoost |
+> | Stage 2/3/4 begin from a fresh instance | one instance, forward-chaining build snapshots + `gsql/lifecycle/reset_build.gsql`; reversed by [`DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md) D1/D9 |
+> | benchmark against NVIDIA's 0.79 / 0.90 | that is TabFormer; **this is not TabFormer**, so the comparison is within-dataset only |
+> | `Cardholder` vertex, transaction-borne features | `Card` / `Merchant` / `Merchant_Category` / `Community` / `Resolved_Entity`; schema r3 makes `Payment_Transaction` **read-only after load** |
+> | output `eval/report.{md,html}` | `artifacts/report.png` via `src/tfgnn/report.py` |
+> | `split` written by a GSQL query | `split_id` arrives with the load, from the external loader |
+>
+> A full rewrite is a separate piece of work. Until then, treat any specific in
+> this file as a claim to check against `src/` and `gsql/`, not as fact.
+
 How the two in-scope upstream pieces (solution kit + tg-gnn) compose into TF-GNN. Read `docs/REFERENCES.md` first — especially the "Out of scope" section.
 
 Per `docs/DECISIONS_DRAFT.md`, the comparison has **four stages** on one shared TigerGraph + solution-kit feature pipeline; the only variable is what sits on top:

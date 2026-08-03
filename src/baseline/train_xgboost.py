@@ -557,25 +557,37 @@ def run_all(
     # run, and Stage 1 must keep working before it ever has -- so the arm is
     # skipped rather than fatal when there are no embedding columns. Skipping is
     # announced: a silently absent arm reads as "Stage 2 added nothing".
-    from tfgnn.features_meta import EMBEDDING_FEATURES
+    from tfgnn.features_meta import EMBEDDING_FEATURES, TEMPORAL_EMBEDDING_FEATURES
 
-    # BOTH embedding arms skip when no tables are on disk. Listing only
-    # raw_plus_embeddings here is how Stage 4b turned every offline run into a
-    # hard failure the moment it was added: "all" means all AVAILABLE arms, and
-    # Stage 1 must keep working before a GNN has ever been trained.
-    _NEEDS_EMBEDDINGS = {"raw_plus_embeddings", "raw_plus_temporal_embeddings"}
+    # EACH embedding arm gates on ITS OWN family. Gating both on
+    # EMBEDDING_FEATURES ran raw_plus_temporal_embeddings whenever STAGE 2 had
+    # exported, feeding it Stage 2's R-GCN vectors and reporting the result as
+    # the TGN's contribution. Skipping stays announced either way: a silently
+    # absent arm reads as "that stage added nothing".
+    _REQUIRES = {
+        "raw_plus_embeddings": (
+            bool(EMBEDDING_FEATURES),
+            "artifacts/stage2/embeddings",
+            "python -m tfgnn.stage2.run",
+        ),
+        "raw_plus_temporal_embeddings": (
+            bool(TEMPORAL_EMBEDDING_FEATURES),
+            "artifacts/stage4/embeddings",
+            "python -m tfgnn.stage4.run --objective link",
+        ),
+    }
     planned = [
         variant
         for variant in VARIANTS
-        if variant not in _NEEDS_EMBEDDINGS or EMBEDDING_FEATURES
+        if variant not in _REQUIRES or _REQUIRES[variant][0]
     ]
-    if "raw_plus_embeddings" not in planned:
-        print(
-            "\nNOTE skipping raw_plus_embeddings and raw_plus_temporal_embeddings: "
-            "no embeddings found in "
-            "artifacts/stage2/embeddings. Run `python -m tfgnn.stage2.run` and "
-            "re-run this trainer to add the GNN arm."
-        )
+    for variant, (present, directory, command) in _REQUIRES.items():
+        if not present:
+            print(
+                f"\nNOTE skipping {variant}: no embeddings found in "
+                f"{directory}. Run `{command}` and re-run this trainer to add "
+                "that arm."
+            )
     for variant in planned:
         results[variant], predictions[variant] = run_variant(config, variant, shared)
         _ = gc.collect()

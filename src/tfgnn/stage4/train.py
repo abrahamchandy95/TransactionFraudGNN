@@ -267,6 +267,94 @@ def rebuild_memory(
             _ = model.step(item.card, item.merchant, item.event_time, item.raw)
 
 
+@torch.no_grad()
+def replay_with_snapshots(
+    model: TemporalFraudModel,
+    batches: list[StreamBatch],
+    cutoffs: list[tuple[str, int]],
+    device: torch.device,
+    score_from: int | None = None,
+) -> tuple[dict[str, tuple[Tensor, Tensor]], float, float]:
+    """One ordered replay that reads memory out as the stream crosses each
+    build cutoff.
+
+    ======================================================================
+    WHY 4b NEEDS THIS AND A SINGLE FINAL EXPORT WILL NOT DO
+    ======================================================================
+    The lift table joins embeddings on ``(key, build_id)``, never on key alone,
+    because a card's embedding differs per snapshot and joining on the key
+    attaches whichever build sorted first -- a leak whenever that build is later
+    than the row (baseline/dataset.py:194). Stage 4 was exporting ONE global
+    table with no ``build_id`` at all, which cannot satisfy that contract.
+
+    Worse, it exported that table AFTER scoring test, so the memory it wrote had
+    already consumed every test event. Joined back onto the matrix, every row's
+    embedding columns encoded the whole test period -- future information
+    relative to the row, on the one arm whose entire purpose is to be comparable.
+
+    Here memory is read out at each cutoff as the ordered stream reaches it, so
+    build ``b``'s vectors depend only on events below ``b``'s cutoff. That is the
+    same forward-chaining rule the GSQL feature builds follow.
+
+    BATCH GRANULARITY IS THE ONE APPROXIMATION, and it errs safe: the snapshot
+    fires on the first batch whose opening event_seq is at or past the cutoff, so
+    memory may be missing up to one batch of events that sit just below it. It
+    can never contain an event above it.
+
+    ``score_from`` scores the tail of the stream from that batch index onward, so
+    the val split can be replayed and scored in the same pass rather than in a
+    second one.
+    """
+    model.eval()
+    model.reset()
+
+    pending = sorted(cutoffs, key=lambda item: item[1])
+    snapshots: dict[str, tuple[Tensor, Tensor]] = {}
+
+    def take(build_id: str) -> None:
+        card, merchant = model.entity_embeddings()
+        snapshots[build_id] = (
+            card.detach().to("cpu", copy=True),
+            merchant.detach().to("cpu", copy=True),
+        )
+
+    all_scores: list[np.ndarray] = []
+    all_labels: list[np.ndarray] = []
+
+    for position, batch in enumerate(batches):
+        now = int(batch.event_time[0])
+        while pending and pending[0][1] <= now:
+            build_id, cutoff = pending.pop(0)
+            take(build_id)
+            print(f"  snapshot {build_id} at cutoff {cutoff:,}")
+
+        item = batch.to(device)
+        assert_ordered(item.event_time)
+        logits = model.step(item.card, item.merchant, item.event_time, item.raw)
+
+        if score_from is not None and position >= score_from:
+            all_scores.append(logits.detach().cpu().numpy())
+            if model.objective == "link":
+                n = len(item)
+                all_labels.append(np.concatenate([np.ones(n), np.zeros(n)]))
+            else:
+                all_labels.append(item.label.detach().cpu().numpy())
+
+    # A cutoff at or beyond the end of the replayed stream gets the final state.
+    while pending:
+        build_id, cutoff = pending.pop(0)
+        take(build_id)
+        print(f"  snapshot {build_id} at cutoff {cutoff:,} (end of stream)")
+
+    if all_labels:
+        aucpr, roc_auc = _metrics(
+            np.concatenate(all_labels), np.concatenate(all_scores)
+        )
+    else:
+        aucpr, roc_auc = float("nan"), float("nan")
+    return snapshots, aucpr, roc_auc
+
+
 def fit(
     model: TemporalFraudModel,
     train_batches: list[StreamBatch],
@@ -276,6 +364,7 @@ def fit(
     learning_rate: float = 1e-3,
     patience: int = 5,
     min_delta: float = 1e-4,
+    rebuild: bool = True,
 ) -> list[EpochReport]:
     """Train until val AUC-PR stops improving, then restore the best weights.
 
@@ -293,12 +382,22 @@ def fit(
     With no val stream there is nothing to stop on, so it runs the full
     `epochs` and says so rather than silently stopping on training loss.
     """
-    labels = torch.cat([b.label for b in train_batches])
-    weight = positive_weight(labels)
-    print(
-        f"  pos_weight {weight:,.1f} "
-        f"({int(labels.sum()):,} positives in {labels.numel():,} train events)"
-    )
+    # NOT COMPUTED UNDER THE LINK OBJECTIVE, and that is a D5 point rather than
+    # an optimisation. `train_epoch` already ignores pos_weight for link (the
+    # positives-vs-negatives target is balanced), so computing it only read the
+    # fraud label in order to print it -- a needless label touch on the one path
+    # whose whole claim is that it never touches the label. It also meant a
+    # split with no positives aborted a run that did not need the column.
+    if model.objective == "link":
+        weight = 1.0
+        print("  objective=link: pos_weight not used, fraud label never read")
+    else:
+        labels = torch.cat([b.label for b in train_batches])
+        weight = positive_weight(labels)
+        print(
+            f"  pos_weight {weight:,.1f} "
+            f"({int(labels.sum()):,} positives in {labels.numel():,} train events)"
+        )
     if not val_batches:
         print(
             "  no val stream: early stopping is DISABLED and all "
@@ -365,6 +464,12 @@ def fit(
         model.load_state_dict(best_state)
         print(f"  restored epoch {best_epoch + 1} (val AUC-PR {best_score:.4f})")
         # Weights changed, so the memory they produced is stale. Replay.
-        rebuild_memory(model, train_batches, device)
+        #
+        # `rebuild=False` is for a caller that is about to make its own ordered
+        # pass and wants to control where it stops -- run.py snapshots memory at
+        # each build cutoff on the way through, so a replay here would be
+        # thrown away work rather than a correctness step.
+        if rebuild:
+            rebuild_memory(model, train_batches, device)
 
     return history

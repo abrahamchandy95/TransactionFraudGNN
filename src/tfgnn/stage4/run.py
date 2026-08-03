@@ -1,10 +1,14 @@
 """Stage 4 entry point: train the TGN, score it, export both heads.
 
-    python -m tfgnn.stage4.run --epochs 3
+    python -m tfgnn.stage4.run                      # 4a, supervised fraud head
+    python -m tfgnn.stage4.run --objective link     # 4b, D5-compliant
 
 WRITES
-  artifacts/stage4/stage4_metrics.json   4a scores + per-epoch history
-  artifacts/stage4/embeddings/           4b tables, one per node type
+  artifacts/stage4/stage4_metrics_<objective>.json   scores + per-epoch history
+  artifacts/stage4/embeddings/         4b tables, per (node type, build_id)
+  artifacts/stage4/embeddings_fraud/   the SAME read-out from a fraud run, kept
+                                       for inspection and deliberately NOT on
+                                       the path the lift table reads
 
 ======================================================================
 WHAT THE TWO NUMBERS MEAN, AND WHY THEY ARE NOT INTERCHANGEABLE
@@ -15,14 +19,36 @@ XGBoost lift table, because an arm trained on the label is not comparable to
 arms that were not.
 
 4a's AUC-PR is also not directly comparable to an XGBoost arm's for a second
-reason: `evaluate` keeps updating memory while scoring, because "catch it when
-it happens" means the model has seen everything up to that moment. An XGBoost
-arm scores a frozen model. Both are legitimate; they answer different
-questions, and the difference must be stated wherever the number is.
+reason: scoring keeps updating memory, because "catch it when it happens" means
+the model has seen everything up to that moment. An XGBoost arm scores a frozen
+model. Both are legitimate; they answer different questions, and the difference
+must be stated wherever the number is.
 
-4b is the comparable one. The embedding export never sees a label -- it is a
-read of memory after a pass -- so `raw_plus_temporal_embeddings` sits in the
-lift table beside Stage 2's -0.0231 and Stage 3's +0.3115 honestly.
+4b is the comparable one, and ONLY under `--objective link`. The embedding
+read-out never sees a label either way, but under `--objective fraud` the memory
+it reads was shaped by gradients from BCE on is_fraud, so the vectors are
+label-shaped even though the export is not. That is why a fraud run writes to
+`embeddings_fraud/` and a link run writes to `embeddings/`.
+
+======================================================================
+PASS ORDER IS A CORRECTNESS PROPERTY OF THIS FILE
+======================================================================
+It used to be: fit -> score test -> export embeddings. Both halves of that were
+wrong.
+
+  * `evaluate` advances memory, so exporting after scoring test wrote vectors
+    that had consumed every test event. Joined back onto the matrix, each row's
+    embedding columns encoded the whole test period.
+  * `fit` left memory at the end of TRAIN, and test was then scored directly
+    from that state -- skipping the entire val split. Every node's last_update
+    was stale by the val span and the neighbour table was missing val's edges,
+    which is safe in the leak direction but is NOT the at-arrival situation this
+    file claims to measure, and it depresses the test number.
+
+The order below is: fit -> ordered replay over train then val, snapshotting
+memory at each build cutoff -> score test. Each build's vectors see only events
+below its cutoff, and test is scored from a memory that has consumed train and
+val and nothing else.
 """
 
 from __future__ import annotations
@@ -38,10 +64,14 @@ from common.config import project_root
 from tfgnn.stage4 import cugraph_sampler
 from tfgnn.stage4.model import TemporalFraudModel
 from tfgnn.stage4.stream import load_stream
-from tfgnn.stage4.train import evaluate, fit
+from tfgnn.stage4.train import evaluate, fit, replay_with_snapshots
 
-CARD_EMBED_PREFIX = "temb_c"
-MERCHANT_EMBED_PREFIX = "temb_m"
+# Imported, not redeclared. baseline.dataset reads these to recognise the TGN
+# embedding family, and it cannot import this module (torch). One definition.
+from tfgnn.features_meta import (
+    TEMPORAL_CARD_EMBED_PREFIX as CARD_EMBED_PREFIX,
+    TEMPORAL_MERCHANT_EMBED_PREFIX as MERCHANT_EMBED_PREFIX,
+)
 
 
 def _device(requested: str) -> torch.device:
@@ -50,6 +80,44 @@ def _device(requested: str) -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
+
+
+def _build_cutoffs(matrix_dir: Path) -> list[tuple[str, int]]:
+    """(build_id, cutoff_event_seq) for every feature snapshot behind the matrix.
+
+    REQUIRED, not optional. The lift table joins embeddings on
+    ``(key, build_id)``, so an export without build_id cannot be consumed at all
+    -- and one with a build_id but the wrong memory state is worse, because it
+    joins cleanly and reports a number. The manifest is the only record of which
+    cutoff each build was computed at, so a missing one is a hard stop rather
+    than a guess.
+    """
+    manifest = matrix_dir / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f"no {manifest}. Stage 4b exports one embedding table per build and "
+            "needs each build's cutoff_event_seq to know where in the stream to "
+            "read memory out. Re-run `python -m tfgnn.tigergraph.assemble`, "
+            "which writes it."
+        )
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    builds = payload.get("builds")
+    if not isinstance(builds, list) or not builds:
+        raise ValueError(
+            f"{manifest} has no `builds` list, so there is no cutoff to snapshot "
+            "at. Re-assemble the matrix."
+        )
+    out: list[tuple[str, int]] = []
+    for entry in builds:
+        build_id = entry.get("build_id")
+        cutoff = entry.get("cutoff_event_seq")
+        if build_id is None or cutoff is None:
+            raise ValueError(
+                f"a build entry in {manifest} is missing build_id or "
+                f"cutoff_event_seq: {entry!r}"
+            )
+        out.append((str(build_id), int(cutoff)))
+    return out
 
 
 def main() -> None:
@@ -65,9 +133,8 @@ def main() -> None:
     _ = parser.add_argument("--batch-size", type=int, default=4096)
     _ = parser.add_argument(
         "--no-attention", action="store_true",
-        help="reduce to memory-only, which does NOT use the graph. The "
-             "baseline it scored 0.3964 against; attention is the canonical "
-             "TGN and is on by default.",
+        help="reduce to memory-only, which does NOT use the graph. Attention is "
+             "the canonical TGN and is on by default.",
     )
     _ = parser.add_argument("--neighbours", type=int, default=10)
     _ = parser.add_argument("--memory-dim", type=int, default=100)
@@ -87,6 +154,7 @@ def main() -> None:
              "version whose embeddings belong in the XGBoost lift table.",
     )
     args = parser.parse_args()
+    objective = str(args.objective)
 
     device = _device(str(args.device))
     print(f"device: {device}")
@@ -95,6 +163,12 @@ def main() -> None:
     print(cugraph_sampler.describe())
 
     stream = load_stream(batch_size=int(args.batch_size), limit=args.limit)
+    cutoffs = _build_cutoffs(stream.matrix_dir)
+    print(
+        "  build snapshots: "
+        + ", ".join(f"{b}@{c:,}" for b, c in sorted(cutoffs, key=lambda i: i[1]))
+    )
+
     model = TemporalFraudModel(
         stream.space,
         raw_dim=stream.raw_dim,
@@ -103,9 +177,15 @@ def main() -> None:
         neighbours=int(args.neighbours),
         attention=not bool(args.no_attention),
     ).to(device)
-    model.objective = str(args.objective)
+    model.objective = objective
 
-    print("\n=== 4a: supervised fraud head (BREAKS D5 by design) ===")
+    if objective == "fraud":
+        print("\n=== 4a: supervised fraud head (BREAKS D5 by design) ===")
+    else:
+        print("\n=== 4b: self-supervised link objective (D5-compliant) ===")
+
+    # rebuild=False: the snapshot replay below makes its own ordered pass and
+    # controls where it stops, so fit's train-only replay would be discarded.
     history = fit(
         model,
         stream.train,
@@ -114,45 +194,90 @@ def main() -> None:
         epochs=int(args.epochs),
         learning_rate=float(args.lr),
         patience=int(args.patience),
+        rebuild=False,
     )
 
+    # ---- the export pass: train then val, in order, snapshotting at cutoffs ----
+    print("\n=== embedding read-out per build (no label on this path) ===")
+    snapshots, val_aucpr, val_roc = replay_with_snapshots(
+        model,
+        stream.train + stream.val,
+        cutoffs,
+        device,
+        score_from=len(stream.train),
+    )
+    print(
+        f"  val under the restored weights: AUC-PR {val_aucpr:.4f}  "
+        f"ROC-AUC {val_roc:.4f}"
+    )
+
+    # Memory now stands at the test boundary, having consumed train and val and
+    # nothing later -- which is what makes the next line the at-arrival number.
     test_aucpr, test_roc, labels, scores = evaluate(model, stream.test, device)
     base = float(labels.mean()) if labels.size else float("nan")
-    print(
-        f"\n4a TEST  AUC-PR {test_aucpr:.4f}  ROC-AUC {test_roc:.4f}  "
-        f"base rate {base:.5f}  lift {test_aucpr / base:.1f}x"
-    )
+    label = "4a" if objective == "fraud" else "4b"
+    if objective == "fraud":
+        print(
+            f"\n{label} TEST  AUC-PR {test_aucpr:.4f}  ROC-AUC {test_roc:.4f}  "
+            f"base rate {base:.5f}  lift {test_aucpr / base:.1f}x"
+        )
+    else:
+        # No base rate and no lift here: the link target is balanced by
+        # construction, so `base` is ~0.5 and a lift against it means nothing.
+        print(
+            f"\n{label} TEST link  AUC-PR {test_aucpr:.4f}  "
+            f"ROC-AUC {test_roc:.4f}  (balanced target, no base-rate lift)"
+        )
 
     out_dir = Path(args.out_dir)
     if not out_dir.is_absolute():
         out_dir = project_root() / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- 4b: memory read out per entity, no label anywhere on this path ----
-    print("\n=== 4b: embedding export for raw_plus_temporal_embeddings ===")
-    card_memory, merchant_memory = model.entity_embeddings()
-    embed_dir = out_dir / "embeddings"
+    # A fraud run's vectors are label-shaped even though the export reads no
+    # label, so they go somewhere the lift table does not look.
+    if objective == "link":
+        embed_dir = out_dir / "embeddings"
+    else:
+        embed_dir = out_dir / "embeddings_fraud"
+        print(
+            "\n  NOTE these vectors come from label-trained weights. They are "
+            "written to embeddings_fraud/ and are NOT read by the lift table. "
+            "Run `--objective link` for the arm that belongs there."
+        )
     embed_dir.mkdir(parents=True, exist_ok=True)
-    # Cleared first, for the same reason Stage 2's export now is: the reader
-    # concatenates whatever it finds, so a leftover joins silently.
+    # Cleared first, for the same reason Stage 2's export is: the reader
+    # concatenates whatever it finds, so a leftover from an earlier build plan
+    # joins silently.
     for stale in sorted(embed_dir.glob("*.parquet")):
         stale.unlink()
-    _write_embeddings(embed_dir, card_memory, merchant_memory, stream)
+    _write_embeddings(embed_dir, snapshots, stream)
 
     payload = {
         "model": "TGN",
-        "objective": str(args.objective),
-        "breaks_d5": str(args.objective) == "fraud",
+        "objective": objective,
+        "breaks_d5": objective == "fraud",
         "cugraph": cugraph_sampler.available(),
+        "cugraph_note": (
+            "true means cugraph and cugraph_pyg IMPORT, not that they are used. "
+            "cugraph_sampler.build_store() is not called on this path; "
+            "neighbour sampling is PyG's LastNeighborLoader."
+        ),
         "d5_note": (
             "4a trains on the fraud label. Not comparable to Stage 2's arms on "
             "that axis, and never reported inside the XGBoost lift table."
         ),
         "scoring_note": (
-            "4a evaluation keeps updating memory while scoring, which is the "
-            "at-arrival situation. An XGBoost arm scores a frozen model; the "
-            "two answer different questions."
+            "Scoring keeps updating memory, which is the at-arrival situation. "
+            "Memory has consumed train and val when test is scored, and nothing "
+            "later. An XGBoost arm scores a frozen model; the two answer "
+            "different questions."
         ),
+        "embeddings_dir": str(embed_dir.relative_to(project_root())),
+        "build_snapshots": [
+            {"build_id": b, "cutoff_event_seq": c}
+            for b, c in sorted(cutoffs, key=lambda i: i[1])
+        ],
         "epochs_max": int(args.epochs),
         "epochs_run": len(history),
         "patience": int(args.patience),
@@ -164,6 +289,8 @@ def main() -> None:
         "events": stream.n_events,
         "n_cards": stream.space.n_cards,
         "n_merchants": stream.space.n_merchants,
+        "val_aucpr_restored": val_aucpr,
+        "val_roc_auc_restored": val_roc,
         "test_aucpr": test_aucpr,
         "test_roc_auc": test_roc,
         "test_base_rate": base,
@@ -180,40 +307,69 @@ def main() -> None:
             for r in history
         ],
     }
-    metrics = out_dir / "stage4_metrics.json"
+    # NAMED BY OBJECTIVE. A fixed filename meant `--objective link` silently
+    # overwrote the fraud run's record with a link AUC-PR under the same
+    # `test_aucpr` key, so two incomparable numbers shared one slot.
+    metrics = out_dir / f"stage4_metrics_{objective}.json"
     _ = metrics.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"\nwrote {metrics}")
 
 
 def _write_embeddings(
     directory: Path,
-    card_memory: torch.Tensor,
-    merchant_memory: torch.Tensor,
+    snapshots: dict[str, tuple[torch.Tensor, torch.Tensor]],
     stream: object,
 ) -> None:
-    """One parquet per node type, keyed for the XGBoost join.
+    """One parquet per (node_type, build_id), mirroring Stage 2's export.
 
-    Keys are the ORIGINAL card_number / merchant_id, recovered from the
-    stream's index order -- a positional assumption here would give every
-    entity another entity's memory, which trains and scores without error.
+    ``build_id`` IS HALF THE JOIN KEY and is not decoration: the reader merges on
+    ``(key, build_id)`` so that a card's embedding is the one computed at its
+    row's snapshot. Without the column the join raises; with the column but a
+    single global state it would attach post-cutoff information to every row.
+
+    Keys are the ORIGINAL card_number / merchant_id, recovered from the stream's
+    index order -- a positional assumption here would give every entity another
+    entity's memory, which trains and scores without error.
     """
     import pandas as pd
 
     from tfgnn.stage4.stream import Stream
 
     assert isinstance(stream, Stream)
-    for node_type, memory, prefix, keys in (
-        ("Card", card_memory, CARD_EMBED_PREFIX, stream.card_keys),
-        ("Merchant", merchant_memory, MERCHANT_EMBED_PREFIX, stream.merchant_keys),
-    ):
-        block = memory.detach().cpu().numpy().astype(np.float32)
-        frame = pd.DataFrame(
-            block, columns=[f"{prefix}_{i}" for i in range(block.shape[1])]
+    if not snapshots:
+        raise RuntimeError(
+            "no memory snapshots were taken, so there is nothing to export. "
+            "Check that the matrix manifest's build cutoffs fall inside the "
+            "event_seq range of the stream."
         )
-        frame.insert(0, "_key", pd.Series(keys, dtype="string"))
-        path = directory / f"{node_type}__stage4.parquet"
-        frame.to_parquet(path, index=False)
-        print(f"  {node_type:<10s} {len(frame):>8,} rows x {block.shape[1]} dims")
+    for build_id, (card_memory, merchant_memory) in sorted(snapshots.items()):
+        for node_type, memory, prefix, keys in (
+            ("Card", card_memory, CARD_EMBED_PREFIX, stream.card_keys),
+            (
+                "Merchant",
+                merchant_memory,
+                MERCHANT_EMBED_PREFIX,
+                stream.merchant_keys,
+            ),
+        ):
+            block = memory.detach().cpu().numpy().astype(np.float32)
+            if block.shape[0] != len(keys):
+                raise RuntimeError(
+                    f"{node_type}/{build_id}: {block.shape[0]} memory rows for "
+                    f"{len(keys)} keys. The index space and the key list have "
+                    "drifted apart."
+                )
+            frame = pd.DataFrame(
+                block, columns=[f"{prefix}_{i}" for i in range(block.shape[1])]
+            )
+            frame.insert(0, "_key", pd.Series(keys, dtype="string"))
+            frame.insert(0, "build_id", build_id)
+            path = directory / f"{node_type}__{build_id}.parquet"
+            frame.to_parquet(path, index=False)
+            print(
+                f"  {node_type:<10s} {build_id:<14s} {len(frame):>8,} rows "
+                f"x {block.shape[1]} dims"
+            )
 
 
 if __name__ == "__main__":

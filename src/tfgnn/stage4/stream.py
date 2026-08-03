@@ -88,6 +88,10 @@ class Stream:
     test: list[StreamBatch]
     raw_dim: int
     n_events: int
+    # Where the matrix was read from, so the caller can find its manifest.json
+    # without re-deriving this module's default. 4b's per-build export needs the
+    # build cutoffs recorded there.
+    matrix_dir: Path
     # The ORIGINAL keys, in index order. Carried so the 4b export can label
     # each memory row -- a positional assumption at export time would give
     # every entity another entity's vector, which trains and scores cleanly.
@@ -228,6 +232,7 @@ def load_stream(
         # filled values + missingness indicators
         raw_dim=len(columns) * 2,
         n_events=len(frame),
+        matrix_dir=root,
         card_keys=[str(k) for k in cards],
         merchant_keys=[str(k) for k in merchants],
     )

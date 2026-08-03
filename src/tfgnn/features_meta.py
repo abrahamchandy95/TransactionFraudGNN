@@ -579,6 +579,35 @@ def set_embedding_features(columns: list[str]) -> None:
     EMBEDDING_FEATURES = list(columns)
 
 
+#: Stage 4's TGN memory read-out (`temb_*`), kept in a SEPARATE registry from
+#: Stage 2's R-GCN embeddings (`cemb_`/`memb_`).
+#:
+#: THIS SPLIT IS WHY `+ TGN embeddings` WAS NEVER A TGN NUMBER. There was one
+#: registry, and `_attach_embeddings` populated it from
+#: `artifacts/stage2/embeddings` -- the only directory it knew -- using Stage 2's
+#: prefixes. So `raw_plus_temporal_embeddings` and `raw_plus_embeddings` read the
+#: SAME R-GCN vectors, and the arm reported as the TGN's was
+#: `raw_plus_temporal + R-GCN`. The two measured deltas agree with that reading
+#: exactly: -0.0231 for R-GCN on the graph base and -0.0496 for the same encoder
+#: on the temporal base, both negative, same direction.
+#:
+#: With two registries the arms name what they contain, and both can be measured
+#: in one run.
+TEMPORAL_EMBEDDING_FEATURES: list[str] = []
+
+#: Column prefixes for Stage 4's export. Declared HERE rather than in
+#: tfgnn.stage4.run so that baseline.dataset can read them without importing
+#: torch -- the offline validators and the smoke run without it.
+TEMPORAL_CARD_EMBED_PREFIX = "temb_c"
+TEMPORAL_MERCHANT_EMBED_PREFIX = "temb_m"
+
+
+def set_temporal_embedding_features(columns: list[str]) -> None:
+    """Register the Stage 4 TGN embedding columns present in the matrix."""
+    global TEMPORAL_EMBEDDING_FEATURES
+    TEMPORAL_EMBEDDING_FEATURES = list(columns)
+
+
 def variant_columns(variant: str) -> list[str]:
     """Feature columns for one ablation arm."""
     if variant == "raw":
@@ -593,15 +622,21 @@ def variant_columns(variant: str) -> list[str]:
         # over the hand-built temporal features it was fed -- the same
         # discipline that makes the GNN lift measure the R-GCN rather than the
         # graph features. The embedding columns are registered at runtime by
-        # set_embedding_features, exactly as Stage 2's are.
-        if not EMBEDDING_FEATURES:
+        # set_temporal_embedding_features -- the TGN family (`temb_*`), NOT
+        # Stage 2's. Reading EMBEDDING_FEATURES here is what made this arm
+        # report the R-GCN under the TGN's name.
+        if not TEMPORAL_EMBEDDING_FEATURES:
             raise ValueError(
-                "raw_plus_temporal_embeddings needs embedding columns. Run "
-                "`python -m tfgnn.stage4.run` first."
+                "raw_plus_temporal_embeddings needs the Stage 4 TGN embedding "
+                "columns (temb_*). Run "
+                "`python -m tfgnn.stage4.run --objective link` first -- the "
+                "`fraud` objective writes to embeddings_fraud/, which the lift "
+                "table deliberately does not read, because its vectors come "
+                "from label-trained weights."
             )
         return (
             FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
-            + TEMPORAL_FEATURES + EMBEDDING_FEATURES
+            + TEMPORAL_FEATURES + TEMPORAL_EMBEDDING_FEATURES
         )
     if variant == "raw_plus_temporal":
         # STAGE 3. Built on raw_plus_graph, NOT on raw -- "no graph" in the

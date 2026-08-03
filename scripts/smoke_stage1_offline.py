@@ -1421,6 +1421,12 @@ def main() -> None:
             # the smoke passed having tested nothing. Absent embeddings make
             # the arm skip with a NOTE, which is the honest offline state.
             "embeddings_dir": str(workspace / "stage2-embeddings"),
+            # AND THE SAME FOR STAGE 4. Adding a second embedding family
+            # reopened exactly the hole described above by a different door:
+            # without this key the smoke would read the developer's real
+            # artifacts/stage4/embeddings and train the TGN arm on a column of
+            # NaN. One override per family, or the hermeticity is per-family too.
+            "temporal_embeddings_dir": str(workspace / "stage4-embeddings"),
         }
         smoke_config["stage1"] = {
             "output_dir": str(workspace / "artifacts"),

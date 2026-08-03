@@ -75,6 +75,12 @@ class DataSource(TypedDict):
     # nothing. The null-share gate below is what surfaced it.
     embeddings_dir: NotRequired[str]
 
+    # Stage 4's TGN read-out, overridable for the same hermeticity reason. A
+    # SEPARATE key because the two families feed different arms: pointing one
+    # directory at both is what made `raw_plus_temporal_embeddings` report Stage
+    # 2's R-GCN vectors under the TGN's name.
+    temporal_embeddings_dir: NotRequired[str]
+
 
 DATASOURCE_ADAPTER = TypeAdapter(DataSource)
 
@@ -180,10 +186,25 @@ def _validate(frame: pd.DataFrame, require_features: bool) -> None:
             print(f"    {str(name):<40s} {float(cast(SupportsFloat, fraction)):.4f}")
 
 
-def _attach_embeddings(
-    frame: pd.DataFrame, matrix_root: Path, embeddings_dir: str
-) -> pd.DataFrame:
-    """Join Stage 2 embeddings if they exist, and register their columns.
+def _attach_embedding_family(
+    frame: pd.DataFrame,
+    embeddings_dir: str,
+    card_prefix: str,
+    merchant_prefix: str,
+    family: str,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Join ONE embedding family if it exists, and return the columns it added.
+
+    ======================================================================
+    TWO FAMILIES SHARE THIS BODY, AND THEY USED TO SHARE THE REGISTRY TOO
+    ======================================================================
+    Stage 2's R-GCN tables are `cemb_`/`memb_` under artifacts/stage2/embeddings;
+    Stage 4's TGN memory read-out is `temb_c`/`temb_m` under
+    artifacts/stage4/embeddings. This function knew only the first: one
+    directory, Stage 2's prefixes, one global registry. So
+    `raw_plus_temporal_embeddings` -- the arm named for the TGN -- was fed Stage
+    2's R-GCN vectors, and the number reported as the TGN's contribution was
+    `raw_plus_temporal + R-GCN`. Parameterised, each arm gets its own encoder.
 
     Absent embeddings are NOT an error: three of the four arms do not use them,
     and Stage 1 must keep running before Stage 2 has ever been trained. When the
@@ -206,24 +227,30 @@ def _attach_embeddings(
     # was the exception.
     directory = _resolve(embeddings_dir)
     if not directory.is_dir():
-        return frame
-
-    from tfgnn.features_meta import set_embedding_features
-    from tfgnn.stage2.embed import (
-        CARD_EMBED_PREFIX,
-        MERCHANT_EMBED_PREFIX,
-    )
+        return frame, []
 
     added: list[str] = []
     for node_type, key_column, prefix in (
-        ("Card", "card_number", CARD_EMBED_PREFIX),
-        ("Merchant", "merchant_id", MERCHANT_EMBED_PREFIX),
+        ("Card", "card_number", card_prefix),
+        ("Merchant", "merchant_id", merchant_prefix),
     ):
         parts = sorted(directory.glob(f"{node_type}__*.parquet"))
         if not parts:
             continue
         stacked = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
         stacked = stacked.rename(columns={"_key": key_column})
+        # NAMED, not a KeyError from .astype two lines down. Stage 4 exported a
+        # single global table with no build_id at all until 2026-08-03, and the
+        # failure that produced was an unexplained KeyError deep in a join.
+        if "build_id" not in stacked.columns:
+            raise ValueError(
+                f"{family} embedding tables in {directory} have no `build_id` "
+                "column. The join is on (key, build_id) because a card's "
+                "embedding differs per snapshot -- an export with one global "
+                "state cannot be joined without attaching post-cutoff "
+                "information to earlier rows. Re-export with per-build "
+                "snapshots."
+            )
         stacked[key_column] = stacked[key_column].astype("string")
         stacked["build_id"] = stacked["build_id"].astype("string")
         before = len(frame)
@@ -237,10 +264,9 @@ def _attach_embeddings(
         added.extend(c for c in stacked.columns if c.startswith(prefix))
 
     if added:
-        set_embedding_features(added)
         null_share = float(frame[added[0]].isna().mean())
         print(
-            f"joined {len(added)} Stage 2 embedding columns "
+            f"joined {len(added)} {family} embedding columns from {directory} "
             f"({null_share:.1%} of rows have no embedding -- an entity the "
             "snapshot never saw, which is the inductive case and stays NaN)"
         )
@@ -258,16 +284,56 @@ def _attach_embeddings(
         # tune inside it -- the observed value on a correct run is 0.0%.
         if null_share > _EMBEDDING_NULL_LIMIT:
             raise ValueError(
-                f"{null_share:.1%} of rows got no Stage 2 embedding, above "
+                f"{null_share:.1%} of rows got no {family} embedding, above "
                 f"the {_EMBEDDING_NULL_LIMIT:.0%} limit. The join is on "
                 "(card_number, build_id) and (merchant_id, build_id), so this "
-                "means the embedding tables do not describe this matrix's "
-                "builds -- most likely Stage 2 ran against a different "
-                "feature build, or only some builds were exported. Re-run "
-                "`python -m tfgnn.stage2.run`, which now clears the "
-                "directory, or delete artifacts/stage2/embeddings to drop "
-                "the arm entirely."
+                "means the embedding tables in "
+                f"{directory} do not describe this matrix's "
+                "builds -- most likely the exporting stage ran against a "
+                "different feature build, or only some builds were exported. "
+                "Re-run that stage, which clears the directory, or delete "
+                f"{directory} to drop the arm entirely."
             )
+    return frame, added
+
+
+def _attach_embeddings(
+    frame: pd.DataFrame,
+    matrix_root: Path,
+    embeddings_dir: str,
+    temporal_embeddings_dir: str,
+) -> pd.DataFrame:
+    """Join every embedding family present and register each in its own slot.
+
+    Stage 2's R-GCN and Stage 4's TGN are DIFFERENT ENCODERS feeding DIFFERENT
+    arms, so they get different registries. Either may be absent -- three of the
+    six arms use neither, and Stage 1 has to keep running before Stage 2 or
+    Stage 4 has ever been trained. A missing family leaves its arm to fail with a
+    message naming the stage to run, which beats silently training a duplicate of
+    a neighbouring arm and reporting it as the GNN's.
+    """
+    from tfgnn.features_meta import (
+        TEMPORAL_CARD_EMBED_PREFIX,
+        TEMPORAL_MERCHANT_EMBED_PREFIX,
+        set_embedding_features,
+        set_temporal_embedding_features,
+    )
+    from tfgnn.stage2.embed import CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX
+
+    frame, rgcn = _attach_embedding_family(
+        frame, embeddings_dir, CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX,
+        "Stage 2 R-GCN",
+    )
+    if rgcn:
+        set_embedding_features(rgcn)
+
+    frame, tgn = _attach_embedding_family(
+        frame, temporal_embeddings_dir, TEMPORAL_CARD_EMBED_PREFIX,
+        TEMPORAL_MERCHANT_EMBED_PREFIX, "Stage 4 TGN",
+    )
+    if tgn:
+        set_temporal_embedding_features(tgn)
+
     return frame
 
 
@@ -307,7 +373,13 @@ def load(source: DataSource) -> pd.DataFrame:
     frame[LABEL] = frame[LABEL].astype("int8")
 
     frame = _attach_embeddings(
-        frame, root, source.get("embeddings_dir", "artifacts/stage2/embeddings")
+        frame,
+        root,
+        source.get("embeddings_dir", "artifacts/stage2/embeddings"),
+        # embeddings/, never embeddings_fraud/. A fraud-objective run writes the
+        # latter precisely so the lift table cannot pick up label-trained
+        # vectors by default.
+        source.get("temporal_embeddings_dir", "artifacts/stage4/embeddings"),
     )
     _validate(frame, source["require_all_feature_columns"])
     return frame

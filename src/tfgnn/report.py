@@ -58,14 +58,25 @@ ARM_ORDER = (
     "raw",
     "raw_plus_aggregates",
     "raw_plus_graph",
+    # Stage 2 and Stage 3 are SIBLINGS off raw_plus_graph, not a chain; Stage 4b
+    # then builds on Stage 3. Listed explicitly because `_arms` only sorts the
+    # unlisted ones alphabetically, which put the two temporal arms after the
+    # R-GCN under their raw variant names.
     "raw_plus_embeddings",
+    "raw_plus_temporal",
+    "raw_plus_temporal_embeddings",
 )
 
 ARM_LABEL = {
     "raw": "raw",
     "raw_plus_aggregates": "+ aggregates",
     "raw_plus_graph": "+ graph",
-    "raw_plus_embeddings": "+ GNN embeddings",
+    # NAMED BY ENCODER, not by "GNN". There are two GNNs in this project now and
+    # a chart that calls both of them "GNN embeddings" is unreadable -- and it
+    # was worse than unreadable while both arms were fed the same R-GCN tables.
+    "raw_plus_embeddings": "+ R-GCN embeddings",
+    "raw_plus_temporal": "+ temporal",
+    "raw_plus_temporal_embeddings": "+ TGN embeddings",
 }
 
 # Verdict colours, shared by the lift panel and its legend.
