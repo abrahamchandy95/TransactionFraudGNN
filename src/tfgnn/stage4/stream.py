@@ -188,20 +188,45 @@ def load_stream(
     space = NodeSpace(n_cards=len(cards), n_merchants=len(merchants))
     split = frame["split_id"].to_numpy(dtype="int64")
 
-    # Train-only statistics. nan-aware, and a zero-variance column gets scale 1
-    # rather than dividing by zero.
+    # DROP UNINFORMATIVE COLUMNS, exactly as the XGBoost arms do. Widening the
+    # message vector to all 37 GRAPH_FEATURES on 2026-08-03 handed the model 23
+    # dead columns -- 7 all-NaN (louvain, k-core, card_interval are disabled)
+    # and 16 constant (the WCC community collapse). With the missingness
+    # doubling that was ~46 of 96 input slots carrying nothing, and the run
+    # scored 0.1888 against memory-only's 0.3964. The `Mean of empty slice`
+    # warning was the all-NaN columns announcing themselves.
+    #
+    # baseline.train_xgboost drops these per arm and prints what it dropped;
+    # not doing the same here was the difference between a fair comparison and
+    # a diluted one.
     train_values = frame.loc[split == 0, MESSAGE_COLUMNS].to_numpy(dtype="float32")
+    with np.errstate(invalid="ignore"):
+        col_min = np.nanmin(train_values, axis=0)
+        col_max = np.nanmax(train_values, axis=0)
+    all_nan = np.isnan(col_min)
+    constant = ~all_nan & (col_max - col_min < 1e-9)
+    keep = ~(all_nan | constant)
+    dropped = [c for c, k in zip(MESSAGE_COLUMNS, keep, strict=True) if not k]
+    columns = [c for c, k in zip(MESSAGE_COLUMNS, keep, strict=True) if k]
+    if dropped:
+        print(
+            f"  dropping {len(dropped)} uninformative message columns, "
+            f"{len(columns)} remain:"
+        )
+        print(f"    {', '.join(dropped)}")
+
+    train_values = train_values[:, keep]
     centre = np.nan_to_num(np.nanmean(train_values, axis=0), nan=0.0)
     scale = np.nan_to_num(np.nanstd(train_values, axis=0), nan=1.0)
     scale[scale < 1e-6] = 1.0
 
     stream = Stream(
         space=space,
-        train=_batches(frame[split == 0], MESSAGE_COLUMNS, batch_size, centre, scale),
-        val=_batches(frame[split == 1], MESSAGE_COLUMNS, batch_size, centre, scale),
-        test=_batches(frame[split == 2], MESSAGE_COLUMNS, batch_size, centre, scale),
+        train=_batches(frame[split == 0], columns, batch_size, centre, scale),
+        val=_batches(frame[split == 1], columns, batch_size, centre, scale),
+        test=_batches(frame[split == 2], columns, batch_size, centre, scale),
         # filled values + missingness indicators
-        raw_dim=len(MESSAGE_COLUMNS) * 2,
+        raw_dim=len(columns) * 2,
         n_events=len(frame),
         card_keys=[str(k) for k in cards],
         merchant_keys=[str(k) for k in merchants],
