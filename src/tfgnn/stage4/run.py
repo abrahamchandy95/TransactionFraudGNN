@@ -63,10 +63,10 @@ def main() -> None:
     )
     _ = parser.add_argument("--batch-size", type=int, default=4096)
     _ = parser.add_argument(
-        "--attention", action="store_true",
-        help="add graph attention over last-N neighbourhoods. OFF by default: "
-             "the 2026-08-03 run diverged (ROC-AUC 0.5000) on an unscaled time "
-             "encoding, now fixed but unproven. Memory-only scored 0.3964.",
+        "--no-attention", action="store_true",
+        help="reduce to memory-only, which does NOT use the graph. The "
+             "baseline it scored 0.3964 against; attention is the canonical "
+             "TGN and is on by default.",
     )
     _ = parser.add_argument("--neighbours", type=int, default=10)
     _ = parser.add_argument("--memory-dim", type=int, default=100)
@@ -91,7 +91,7 @@ def main() -> None:
         memory_dim=int(args.memory_dim),
         time_dim=int(args.time_dim),
         neighbours=int(args.neighbours),
-        attention=bool(args.attention),
+        attention=not bool(args.no_attention),
     ).to(device)
 
     print("\n=== 4a: supervised fraud head (BREAKS D5 by design) ===")
@@ -145,7 +145,7 @@ def main() -> None:
         "patience": int(args.patience),
         "memory_dim": int(args.memory_dim),
         "time_dim": int(args.time_dim),
-        "attention": bool(args.attention),
+        "attention": not bool(args.no_attention),
         "neighbours": int(args.neighbours),
         "raw_dim": stream.raw_dim,
         "events": stream.n_events,

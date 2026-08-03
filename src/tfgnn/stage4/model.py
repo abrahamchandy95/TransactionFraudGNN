@@ -236,7 +236,11 @@ class TemporalFraudModel(nn.Module):
         memory_dim: int = 100,
         time_dim: int = 100,
         neighbours: int = 10,
-        attention: bool = False,
+        # ON by default. The TGN paper's model IS memory + graph attention;
+        # memory-only is a REDUCED variant, and it is also the variant that
+        # does not use the graph at all. Defaulting it off made Stage 4 a
+        # temporal sequence model, which defeats the point.
+        attention: bool = True,
     ) -> None:
         super().__init__()
         self.space = space
