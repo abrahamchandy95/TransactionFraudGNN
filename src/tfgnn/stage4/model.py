@@ -73,11 +73,51 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor, nn
+from torch_geometric.nn import TransformerConv
 from torch_geometric.nn.models.tgn import (
     IdentityMessage,
     LastAggregator,
+    LastNeighborLoader,
     TGNMemory,
 )
+
+
+class ChunkedTGNMemory(TGNMemory):
+    """TGNMemory with the num_nodes-sized transients bounded.
+
+    PyG's TGNMemory is correct but allocates as though num_nodes is small. A
+    2026-08-03 measurement put the SHIPPED cost at 11,406 B/node against an
+    irreducible 400 B/node for the memory table itself -- capping a 24 GB card
+    at ~1.9M nodes when the table alone would allow ~54M. Almost all of the
+    difference is transient, and this subclass bounds the worst of it.
+
+    THE FLUSH. `train(mode=False)` calls `_update_memory(arange(num_nodes))`,
+    materialising every node's message in one shot. Measured at 8,249 B/node
+    and FLAT in N -- 24x the resident table, allocated once per epoch by the
+    eval switch. Chunking makes it a constant instead of a term in N.
+
+    Left alone deliberately: `msg_store`'s per-node dict (a packing change that
+    would fork more of PyG than is wise) and the scatter `dim_size` at
+    tgn.py:147 (a batch-local dim_size changes index semantics and needs its
+    own measurement). Both are recorded in SUMMARY.md as open.
+    """
+
+    #: Nodes flushed per slice. 100k x ~8.2 KB is ~825 MB of transient,
+    #: constant regardless of graph size.
+    flush_chunk: int = 100_000
+
+    def train(self, mode: bool = True) -> "ChunkedTGNMemory":
+        if self.training and not mode:
+            # Same flush PyG performs, in slices. Order does not matter: each
+            # node's update reads only its own message store.
+            total = self.memory.size(0)
+            for start in range(0, total, self.flush_chunk):
+                stop = min(start + self.flush_chunk, total)
+                index = torch.arange(start, stop, device=self.memory.device)
+                self._update_memory(index)
+            self._reset_message_store()
+        # Skip TGNMemory.train's own flush; nn.Module.train does the rest.
+        return nn.Module.train(self, mode)  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)
@@ -96,6 +136,47 @@ class NodeSpace:
 
     def merchant(self, index: Tensor) -> Tensor:
         return index + self.n_cards
+
+
+class GraphAttentionEmbedding(nn.Module):
+    """THE PIECE THAT MAKES STAGE 4 A GRAPH MODEL RATHER THAN A SEQUENCE MODEL.
+
+    Memory alone reads two vectors per transaction and updates them. It uses
+    NO neighbourhood: graph structure enters only through which pairs happen to
+    co-occur. That is a temporal model with per-entity state, not a GNN, and
+    saying otherwise would have been the easiest overclaim in this project.
+
+    This attends over each node's recent neighbours, so a card's representation
+    depends on WHICH merchants it has lately touched and when. The edge feature
+    is a time encoding of (t_seed - t_edge), which is what lets attention
+    prefer recent neighbours over old ones -- the neural generalisation of
+    row_pair_gap_seconds, the 15.3%-of-gain feature Stage 3 measured.
+
+    NO FAN-OUT CAP IS NEEDED, and that is the structural difference from Stage
+    2. The neighbourhood is LAST-N by construction, so the merchant reaching
+    51% of cards contributes at most N edges like any other node. Stage 2 had
+    to cap because a k-hop expansion from any card reached that hub and then
+    most of the graph.
+    """
+
+    def __init__(self, memory_dim: int, time_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.time_encoder = nn.Linear(1, time_dim)
+        self.conv = TransformerConv(
+            memory_dim, out_dim // 2, heads=2, dropout=0.1, edge_dim=time_dim
+        )
+
+    def forward(
+        self, memory: Tensor, last_update: Tensor, edge_index: Tensor, t: Tensor
+    ) -> Tensor:
+        # Relative time, not absolute: an absolute stamp is a calendar proxy on
+        # a temporally split dataset, which is the mistake t_year made in
+        # Stage 1 and cost 0.011 AUC-PR to undo.
+        # t is PER EDGE, not per node: edge_index[0] indexes edges, so a
+        # per-node t mismatches the moment a batch has more nodes than edges
+        # -- which the very first batch does, with zero neighbours.
+        rel = (last_update[edge_index[0]] - t).to(memory.dtype).unsqueeze(-1)
+        return self.conv(memory, edge_index, self.time_encoder(rel))
 
 
 class FraudHead(nn.Module):
@@ -145,16 +226,29 @@ class TemporalFraudModel(nn.Module):
         raw_dim: int,
         memory_dim: int = 100,
         time_dim: int = 100,
+        neighbours: int = 10,
+        attention: bool = True,
     ) -> None:
         super().__init__()
         self.space = space
-        self.memory = TGNMemory(
+        self.attention = attention
+        self.memory = ChunkedTGNMemory(
             num_nodes=space.total,
             raw_msg_dim=raw_dim,
             memory_dim=memory_dim,
             time_dim=time_dim,
             message_module=IdentityMessage(raw_dim, memory_dim, time_dim),
             aggregator_module=LastAggregator(),
+        )
+        # LAST-N adjacency, advanced by insert() as the stream is consumed and
+        # seeded per window from tgn_window_neighbors. O(nodes * N), which the
+        # 2026-08-03 sizing put at 168 B/node at N=10 -- affordable up to ~31M
+        # nodes, and the project has no intention of exceeding that.
+        self.neighbours = LastNeighborLoader(space.total, size=neighbours)
+        self.embedder = (
+            GraphAttentionEmbedding(memory_dim, time_dim, memory_dim)
+            if attention
+            else None
         )
         self.head = FraudHead(memory_dim, raw_dim)
 
@@ -165,6 +259,7 @@ class TemporalFraudModel(nn.Module):
         state derived from the whole stream, including its own future.
         """
         self.memory.reset_state()
+        self.neighbours.reset_state()
 
     def detach(self) -> None:
         """Cut the graph between batches so backprop does not walk the whole
@@ -205,14 +300,37 @@ class TemporalFraudModel(nn.Module):
         dst = self.space.merchant(merchant_index)
 
         # --- read: memory as it stood BEFORE these events ---
-        nodes = torch.cat([src, dst])
-        memory, _ = self.memory(nodes)
-        card_memory = memory[: src.numel()]
-        merchant_memory = memory[src.numel() :]
+        seeds = torch.cat([src, dst])
+        if self.embedder is None:
+            memory, _ = self.memory(seeds)
+            card_memory = memory[: src.numel()]
+            merchant_memory = memory[src.numel() :]
+        else:
+            # n_id is the seeds PLUS their sampled neighbours; the loader's
+            # assoc maps global ids into this batch-local block, which is the
+            # "fresh ids every pass" rule -- a cached global table would pin
+            # memory proportional to the whole graph.
+            n_id, edge_index, e_id = self.neighbours(seeds.cpu())
+            n_id = n_id.to(seeds.device)
+            memory, last_update = self.memory(n_id)
+            embedded = self.embedder(
+                memory,
+                last_update,
+                edge_index.to(seeds.device),
+                event_time[0].repeat(edge_index.size(1)),
+            )
+            # _assoc, not assoc: PyG names it private but __call__ populates
+            # it as the global -> batch-local map and there is no public
+            # accessor. Pinned here so a PyG upgrade fails loudly.
+            local = self.neighbours._assoc[seeds.cpu()].to(seeds.device)
+            card_memory = embedded[local[: src.numel()]]
+            merchant_memory = embedded[local[src.numel() :]]
+
         logits = self.head(card_memory, merchant_memory, raw)
 
         # --- write: only now do these events exist ---
         self.memory.update_state(src, dst, event_time, raw)
+        self.neighbours.insert(src.cpu(), dst.cpu())
         return logits
 
     @torch.no_grad()

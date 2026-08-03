@@ -62,6 +62,12 @@ def main() -> None:
         help="epochs without a val AUC-PR gain before stopping",
     )
     _ = parser.add_argument("--batch-size", type=int, default=4096)
+    _ = parser.add_argument(
+        "--no-attention", action="store_true",
+        help="memory-only TGN, no neighbourhood aggregation (the baseline "
+             "attention must beat to justify itself)",
+    )
+    _ = parser.add_argument("--neighbours", type=int, default=10)
     _ = parser.add_argument("--memory-dim", type=int, default=100)
     _ = parser.add_argument("--time-dim", type=int, default=100)
     _ = parser.add_argument("--lr", type=float, default=1e-3)
@@ -83,6 +89,8 @@ def main() -> None:
         raw_dim=stream.raw_dim,
         memory_dim=int(args.memory_dim),
         time_dim=int(args.time_dim),
+        neighbours=int(args.neighbours),
+        attention=not bool(args.no_attention),
     ).to(device)
 
     print("\n=== 4a: supervised fraud head (BREAKS D5 by design) ===")
@@ -136,6 +144,8 @@ def main() -> None:
         "patience": int(args.patience),
         "memory_dim": int(args.memory_dim),
         "time_dim": int(args.time_dim),
+        "attention": not bool(args.no_attention),
+        "neighbours": int(args.neighbours),
         "raw_dim": stream.raw_dim,
         "events": stream.n_events,
         "n_cards": stream.space.n_cards,
@@ -150,6 +160,8 @@ def main() -> None:
                 "events": r.events,
                 "val_aucpr": r.val_aucpr,
                 "val_roc_auc": r.val_roc_auc,
+                "median_step_ms": r.median_step_ms,
+                "wall_seconds": r.wall_seconds,
             }
             for r in history
         ],

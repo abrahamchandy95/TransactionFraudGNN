@@ -226,6 +226,16 @@ _SCRIPTS: tuple[ScriptSpec, ...] = (
         ("card_row_temporal",),
         CORE,
     ),
+    # STAGE 4. Last-N adjacency for the TGN's attention module, fetched ONCE
+    # PER WINDOW at the forward-chaining cutoffs -- not per batch, which was
+    # costed at 1.05 full relation passes per step. Driven by
+    # tfgnn.stage4.window, not by pipeline.build_calls.
+    ScriptSpec(
+        "tgn_window_neighbors",
+        "topology/tgn_window_neighbors.gsql",
+        ("tgn_window_neighbors",),
+        CORE,
+    ),
     # ---- phase 4: projections (graph_features.source: projection only) ----
     ScriptSpec(
         "card_card_with_weights",
