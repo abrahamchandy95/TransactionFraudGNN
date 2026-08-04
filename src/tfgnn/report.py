@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import textwrap
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -85,6 +86,24 @@ ARM_LABEL = {
     "raw_plus_pair_scores": "+ R-GCN pair score",
     "raw_plus_temporal_pair_scores": "+ TGN pair score",
     "raw_plus_aggregates_embeddings": "R-GCN instead of graph",
+}
+
+#: SHORT FORMS, for the one panel whose arms are CATEGORIES ON AN X AXIS rather
+#: than rows. Eight arms share ~810 px there, so ~100 px per slot, and
+#: "R-GCN instead of graph" is ~193 px at 8.5 pt -- 137 px even rotated 45deg, so
+#: no rotation angle rescues the full names. Rotation alone was the first fix
+#: tried and the labels still overlapped into mush. The bar panels keep the full
+#: labels, because a horizontal axis has the room.
+ARM_SHORT = {
+    "raw": "raw",
+    "raw_plus_aggregates": "+ agg",
+    "raw_plus_graph": "+ graph",
+    "raw_plus_embeddings": "+ R-GCN",
+    "raw_plus_temporal": "+ temporal",
+    "raw_plus_temporal_embeddings": "+ TGN",
+    "raw_plus_pair_scores": "+ R-GCN pair",
+    "raw_plus_temporal_pair_scores": "+ TGN pair",
+    "raw_plus_aggregates_embeddings": "R-GCN swap",
 }
 
 # Verdict colours, shared by the lift panel and its legend.
@@ -138,14 +157,47 @@ def _lifts(stage1: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     ]
 
 
+#: Characters per subtitle line, sized for the RIGHT-HAND column, which is the
+#: binding one: its axes start at ~0.675 of the figure, leaving ~4.4 in (~658 px
+#: at 150 dpi) to the edge, and 9 pt DejaVu Sans averages ~10.3 px per character.
+#: 60 keeps a line at ~618 px with margin for the label-width drift that moves
+#: that x0 around. Too wide and the line is CLIPPED rather than merely ugly --
+#: `in_layout=False` (see _style) is what stops `bbox_inches="tight"` from
+#: growing the canvas to rescue an overrun.
+_SUBTITLE_WRAP = 60
+
+
 def _style(axis: Any, title: str, subtitle: str = "") -> None:
-    axis.set_title(title, fontsize=12.5, fontweight="bold", color=_INK, loc="left",
-                   pad=16 if subtitle else 8)
-    if subtitle:
-        axis.text(
-            0.0, 1.02, subtitle, transform=axis.transAxes, fontsize=9,
-            color=_MUTED, va="bottom", ha="left",
+    """Title, wrapped subtitle, and the spine/tick treatment shared by all panels.
+
+    ======================================================================
+    THE SUBTITLE IS WRAPPED AND EXCLUDED FROM THE LAYOUT. BOTH ARE LOAD-BEARING.
+    ======================================================================
+    This text is a child of the axes, so tight_layout counts it when sizing the
+    axes -- and shrinking an axes does not shrink a text whose width is fixed in
+    points. Given a subtitle wider than its grid cell, tight_layout shrinks until
+    it gives up: measured on 2026-08-04 at **236 px of axes in a 2025 px figure**,
+    11.6% each where ~40% was intended, with `bbox_inches="tight"` then expanding
+    the canvas to 16.38 in to catch the overflow. Every panel ended up a stamp in
+    the left third of the image with the four subtitles overprinting each other.
+
+    So: `in_layout=False` keeps tight_layout from ever seeing it, and the wrap
+    keeps it inside the cell so the saved bbox does not grow either. Fixing only
+    one of the two leaves the other failure standing.
+    """
+    lines = textwrap.wrap(subtitle, _SUBTITLE_WRAP) if subtitle else []
+    # Room for however many lines the wrap produced, or the subtitle is drawn
+    # through the title.
+    axis.set_title(
+        title, fontsize=12.5, fontweight="bold", color=_INK, loc="left",
+        pad=6 + 12 * len(lines) if lines else 8,
+    )
+    if lines:
+        text = axis.text(
+            0.0, 1.02, "\n".join(lines), transform=axis.transAxes, fontsize=9,
+            color=_MUTED, va="bottom", ha="left", linespacing=1.35,
         )
+        text.set_in_layout(False)
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
     for side in ("left", "bottom"):
@@ -210,7 +262,11 @@ def _panel_lifts(axis: Any, lifts: Sequence[Mapping[str, Any]]) -> None:
         point = _f(item.get("absolute"))
         base = ARM_LABEL.get(str(item.get("baseline")), str(item.get("baseline")))
         cand = ARM_LABEL.get(str(item.get("candidate")), str(item.get("candidate")))
-        labels.append(f"{base}\n→ {cand}")
+        # ONE LINE, not two. `f"{base}\n→ {cand}"` was right-aligned as a block
+        # with the tick BETWEEN its two lines, so nine stacked labels read as a
+        # staircase and each baseline appeared to belong to the row above it --
+        # in a panel whose entire job is "which arm was this measured against".
+        labels.append(f"{base} → {cand}")
         points.append(point)
         lower.append(max(0.0, point - low))
         upper.append(max(0.0, high - point))
@@ -230,8 +286,14 @@ def _panel_lifts(axis: Any, lifts: Sequence[Mapping[str, Any]]) -> None:
     span = (hi - lo) or 1.0
     axis.set_xlim(lo - span * 0.10, hi + span * 0.55)
     axis.set_yticks(positions)
-    axis.set_yticklabels(labels, fontsize=9)
+    axis.set_yticklabels(labels, fontsize=8)
     axis.invert_yaxis()
+    # ONE EMPTY SLOT AT THE BOTTOM, so the verdict legend sits INSIDE the axes.
+    # It used to hang at bbox_to_anchor=(1.0, -0.30) -- 30% of the axis height
+    # BELOW it -- and tight_layout does not reserve space for an artist placed
+    # outside the axes that way, so on the 2x2 grid it was drawn over the
+    # bottom row's title. Inverted, hence (larger, smaller).
+    axis.set_ylim(len(positions) + 0.7, -0.6)
     axis.set_xlabel("absolute AUC-PR lift", fontsize=9.5, color=_MUTED)
     for y, item, point in zip(positions, lifts, points):
         probability = _f(item.get("probability_candidate_better"))
@@ -239,7 +301,10 @@ def _panel_lifts(axis: Any, lifts: Sequence[Mapping[str, Any]]) -> None:
             f"{point:+.4f}  P={probability:.2f}",
             xy=(1.0, y), xycoords=("axes fraction", "data"),
             xytext=(-4, 0), textcoords="offset points",
-            ha="right", va="bottom", fontsize=8.5, color=_MUTED,
+            # CENTRED ON THE ROW, so the value column lines up with the dot it
+            # describes. va="bottom" sat it half a row high, which read as
+            # belonging to the interval above.
+            ha="right", va="center", fontsize=8.5, color=_MUTED,
         )
     handles = [
         Line2D([], [], color=_SIG, marker="o", lw=2.4, label="above zero"),
@@ -247,8 +312,7 @@ def _panel_lifts(axis: Any, lifts: Sequence[Mapping[str, Any]]) -> None:
         Line2D([], [], color=_NEG, marker="o", lw=2.4, label="below zero"),
     ]
     axis.legend(
-        handles=handles, fontsize=8.5, frameon=False, loc="lower right",
-        ncol=3, bbox_to_anchor=(1.0, -0.30),
+        handles=handles, fontsize=8.5, frameon=False, loc="lower right", ncol=3,
     )
     _style(
         axis, "Lifts, with paired 95% intervals",
@@ -267,7 +331,7 @@ def _panel_threshold(axis: Any, arms: Sequence[tuple[str, dict[str, Any]]]) -> N
         if not isinstance(at, Mapping):
             continue
         typed = cast("Mapping[str, Any]", at)
-        labels.append(ARM_LABEL.get(name, name))
+        labels.append(ARM_SHORT.get(name, ARM_LABEL.get(name, name)))
         precision.append(_f(typed.get("precision")))
         recall.append(_f(typed.get("recall")))
         f1.append(_f(typed.get("f1")))
@@ -284,9 +348,18 @@ def _panel_threshold(axis: Any, arms: Sequence[tuple[str, dict[str, Any]]]) -> N
             color=colour, label=label,
         )
     axis.set_xticks(positions)
-    axis.set_xticklabels(labels, fontsize=9)
+    # SHORT LABELS (ARM_SHORT) AND ROTATED. Eight arms share ~810 px here, so a
+    # slot is ~100 px; the full names need 137-193 px at any angle that stays
+    # legible. rotation_mode="anchor" is what puts the END of each label under
+    # its own tick instead of its centre -- without it every label drifts left
+    # of the bars it names.
+    axis.set_xticklabels(
+        labels, fontsize=8.5, rotation=30, ha="right", rotation_mode="anchor"
+    )
     axis.set_ylabel("score", fontsize=9.5, color=_MUTED)
-    axis.set_ylim(0, max(precision + recall + f1 + [0.1]) * 1.25)
+    # 1.35 not 1.25: the legend sits at upper left inside the axes and eight
+    # arms put a tall precision bar there.
+    axis.set_ylim(0, max(precision + recall + f1 + [0.1]) * 1.35)
     axis.legend(fontsize=8.5, frameon=False, ncol=3, loc="upper left")
     _style(
         axis, "At the operating threshold",
@@ -339,10 +412,18 @@ def _panel_loss(axis: Any, stage2: Mapping[str, Any]) -> bool:
     # Annotate the training curve only: two sets of labels on one axis
     # collide at exactly the interesting moment, when the curves converge.
     for x, y in zip(epochs, losses):
+        # Epoch 1 sits ON the y axis, so a centred label puts half its width over
+        # the tick labels. Left-align that one and centre the rest.
+        first = x == epochs[0]
         axis.annotate(
-            f"{y:.4f}", xy=(x, y), xytext=(0, 8), textcoords="offset points",
-            ha="center", fontsize=8.5, color=_MUTED,
+            f"{y:.4f}", xy=(x, y), xytext=(2 if first else 0, 8),
+            textcoords="offset points",
+            ha="left" if first else "center", fontsize=8.5, color=_MUTED,
         )
+    # HEADROOM FOR THE FIRST ANNOTATION. Epoch 1 is the highest loss and its
+    # label is offset 8 pt ABOVE the point, so on the default tight autoscale it
+    # is drawn outside the axes and lands in the subtitle.
+    axis.margins(y=0.14)
     guarantee = str(stage2.get("temporal_guarantee", "unknown"))
     _style(
         axis,

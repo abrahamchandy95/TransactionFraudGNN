@@ -81,7 +81,7 @@ Postgres  ──►  TigerGraph
     ┌───────────────────────┼───────────────────────┬──────────────────┐
     ▼                       ▼                       ▼                  ▼
 export_transaction_rows  card_row_temporal   export_graph_edges   tgn_window_neighbors
-  (fact table)           (Stage 3, once)       (Stage 2)         (installed, NOT called)
+  (fact table)           (Stage 3, once)       (Stage 2)         (NOT used, future scope)
     │                       │                       │                  ┆
     └───────────┬───────────┘                       ▼                  ┆
                 ▼                              R-GCN (PyG)             ┆
@@ -89,7 +89,7 @@ export_transaction_rows  card_row_temporal   export_graph_edges   tgn_window_nei
                 │                  │                │
                 │            temb_ embeddings  cemb_/memb_ embeddings
                 │                  │                │
-                └──────────► XGBoost, 6 arms ◄──────┘
+                └──────────► XGBoost, 8 arms ◄──────┘
                                    │
                               paired bootstrap → report.png
 ```
@@ -187,8 +187,8 @@ correctness claim in the pipeline is machine-checked rather than commented.
   queries, and the column contract.
 - `scripts/smoke_stage1_offline.py` — a synthetic `FakeGraph` answering
   TigerGraph-shaped payloads, exercising 38 queries end to end through export,
-  assembly, sentinel conversion and the four arms that need no embeddings. Both
-  embedding arms skip with a `NOTE`: the smoke points `embeddings_dir` and
+  assembly, sentinel conversion and the four arms that need no embeddings. All
+  five embedding arms skip with a `NOTE`: the smoke points `embeddings_dir` and
   `temporal_embeddings_dir` at an empty workspace on purpose, so a real
   embedding table is never joined onto a synthetic matrix.
 
