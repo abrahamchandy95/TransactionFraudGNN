@@ -393,7 +393,9 @@ def fold_boundaries(
     NEVER scored") and assigns no fold >= 0, so ``fold:<k>`` cutoffs cannot
     resolve and forward chaining was blocked on a loader fix. event_seq is
     already dense and authoritative, so the boundaries were derived here
-    instead, and that is what produced the +0.0286 graph lift.
+    instead, and that is what made a measurable graph lift possible at all.
+    (This sentence quoted "+0.0286" until 2026-08-04, from a run several loads
+    old. Read the current figure from stage1_comparison.json's lifts.)
 
     WHY ``auto`` FALLS BACK SILENTLY ON FEWER THAN TWO FOLDS BUT NOT ON A COUNT
     MISMATCH. Zero folds, or one fold covering all of split 0, is the ABSENCE

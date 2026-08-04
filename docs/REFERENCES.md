@@ -36,7 +36,7 @@ For reference, tg-gnn is a bridge that uses TigerGraph as the graph store and tr
 
 https://developer.nvidia.com/blog/optimizing-fraud-detection-in-financial-services-with-graph-neural-networks-and-nvidia-gpus
 
-The published recipe our contract mirrors (GNN embeddings → XGBoost). On transactions-only TabFormer with a minimal card ↔ merchant graph, plain XGBoost scores **0.79 AUCPR** and the same XGBoost augmented with R-GCN node embeddings scores **0.90** — measured on TabFormer, which is not our corpus, so these are context, not our targets. Our comparison is within-dataset: raw 0.1711 → + aggregates 0.2051 → + graph 0.2150 → + temporal 0.5264. NVIDIA's 2022 implementation was DGL + RAPIDS cuDF + Triton on DGX A100. (How we mirror it — and where we deliberately differ — is in [`DECISIONS_DRAFT.md`](DECISIONS_DRAFT.md).)
+The published recipe our contract mirrors (GNN embeddings → XGBoost). On transactions-only TabFormer with a minimal card ↔ merchant graph, plain XGBoost scores **0.79 AUCPR** and the same XGBoost augmented with R-GCN node embeddings scores **0.90** — measured on TabFormer, which is not our corpus, so these are context, not our targets. Our comparison is within-dataset: raw 0.1711 → + aggregates 0.2051 → + graph 0.2150 → + temporal 0.5631. NVIDIA's 2022 implementation was DGL + RAPIDS cuDF + Triton on DGX A100. (How we mirror it — and where we deliberately differ — is in [`DECISIONS_DRAFT.md`](DECISIONS_DRAFT.md).)
 
 ### NVIDIA blog — "Supercharging Fraud Detection in Financial Services with GNNs" (2024, updated 2025) — additional resource
 

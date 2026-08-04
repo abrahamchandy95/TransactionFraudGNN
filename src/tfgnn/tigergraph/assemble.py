@@ -437,11 +437,18 @@ def inductive_reach(matrix_root: Path) -> dict[str, object]:
     function of its features and neighborhood, so an unseen 2019 card is
     scored by the same function as a 2016 one."
 
-    The code satisfies that. The DATA has never tested it: measured on the
-    2026-07-30 load, every card and merchant at test time also appears in
-    training, so the inductive path is satisfied by construction and never
-    exercised. An inductive claim on that data is an assumption, not a result.
-    This turns it into a number that either backs the claim or does not.
+    The code satisfies that. WHETHER THE DATA EXERCISES IT IS A MEASUREMENT, and
+    this function is the measurement. Read on 2026-08-04: 5,287 of 12,868 test
+    cards (41.1%) never appear in training, and 552,579 of 1,519,190 test rows
+    (36.4%) carry a card or merchant the training set never saw. So the inductive
+    claim is BACKED on this data.
+
+    That reverses what this docstring said until 2026-08-04, which was written
+    against the 2026-07-30 load and asserted that every test entity also appeared
+    in training. It was carried forward unchecked after the load was regenerated,
+    and it read as "do not claim inductive generalisation was demonstrated" long
+    after the number said otherwise. The lesson is the reason this returns a dict
+    instead of printing: a stale prose caveat outlives the run it described.
 
     MEASURED OVER THE MATRIX, NOT THE FACT TABLE, and the difference matters:
     under forward chaining the warm-up fold is dropped during assembly. Those

@@ -286,9 +286,10 @@ class XGBoostTrainer:
 
         # TOP FEATURES BY TOTAL GAIN. Added 2026-08-03 because nothing in this
         # repo reported them, and the first time an arm moved by a suspicious
-        # amount -- raw_plus_temporal at +0.3115 against +0.0098 for the whole
-        # 37-column graph family -- there was no way to ask WHICH feature did
-        # it. A large lift from a velocity count is a credible fraud result; a
+        # amount -- raw_plus_temporal gaining two orders of magnitude more than
+        # the whole graph family, measured then at +0.3115 against +0.0098 and
+        # since at +0.3482 against the same +0.0098 -- there was no way to ask
+        # WHICH feature did it. A large lift from a velocity count is a credible fraud result; a
         # large lift from a tenure or first-seen quantity is a CALENDAR PROXY
         # on a temporally split dataset, and systemprompt already disqualified
         # first_seen_unix_time as a node feature for exactly that. Those two
@@ -793,8 +794,11 @@ def run_all(
 
     # THE GNN LIFT, and only when Stage 2 actually ran. Its base is
     # raw_plus_graph, NOT raw: the GNN's credit is what it adds ON TOP OF the
-    # hand-specified graph features, and basing it on raw would fold the entire
-    # +0.0286 graph lift into the GNN's number.
+    # hand-specified graph features, and basing it on raw would fold the ENTIRE
+    # graph lift into the GNN's number. No figure is quoted here on purpose --
+    # this comment carried "+0.0286" from a superseded run long after the same
+    # lift measured otherwise. The `raw -> raw_plus_graph` entry emitted a few
+    # lines above IS that number, computed from the run in hand.
     # THE TEMPORAL LIFT (Stage 3). Same base as the GNN lift, deliberately:
     # raw_plus_temporal and raw_plus_embeddings are SIBLINGS off
     # raw_plus_graph, which is what makes the four-stage 2x2 legible -- one

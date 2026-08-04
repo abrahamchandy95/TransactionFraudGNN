@@ -8,19 +8,29 @@ comparable at all.
 ======================================================================
 WHAT STAGE 1 ALREADY DOES, SO THE DIFFERENCE IS CLEAR
 ======================================================================
-Stage 1's 25 graph columns are HAND-SPECIFIED scalar summaries: pagerank,
-cc_degree, community size, distance from home. A human chose what about a
-neighborhood matters and a GSQL traversal computed it.
+Stage 1's graph block is HAND-SPECIFIED scalar summaries: pagerank, cc_degree,
+community size, distance from home. A human chose what about a neighborhood
+matters and a GSQL traversal computed it. 37 such columns are DEFINED in
+features_meta; 16 survive the train-fitted drop of constant and all-NaN columns,
+which is what the `+ graph` arm actually trains on. Quote the surviving count
+from an arm's `n_features`, never a number written here.
 
 Stage 2 replaces that choice with a LEARNED one: `out_dim` floats per entity,
 where the R-GCN decided what to encode. The join mechanics are identical -- both
 end up as float columns keyed on card_number / merchant_id -- which is exactly
 what makes the lift attributable to the learning rather than to the plumbing.
 
-*** THE STAGE 2 ARM MUST BE MEASURED AGAINST 0.2757, NOT 0.1919. ***
-Stage 1's graph arm reached 0.2757 test AUCPR after geography and forward
-chaining. Any Stage 2 write-up that quotes an earlier baseline overstates the
-GNN by up to 0.08 AUCPR, which is larger than the entire graph lift.
+*** THE STAGE 2 ARM IS MEASURED AGAINST `+ graph`, NOT AGAINST `raw`. ***
+The candidate is a strict SUPERSET of the graph arm -- every graph column plus
+128 embedding dimensions -- so the graph arm is the only baseline that isolates
+the GNN. Against `raw` the same arm reads about +0.02 and looks like a win, but
+that is the inherited graph columns being credited to the encoder.
+
+Read the two numbers from `artifacts/stage1/stage1_comparison.json`, not from
+here. This block used to name them inline ("must be measured against 0.2757, not
+0.1919") and both had drifted: 0.2757 was a superseded graph-arm score, and
+0.1919 is now the R-GCN arm's own result -- so the sentence warned against
+comparing to a stale figure while itself supplying one.
 
 ======================================================================
 *** THE EMBEDDING INHERITS EVERY LEAK RULE THE FEATURES HAVE ***

@@ -88,11 +88,15 @@ no history. NOT first_seen_* (calendar proxies: the model would learn "cards
 first seen later are riskier") and NOT fastrp (computed on degenerate
 Card_Card).
 
-Measured caveat to keep in view: on this dataset every card and merchant
-present at test time was already seen in training, so the inductive property
-is real in the CODE but not yet exercised by the DATA. Merchant and card churn
-upstream would change that; until then, do not claim inductive generalisation
-was demonstrated, only that no architecture prevents it.
+THE INDUCTIVE PROPERTY IS EXERCISED BY THE DATA, not merely permitted by the
+code. `assemble.inductive_reach`, read on 2026-08-04: 41.1% of test cards
+(5,287 of 12,868) never appear in training, and 36.4% of test rows carry a card
+or merchant the training set never saw.
+
+This paragraph said the opposite until 2026-08-04 -- "not yet exercised by the
+DATA ... do not claim inductive generalisation was demonstrated" -- which was
+true of the 2026-07-30 load and was never revisited after the load changed.
+Cite the number from `inductive_reach`, never this comment.
 """
 
 from __future__ import annotations
