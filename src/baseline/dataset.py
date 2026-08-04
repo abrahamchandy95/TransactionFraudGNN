@@ -254,13 +254,27 @@ def _attach_embedding_family(
         stacked[key_column] = stacked[key_column].astype("string")
         stacked["build_id"] = stacked["build_id"].astype("string")
 
-        # COLUMN BY COLUMN, not `frame.merge(...)`. A left merge builds a whole
-        # second frame before releasing the first, so peak memory is ~2x the
-        # result -- and the result is large: 22.5M rows x 200 float32 columns is
-        # 18 GB for the TGN family alone. The merge form OOM-killed a lift run on
-        # 2026-08-04 (`Killed`, SIGKILL, no traceback) the moment a second
-        # embedding family existed. Assigning per column holds one column of
-        # overhead instead of a full copy.
+        # ONE reindex, ONE concat. Neither `frame.merge` nor a per-column loop.
+        #
+        # `merge` builds a whole second frame before releasing the first, so peak
+        # is ~2x the result -- and the result is large: 22.5M rows x 200 float32
+        # columns is 18 GB for the TGN family alone. That OOM-killed a lift run on
+        # 2026-08-04 (`Killed`, SIGKILL, no traceback to read).
+        #
+        # The obvious replacement -- assigning one column at a time -- fixes the
+        # peak and breaks something else: it inserts 200 separate blocks into the
+        # BlockManager and pandas raises `PerformanceWarning: DataFrame is highly
+        # fragmented ... result of calling frame.insert many times`. Every later
+        # operation then pays for 200 blocks. `frame[cols] = matrix` fragments
+        # identically; it is the same insert path.
+        #
+        # Measured on 400k x 200 float32 (pandas 3.0.3):
+        #   per-column loop   203 blocks   peak +320.3 MB   PerformanceWarning
+        #   frame[cols] = m   203 blocks   peak +320.2 MB   PerformanceWarning
+        #   concat(axis=1)      4 blocks   peak +320.0 MB   none
+        # Copy-on-write lets concat reference the block instead of copying it, so
+        # the tidy form is also the cheap one. The block is 320 MB and peak is
+        # 320 MB: no duplication at all.
         cols = [c for c in stacked.columns if c.startswith(prefix)]
         if not cols:
             raise ValueError(
@@ -277,14 +291,22 @@ def _attach_embedding_family(
         target = pd.MultiIndex.from_arrays(
             [frame[key_column], frame["build_id"]]
         )
-        for column in cols:
-            # float32 explicitly: reindex against a MultiIndex with misses
-            # produces NaN and would otherwise promote to float64, doubling this
-            # block for no precision the model uses.
-            frame[column] = (
-                keyed[column].reindex(target).to_numpy(dtype="float32")
-            )
+        # float32 explicitly: a miss reindexes to NaN, and without the cast that
+        # can promote the block to float64 -- doubling the largest thing in the
+        # process for precision the model never uses.
+        block = keyed[cols].reindex(target).astype("float32")
         del keyed, target, stacked
+        # reindex carries `target` as the index; the concat needs frame's.
+        block.index = frame.index
+        before = len(frame)
+        frame = pd.concat([frame, block], axis=1)
+        del block
+        if len(frame) != before:
+            raise RuntimeError(
+                f"attaching {node_type} embeddings changed the row count "
+                f"{before:,} -> {len(frame):,}, which should be impossible on an "
+                "index-aligned concat."
+            )
         added.extend(cols)
 
     if added:
