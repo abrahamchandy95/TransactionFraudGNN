@@ -195,6 +195,83 @@ correctness claim in the pipeline is machine-checked rather than commented.
 Both must pass before a run. They exist because a 40-minute build is the wrong
 place to discover a renamed print key.
 
+### Inductive, not transductive — and it is not ARCHITECTURE.md that says so
+
+**Where the decision lives.** Not in `docs/ARCHITECTURE.md`, which never uses
+either word. It is `docs/DECISIONS_LEAK_CONTROL.md` **D3d**, written after the
+plan and superseding part of it. `ARCHITECTURE.md` specifies the pipeline shape;
+this is one of the things it left unstated.
+
+**And the transductive reference is AWS, not NVIDIA.** D3d is specific:
+
+> *"The widely-cited **AWS** reference implementation in this space is explicit
+> that its R-GCN is trained and tested transductively, with a learned embedding
+> for each featureless node such as IP address."*
+
+Nothing in this repository attributes a transductive setting to NVIDIA. The
+NVIDIA blogs are the source of the *methodology* mirrored here — GNN embeddings
+feeding XGBoost — and of the 0.79 / 0.90 figures that are **not** our reference
+numbers because they were measured on TabFormer.
+
+**What the two settings mean.** Transductive evaluation makes the whole graph —
+including every test node and its incident edges — available during training, so
+gradients flow along paths connecting unlabelled test nodes to labelled training
+ones. Inductive evaluation withholds test-period structure, and per D3d is *"the
+setting a deployed fraud detector actually faces."*
+
+**Why we went inductive.** Two mechanical reasons, both from D3d, and neither is
+about elegance:
+
+1. **A learnable per-node ID embedding is a lookup table.** A test-period card
+   absent from training has **no embedding at all** — not a poor one, none. The
+   model cannot score it.
+2. **The model is otherwise free to memorise node identity** rather than learn a
+   function of features and neighbourhood.
+
+**How it is enforced, in two places.** No learnable per-node ID embeddings: node
+inputs are the Stage 1 aggregate block — shared byte for byte with the XGBoost
+arms — plus a ones-vector fallback for entities with no history
+(`src/tfgnn/stage2/schema_spec.py`). And at the export, per D3d: *"a training-fold
+export contains only topology below that fold's cutoff, so it is inductive by
+construction… Residency in the database is fine; the **export** is where
+inductivity is reconstructed."* The control table carries
+`is_inductive_export` and `learnable_id_embeddings_used`, the latter required to
+be FALSE.
+
+**What it buys.**
+
+- **Cold start.** A card first seen in production is scored by the same function
+  as one seen for years. That is the deployment case, not an edge case.
+- **No identity shortcut.** The model cannot reach a good training loss by
+  memorising which nodes are which.
+- **One less leak channel.** Transductive training lets gradient signal travel
+  from labelled training nodes to unlabelled test nodes through shared structure;
+  withholding test-period topology closes that path.
+- **It is what makes Stage 4a coherent.** An at-arrival scorer reads memory that
+  is a function of *events*, not of an identity looked up in a table — so the
+  same model scores a brand-new card on its first transaction.
+
+**What it costs:** the architectures it rules out. D3d says so directly — *"it
+eliminates some architectures outright"* — including the AWS-style R-GCN with
+per-node embeddings for featureless vertices.
+
+**One number to reconcile before quoting this.** §2 reports test as **36.4%
+inductive** (card 35.6%, merchant 1.2%), which would mean the setting is
+exercised by the data. `docs/STAGE1_RUNBOOK.md` carries a caveat stamped to the
+**2026-07-30** load saying the opposite — every evaluated card and merchant was
+also trained on, so the requirement was *"satisfied in the code and never
+exercised by the data."* Those cannot both describe the current matrix. The
+manifest settles it:
+
+```bash
+python -c "import json;print(json.load(open('data/stage1/matrix/manifest.json'))['inductive_reach'])"
+```
+
+If the reach is non-zero, the runbook's caveat is stale and inductive
+generalisation is a **result**. If it is zero, 36.4% is stale and the setting is
+a property of the code only. Do not make an inductive claim until that command
+has been run.
+
 ### Sentinels: −1 means "not computed", never 0
 
 Every build-scoped numeric defaults to −1 and reaches XGBoost as **NaN**. Zero
@@ -360,6 +437,13 @@ depends on whether you have 22M rows or 22B.
 
 **Synthetic data.** Magnitudes reflect the generator. The *ordering* of the six
 arms transfers; 0.5631 does not.
+
+**The inductive setting may not be exercised.** The code satisfies D3d — no
+learnable per-node ID embeddings, topology withheld at the export — but whether
+the *data* ever tests it is a separate question, and §4 records a contradiction
+between §2's 36.4% and a runbook caveat saying the reach was zero. Until
+`inductive_reach` is read from the manifest, treat inductivity as a property of
+the architecture and not as a demonstrated result.
 
 **Deep and narrow; a bank is shallow and wide.** 8,000 parties over 20 years,
 against 50M customers over 18 months of retention. `row_card_tenure_seconds`
