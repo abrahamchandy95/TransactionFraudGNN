@@ -704,14 +704,22 @@ def run_all(
 
     # rgcn and rgcn_pair read one directory; pairing them keeps the load count at
     # one per encoder rather than one per family.
+    # ONLY THE FAMILIES A PLANNED ARM ACTUALLY NEEDS. Requesting both members of
+    # a pair unconditionally would join the wide block for a group that contains
+    # only the pair-score arm -- 16.8 GiB of TGN columns to serve three derived
+    # ones, which is the precise thing `--exclude raw_plus_temporal_embeddings`
+    # is meant to avoid.
     merged: dict[frozenset[str], list[str]] = {}
     for encoder, pair in (
         (dataset.RGCN_FAMILY, dataset.RGCN_PAIR_FAMILY),
         (dataset.TGN_FAMILY, dataset.TGN_PAIR_FAMILY),
     ):
-        variants = by_family.pop(encoder, []) + by_family.pop(pair, [])
-        if variants:
-            merged[frozenset({encoder, pair})] = variants
+        wide = by_family.pop(encoder, [])
+        narrow = by_family.pop(pair, [])
+        if not wide and not narrow:
+            continue
+        needed = {family for family, arms in ((encoder, wide), (pair, narrow)) if arms}
+        merged[frozenset(needed)] = wide + narrow
     for family, variants in by_family.items():
         merged[frozenset({family})] = variants
 
