@@ -151,14 +151,30 @@ def _forward_chaining_encode(
     encoded = np.full(len(train), np.nan, dtype="float64")
     blocks = np.array_split(order, max(2, n_folds))
 
+    # NARROWED TO THE TWO COLUMNS THIS ACTUALLY READS, once, before the loop.
+    #
+    # The loop used to do `history = train.iloc[np.concatenate(seen)]` on the FULL
+    # partition frame and then touch only `history[TARGET]` and `history[column]`.
+    # `train` here is the whole assembled training partition -- every fact,
+    # aggregate, graph, temporal and EMBEDDING column -- so the copy was the frame
+    # width, and it grew with the fold: 10% of rows on the first pass, 90% on the
+    # last. On the TGN arm that is ~33 GiB to read two columns, repeated for every
+    # fold and every encoded column.
+    #
+    # It is also why the cost scaled with the ARM: the partition frame carries 128
+    # embedding columns on the R-GCN pass and 200 on the TGN pass, so the same
+    # loop got 56% more expensive for a variable it never looks at.
+    narrow = train[[column, TARGET]]
+
     seen: list[np.ndarray] = []
     for block in blocks:
         if seen:
-            history = train.iloc[np.concatenate(seen)]
+            history = narrow.iloc[np.concatenate(seen)]
             prior = _mean(history[TARGET])
             mapping = _te_map(history, column, smoothing, prior)
             values = train[column].iloc[block]
             encoded[block] = _encode(values, mapping, prior).to_numpy(dtype="float64")
+            del history
         seen.append(block)
 
     unencoded = int(np.isnan(encoded).sum())
@@ -256,16 +272,24 @@ def _drop_uninformative(
     if train.empty:
         return X, names, {"all_null": [], "constant": []}
 
-    counts = train.count()
-    minima = train.min(numeric_only=False)
-    maxima = train.max(numeric_only=False)
-
+    # ONE PER-COLUMN PASS, not three whole-frame reductions.
+    #
+    # `train.count()`, `train.min()` and `train.max()` each walk the entire frame
+    # and each allocate full-width intermediates -- measured at ~9.8, ~24.1 and
+    # ~24.1 GiB on the widest arm, about 58 GiB to produce three numbers per
+    # column. The same shape as the checks in `_validate` and the null report,
+    # both of which are already per column for exactly this reason.
+    #
+    # min/max are computed ONLY when the column has at least one value, which
+    # preserves the original short-circuit: an all-NaN column was classified by
+    # `count() == 0` and never reached the `min == max` comparison.
     all_null: list[str] = []
     constant: list[str] = []
     for name in names:
-        if int(cast(SupportsInt, counts[name])) == 0:
+        column = train[name]
+        if int(cast(SupportsInt, column.count())) == 0:
             all_null.append(name)
-        elif bool(minima[name] == maxima[name]):
+        elif bool(column.min() == column.max()):
             constant.append(name)
 
     dropped = {"all_null": all_null, "constant": constant}
@@ -295,12 +319,20 @@ def _drop_uninformative(
             "      one value for every training row, so no split can use it"
         )
 
-    reduced = Partitions(
-        train=X.train.loc[:, kept],
-        val=X.val.loc[:, kept],
-        test=X.test.loc[:, kept],
-    )
-    return reduced, kept, dropped
+    # DELETED IN PLACE, not selected into a new frame. `X.train.loc[:, kept]`
+    # takes every kept column into fresh arrays -- ~21.2 GiB on the widest arm to
+    # discard 23 columns out of 283. `__delitem__` routes through
+    # `BlockManager.idelete` with `only_slice=True`, so the survivors stay views
+    # on the existing blocks and only the dropped columns are released.
+    #
+    # Column ORDER is unchanged by deletion, and `kept` preserves `names` order,
+    # so the resulting frames carry exactly the columns and the order that
+    # `X.train.loc[:, kept]` produced.
+    for part in PARTS:
+        frame = X[part]
+        for name in sorted(remove):
+            del frame[name]
+    return X, kept, dropped
 
 
 def build_features(

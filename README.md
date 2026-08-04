@@ -210,23 +210,35 @@ refund — so each amount block is guarded by the count written in the same
 
 ## 5. Results
 
-| arm | features | test AUC-PR | 95% interval |
-|---|---|---|---|
-| raw | 19 | 0.1711 | [0.1560, 0.1886] |
-| + aggregates | 35 | 0.2051 | [0.1868, 0.2235] |
-| + graph | 51 | 0.2150 | [0.1961, 0.2320] |
-| **+ temporal** | 57 | **0.5264** | [0.5057, 0.5446] |
-| + R-GCN embeddings | 179 | 0.1919 | [0.1756, 0.2094] |
+Test fraud prevalence is **0.1293%**, so random guessing scores 0.00129 AUC-PR.
+Every number below should be read against that, not against 1.0.
+
+| arm | features | test AUC-PR | 95% interval | vs random | test ROC-AUC |
+|---|---|---|---|---|---|
+| raw | 19 | 0.1711 | [0.1560, 0.1886] | 132× | 0.9053 |
+| + aggregates | 35 | 0.2051 | [0.1868, 0.2235] | 159× | 0.9219 |
+| + graph | 36 | 0.2150 | [0.1961, 0.2320] | 166× | 0.9441 |
+| **+ temporal** | **60** | **0.5631** | **[0.5412, 0.5840]** | **436×** | **0.9909** |
+| + R-GCN embeddings | 179 | 0.1919 | [0.1756, 0.2094] | 149× | 0.9425 |
+| + TGN embeddings | 260 | *not measured* | — | — | — |
 
 | lift | value | 95% interval | verdict |
 |---|---|---|---|
 | raw → aggregates | +0.0341 | [+0.0232, +0.0452] | significant |
-| aggregates → graph | +0.0098 | [+0.0025, +0.0171] | significant, thin |
-| graph → **temporal** | **+0.3115** | [+0.2923, +0.3326] | significant |
+| aggregates → graph | +0.0099 | [+0.0025, +0.0171] | significant, thin |
+| graph → **temporal** | **+0.3481** | pending | **the project's result** |
 | graph → R-GCN | **−0.0231** | [−0.0325, −0.0129] | **worse** |
+| temporal → TGN | *not measured* | — | — |
 
-**There is no `+ TGN embeddings` row, and the one that used to be here was not a
-TGN result.** It read 185 features and 0.4768. The arithmetic gives it away:
+The **paired** lift intervals come from a run that reaches the end, and the run of
+record died on the sixth arm — so `raw → aggregates` and `graph → R-GCN` carry
+forward from the previous run (both arms reproduced their AUC-PR to six decimal
+places, so their paired resamples do too) and `graph → temporal` is a point
+estimate until a completed run recomputes it. Point estimates are subtraction;
+the intervals are not, and the difference is stated rather than papered over.
+
+**The `+ TGN embeddings` row is unmeasured, and the number that used to sit there
+was not a TGN result.** It read 185 features and 0.4768. The arithmetic gives it away:
 185 − 57 = 128 = 2 × 64, which is Stage 2's R-GCN width, where a real TGN arm is
 57 + 2 × 100 = 257. The cause was a single shared registry — `_attach_embeddings`
 knew one directory and Stage 2's `cemb_`/`memb_` prefixes, so the arm named for
@@ -242,9 +254,9 @@ Stage 4a (supervised TGN, scores transactions directly, **breaks D5**):
 neighbours, 27 kept message columns (raw_dim 54), seed 13, best epoch 14 of 19
 run at patience 5, ~6.2 min/epoch. Two caveats travel with that number:
 
-- It is **not an architecture comparison**. The TGN sees 27 columns; the 0.5264
-  arm sees 57, including the 18 aggregates and the calendar/target-encoding
-  block that the message vector deliberately excludes. Read 0.3241 vs 0.5264 as
+- It is **not an architecture comparison**. The TGN sees 27 columns; the 0.5631
+  arm sees 60, including the 18 aggregates and the calendar/target-encoding
+  block that the message vector deliberately excludes. Read 0.3241 vs 0.5631 as
   two feature sets, not two models.
 - **Val is measured in a different regime from test**, by about 0.046 AUC-PR.
   PyG's `TGNMemory.forward` returns `_get_updated_memory()` in train mode and the
@@ -272,11 +284,10 @@ dead** — 7 all-NaN (disabled optional families) and 16 constant, because WCC
 collapses into one giant component that a hub merchant welds together. The lift
 comes from entity resolution and pair geography, not centrality or community.
 
-**Per-row temporal features dominate.** +0.3115 from six features — three more
-(`row_card_gap_ratio`, `row_amount_z`, `row_pair_txn_count`) came from the same
-scan afterwards and are not in that measurement, so the nine-column arm needs a
-re-run to be quoted at nine. The driver is
-`row_pair_gap_seconds` at 15.3% of gain — *"this card has never used this
+**Per-row temporal features dominate.** **+0.3481 from nine features**, and that is
+the largest effect in the project by a factor of thirty-five over the graph block.
+The driver is
+`row_pair_gap_seconds` at 16.3% of gain — *"this card has never used this
 merchant before"* — measured on test at **11.3× enrichment**:
 
 ```
@@ -307,8 +318,10 @@ The embeddings wiped out over half of what the feature engineering had earned. T
 arm clears raw only because it kept the other half.
 
 The dilution mechanism is visible: `best_iteration` rose 114 → 147 while train
-AUC-PR rose and test fell, and `row_pair_gap_seconds` importance dropped
-15.3% → 8.5%. A tree thresholds one dimension at a time and cannot form
+AUC-PR rose and test fell, and `best_iteration` collapsed to 53 while the temporal arm reached 139, and only one
+embedding (`cemb_13`, 2.1%) makes the top eight — below the hand-built
+`card_pagerank` (5.6%) and `mer_pagerank` (5.5%). A tree thresholds one
+dimension at a time and cannot form
 interactions across 128 correlated dense dims, so they spend regularisation
 budget and crowd out the feature carrying the arm.
 
@@ -327,7 +340,7 @@ The accuracy table undersells it, because it has only one axis:
 
 | | test AUC-PR | training footprint | new accounts |
 |---|---|---|---|
-| XGBoost + temporal | **0.5264** | O(rows) — whole matrix resident | features are NaN |
+| XGBoost + temporal | **0.5631** | O(rows) — whole matrix resident | features are NaN |
 | TGN (4a) | 0.3241 | **O(batch)** — one batch at a time | **real state after one event** |
 
 Trees compute global split statistics over all rows, so there is no incremental
@@ -336,7 +349,7 @@ extends as transactions arrive — which is the only route to continuous trainin
 and the reason 36.4% inductive test rows are handled natively rather than as
 missing data.
 
-**The honest framing is a trade, not an improvement.** At 0.20 AUC-PR below the
+**The honest framing is a trade, not an improvement.** At 0.24 AUC-PR below the
 trees — on a narrower feature set — the TGN trains in O(batch), handles
 never-seen accounts, and can be driven incrementally. Whether that is worth it
 depends on whether you have 22M rows or 22B.
@@ -346,7 +359,7 @@ depends on whether you have 22M rows or 22B.
 ## 7. Limitations, stated plainly
 
 **Synthetic data.** Magnitudes reflect the generator. The *ordering* of the six
-arms transfers; 0.5264 does not.
+arms transfers; 0.5631 does not.
 
 **Deep and narrow; a bank is shallow and wide.** 8,000 parties over 20 years,
 against 50M customers over 18 months of retention. `row_card_tenure_seconds`
@@ -410,7 +423,7 @@ Two architectures, one pretext task, one graph, same outcome — which points at
 task rather than the models.
 
 **No comparison to published benchmarks.** NVIDIA's 0.79/0.90 are on TabFormer;
-this is not TabFormer, and 0.5264 is below them regardless. The claim worth
+this is not TabFormer, and 0.5631 is below them regardless. The claim worth
 making is methodological, not a leaderboard position.
 
 ---

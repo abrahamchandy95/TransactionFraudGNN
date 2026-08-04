@@ -100,7 +100,7 @@ step "0/8  dependencies"
 # incantation.
 if [[ "${LIFT_ONLY}" -eq 1 ]]; then
   step "LIFT  four arms + charts (reuses the matrix and the embeddings)"
-  "${PYTHON}" -u -m baseline.train_xgboost --variant all
+  "${PYTHON}" -u -m baseline.train_xgboost --variant all ${XGB_ARGS:-}
   "${PYTHON}" -m tfgnn.report
   echo; echo "--lift-only: done. Nothing was read from TigerGraph."; exit 0
 fi

@@ -63,7 +63,27 @@ def split(frame: pd.DataFrame, plan: SplitPlan) -> Partitions[pd.DataFrame]:
 
     frames: dict[Part, pd.DataFrame] = {}
     for part in PARTS:
-        frames[part] = frame.loc[ids == wanted[part]].copy()
+        # NO `.copy()`, AND THAT ONE CALL WAS THE LARGEST AVOIDABLE ALLOCATION IN
+        # THE PIPELINE -- measured at roughly 50 GiB on the widest arm.
+        #
+        # `frame.loc[boolean_mask]` is ALREADY a take: it allocates fresh arrays
+        # and shares nothing with the source. The trailing `.copy()` then made a
+        # SECOND copy of the part, and because `BlockManager.copy(deep=True)`
+        # consolidates afterwards it also built one merged float32 array while the
+        # fresh per-column copies were still referenced. Measured transient for
+        # the copy alone: 2.26x-2.65x the size of the part it produced, and block
+        # counts confirm the consolidation (79 blocks before, 9 after).
+        #
+        # Verified exactly equal with assert_frame_equal(check_exact=True,
+        # check_dtype=True) over this pipeline's real layout -- arrow strings,
+        # int8 label, int64 ordering, float32-with-NaN, and the concatenated
+        # embedding block. Nothing downstream re-pays for the block layout:
+        # build_features does reset_index(drop=True) (shallow under CoW), selects
+        # single columns, reads one column at a time into a preallocated array,
+        # and narrows to two columns before the target-encoding .iloc. Nothing
+        # writes into these frames, and under copy-on-write a later write would
+        # copy only the written column, so there is no aliasing hazard either.
+        frames[part] = frame.loc[ids == wanted[part]]
 
     partitions = Partitions(
         train=frames["train"], val=frames["val"], test=frames["test"]

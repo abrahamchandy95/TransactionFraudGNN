@@ -552,8 +552,19 @@ def _lift(
 
 
 def run_all(
-    config: Config, partitions: Partitions[pd.DataFrame] | None = None
+    config: Config,
+    partitions: Partitions[pd.DataFrame] | None = None,
+    exclude: frozenset[str] = frozenset(),
 ) -> _Comparison:
+    """Train every available arm and report each lift with a paired interval.
+
+    ``exclude`` DROPS NAMED ARMS, and it exists so that skipping one does not
+    require moving artifacts on disk. The alternative I suggested first was
+    `mv artifacts/stage4/embeddings ...`, which is worse than it looks: the skip
+    then depends on a filesystem state nobody records, the run's own output cannot
+    say why the arm is missing, and putting the directory back is a step someone
+    will forget. A flag is in the command line, in the log, and in the JSON.
+    """
     stage1 = _STAGE1_ADAPTER.validate_python(_config_value(config, "stage1"))
     seed = _SEED_ADAPTER.validate_python(_config_value(config, "seed"))
     evaluation = stage1["evaluation"]
@@ -609,15 +620,20 @@ def run_all(
     planned = [
         variant
         for variant in VARIANTS
-        if variant not in _REQUIRES or _REQUIRES[variant][0] in available
+        if variant not in exclude
+        and (variant not in _REQUIRES or _REQUIRES[variant][0] in available)
     ]
     for variant, (family, directory, command) in _REQUIRES.items():
+        if variant in exclude:
+            continue
         if family not in available:
             print(
                 f"\nNOTE skipping {variant}: no embeddings found in "
                 f"{directory}. Run `{command}` and re-run this trainer to add "
                 "that arm."
             )
+    for variant in sorted(exclude):
+        print(f"\nNOTE excluding {variant}: asked for with --exclude.")
 
     # Group the plan: arms needing no family ride along with the first group.
     groups: list[tuple[frozenset[str], list[str]]] = []
@@ -831,6 +847,14 @@ def main() -> None:
         description="Stage 1: XGBoost over the assembled TigerGraph matrix"
     )
     _ = parser.add_argument("--variant", choices=_CLI_VARIANTS, default="all")
+    _ = parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        choices=[v for v in _CLI_VARIANTS if v != "all"],
+        help="drop an arm from --variant all. Repeatable. Recorded in the run's "
+             "output, unlike moving its artifacts out of the way.",
+    )
     args = parser.parse_args()
 
     dataset.watch_memory()
@@ -849,7 +873,7 @@ def main() -> None:
         # took the process past the machine. The marker for it never printed
         # because SIGKILL arrived first, which made the death look like it
         # happened in code that allocates nothing.
-        _ = run_all(config)
+        _ = run_all(config, exclude=frozenset(cast("list[str]", args.exclude)))
     else:
         # One variant needs at most one family; loading the other is pure cost.
         needs = {
