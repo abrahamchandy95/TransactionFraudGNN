@@ -45,7 +45,7 @@ import numpy as np
 import pandas as pd
 from pydantic import TypeAdapter
 
-from baseline.types import PARTS, Partitions, Variant
+from baseline.types import PARTS, Part, Partitions, Variant
 from common.config import load_config
 from tfgnn.features_meta import FACT_FEATURES, LABEL, variant_columns
 
@@ -343,8 +343,27 @@ def build_features(
                 "queries were enabled."
             )
         for part in PARTS:
-            block = frames[part][dimension_columns].astype("float32")
-            values = block.to_numpy(copy=False)
+            # FILLED COLUMN BY COLUMN INTO ONE PREALLOCATED float32 ARRAY, not
+            # `frames[part][cols].astype("float32")`.
+            #
+            # That expression makes TWO full copies: the selection materialises a
+            # mixed-dtype frame, then astype materialises a float32 one. On the
+            # train split of the TGN arm -- 19.6M rows x 264 dimension columns,
+            # 200 of them already float32 and 64 of them float64 -- that is
+            # 23.9 GiB followed by 19.3 GiB. Together with the concat, the
+            # reindex below and XGBoost's own DMatrix it summed to ~134 GiB on a
+            # 138 GiB box, and the OOM killer took the process with no traceback.
+            # One allocation of 19.3 GiB replaces the pair.
+            values = np.empty(
+                (len(frames[part]), len(dimension_columns)), dtype="float32"
+            )
+            for index, column in enumerate(dimension_columns):
+                values[:, index] = frames[part][column].to_numpy(
+                    dtype="float32", na_value=np.nan
+                )
+            block = pd.DataFrame(
+                values, columns=dimension_columns, index=frames[part].index
+            )
             finite = np.isfinite(values)
             # NaN is expected and passed through. inf and accumulator-default
             # magnitudes are not: both are silent and time-correlated.
@@ -358,10 +377,24 @@ def build_features(
             blocks[part].append(block)
         names.extend(dimension_columns)
 
+    def _combine(part: Part) -> pd.DataFrame:
+        """Concatenate one part's blocks, reordering only if it is needed.
+
+        `names` is extended in the same order the blocks are appended, so the
+        concat already produces that column order and the unconditional
+        `.reindex(columns=names)` this replaces was a no-op that copied the whole
+        matrix -- 19.3 GiB on the TGN arm's train split. Checked rather than
+        assumed: if a future edit appends a block without extending `names` in
+        step, the reindex still runs and the arm still gets the right columns.
+        """
+        combined = pd.concat(blocks[part], axis=1)
+        blocks[part].clear()  # the blocks are now aliased by `combined`
+        if list(combined.columns) != names:
+            combined = combined.reindex(columns=names)
+        return combined
+
     X = Partitions(
-        train=pd.concat(blocks.train, axis=1).reindex(columns=names),
-        val=pd.concat(blocks.val, axis=1).reindex(columns=names),
-        test=pd.concat(blocks.test, axis=1).reindex(columns=names),
+        train=_combine("train"), val=_combine("val"), test=_combine("test")
     )
     y = Partitions(
         train=frames.train[TARGET].astype("int8"),
