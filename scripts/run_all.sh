@@ -100,7 +100,7 @@ step "0/8  dependencies"
 # incantation.
 if [[ "${LIFT_ONLY}" -eq 1 ]]; then
   step "LIFT  four arms + charts (reuses the matrix and the embeddings)"
-  "${PYTHON}" -m baseline.train_xgboost --variant all
+  "${PYTHON}" -u -m baseline.train_xgboost --variant all
   "${PYTHON}" -m tfgnn.report
   echo; echo "--lift-only: done. Nothing was read from TigerGraph."; exit 0
 fi
@@ -194,7 +194,7 @@ if [[ "${GNN_ONLY}" -eq 0 ]]; then
   "${PYTHON}" -m tfgnn.tigergraph.assemble
 
   step "8/8  Stage 1: three XGBoost arms"
-  "${PYTHON}" -m baseline.train_xgboost --variant all
+  "${PYTHON}" -u -m baseline.train_xgboost --variant all
 
   # Charts, not a table of numbers. The lift plot is drawn on an axis centred
   # on ZERO because that is the decision: an interval touching the line has not
@@ -262,7 +262,7 @@ step "STAGE 2  fourth arm + THE GNN LIFT"
 # tables case it was guarding is already handled inside the trainer, which
 # skips the arm with a NOTE and exits 0; anything that reaches this line as a
 # failure is a real one and must stop the run.
-"${PYTHON}" -m baseline.train_xgboost --variant all || \
+"${PYTHON}" -u -m baseline.train_xgboost --variant all || \
   fail "Stage 2 fourth arm (baseline.train_xgboost --variant all)"
 
 # The full picture: all four arms, every lift with its interval, and the R-GCN

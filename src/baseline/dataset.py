@@ -139,38 +139,62 @@ def _validate(frame: pd.DataFrame, require_features: bool) -> None:
     if not numeric:
         return
 
-    block = frame[numeric].to_numpy(dtype="float64", copy=False)
-    finite = np.isfinite(block)
+    # ============================================================
+    # ONE COLUMN AT A TIME. THIS WAS THE BIGGEST ALLOCATION IN THE PROJECT.
+    # ============================================================
+    # It used to be `frame[numeric].to_numpy(dtype="float64", copy=False)` over
+    # the whole feature matrix. `copy=False` is a HINT pandas cannot honour on a
+    # mixed-dtype frame -- it must copy, and it upcasts every float32 embedding
+    # column to float64 while doing it. Then isfinite/~finite/~isnan and their
+    # `&` add four bool arrays of the same shape, and np.where followed by np.abs
+    # add two more float64 copies:
+    #
+    #   R-GCN pass (196 numeric cols)   32.9 + 16.4 + 65.7 = 115 GiB
+    #   TGN pass   (268 numeric cols)   44.9 + 22.5 + 89.9 = 157 GiB
+    #
+    # On a 138 GiB box that is the OOM, and it is why the kill landed between the
+    # embedding join and the null report with no traceback. Three earlier
+    # diagnoses in this session blamed the merge, the split and build_features;
+    # all three were downstream of a check that allocated more than everything it
+    # was checking.
+    #
+    # Per column the same temporaries are ~180 MB. float64 is kept deliberately:
+    # casting to float32 would turn a genuine 1e40 into inf and report it as the
+    # wrong fault. The offending columns are now collected in the SAME pass that
+    # counts, replacing a second sweep that recomputed np.where per column.
+    infinite = 0
+    huge = 0
+    huge_columns: list[str] = []
+    for name in numeric:
+        column = frame[name].to_numpy(dtype="float64", na_value=np.nan)
+        finite = np.isfinite(column)
+        infinite += int((~finite & ~np.isnan(column)).sum())
+        over = int((np.abs(column[finite]) > _ACCUMULATOR_DEFAULT).sum())
+        if over:
+            huge += over
+            huge_columns.append(name)
 
-    infinite = int((~finite & ~np.isnan(block)).sum())
     if infinite:
         raise ValueError(
             f"{infinite:,} numeric feature values are +/-inf. A count of zero "
             "reached a divisor somewhere; find it rather than clipping it."
         )
 
-    huge = int((np.abs(np.where(finite, block, 0.0)) > _ACCUMULATOR_DEFAULT).sum())
     if huge:
-        columns = [
-            name
-            for index, name in enumerate(numeric)
-            if bool(
-                (
-                    np.abs(
-                        np.where(finite[:, index], block[:, index], 0.0)
-                    )
-                    > _ACCUMULATOR_DEFAULT
-                ).any()
-            )
-        ]
         raise ValueError(
-            f"{huge:,} values exceed 1e30 in {columns}. That is an "
+            f"{huge:,} values exceed 1e30 in {huge_columns}. That is an "
             "uninitialised MinAccum<FLOAT> reaching the matrix, and which rows "
             "get it correlates with which entities are unseen, which "
             "correlates with time."
         )
 
-    nulls = frame[numeric].isna().mean()
+    # Per column for the same reason: `frame[numeric].isna()` is a bool frame the
+    # shape of the whole matrix, 4.1 GiB on the R-GCN pass, to produce one number
+    # per column.
+    nulls = pd.Series(
+        {name: float(frame[name].isna().mean()) for name in numeric},
+        dtype="float64",
+    )
     empty = sorted(nulls.index[nulls >= 1.0].astype(str).tolist())
     if empty:
         print(

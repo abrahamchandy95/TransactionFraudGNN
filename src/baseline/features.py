@@ -357,23 +357,43 @@ def build_features(
             values = np.empty(
                 (len(frames[part]), len(dimension_columns)), dtype="float32"
             )
+            # THE CHECKS RUN PER COLUMN, INSIDE THIS LOOP. They used to run once
+            # over the whole assembled array, and that was the largest allocation
+            # in the process by a wide margin -- larger than the block being
+            # checked. On the R-GCN arm's train split (19.6M x 192 float32, a
+            # 14 GiB block) the one-shot form allocated:
+            #
+            #   isfinite bool  3.5 GiB   ~finite bool  3.5 GiB
+            #   ~isnan   bool  3.5 GiB   their &  bool  3.5 GiB
+            #   np.where       14 GiB    np.abs        14 GiB
+            #   ------------------------------------------- 56 GiB of temporaries
+            #
+            # That is what the OOM killer was taking, and it explains why the
+            # R-GCN pass died at 10.7 GiB of embeddings on a 138 GiB box. Per
+            # column the same temporaries are ~20 MB each.
+            #
+            # It also improves the diagnosis: the offending COLUMN is now named,
+            # where the one-shot check could only say "somewhere in this block".
             for index, column in enumerate(dimension_columns):
-                values[:, index] = frames[part][column].to_numpy(
+                col = frames[part][column].to_numpy(
                     dtype="float32", na_value=np.nan
                 )
+                finite = np.isfinite(col)
+                # NaN is expected and passed through. inf and accumulator-default
+                # magnitudes are not: both are silent and time-correlated.
+                if bool((~finite & ~np.isnan(col)).any()):
+                    raise ValueError(
+                        f"{part} column {column!r} contains +/-inf"
+                    )
+                if bool((np.abs(col[finite]) > 1.0e30).any()):
+                    raise ValueError(
+                        f"{part} column {column!r} contains "
+                        "accumulator-default-sized values (>1e30)"
+                    )
+                values[:, index] = col
             block = pd.DataFrame(
                 values, columns=dimension_columns, index=frames[part].index
             )
-            finite = np.isfinite(values)
-            # NaN is expected and passed through. inf and accumulator-default
-            # magnitudes are not: both are silent and time-correlated.
-            if bool((~finite & ~np.isnan(values)).any()):
-                raise ValueError(f"{part} dimension block contains +/-inf")
-            if bool((np.abs(np.where(finite, values, 0.0)) > 1.0e30).any()):
-                raise ValueError(
-                    f"{part} dimension block contains accumulator-default-sized "
-                    "values (>1e30)"
-                )
             blocks[part].append(block)
         names.extend(dimension_columns)
 
@@ -402,7 +422,16 @@ def build_features(
         test=frames.test[TARGET].astype("int8"),
     )
 
-    nulls = X.train.isna().mean()
+    # PER COLUMN, for the same reason as the finiteness checks above:
+    # `X.train.isna()` materialises a bool frame the shape of the whole matrix,
+    # 3.5 GiB on the R-GCN arm's train split, purely to print six numbers.
+    nulls = pd.Series(
+        {
+            name: float(X.train[name].isna().mean())
+            for name in cast("list[str]", X.train.columns.tolist())
+        },
+        dtype="float64",
+    )
     populated = nulls[(nulls > 0.0) & (nulls < 1.0)].sort_values(ascending=False)
     if len(populated):
         print(f"  [{variant}] training-set null fractions (passed to XGBoost as NaN):")

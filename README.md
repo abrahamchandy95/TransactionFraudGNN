@@ -46,9 +46,12 @@ That rule is why this is a comparison rather than four experiments.
 **Test is 36.4% inductive** — that share of test rows carry a card or merchant
 the training set never saw. Every result below should be read against that.
 
-**Corpus size is not a project constant.** It changed once mid-project
-(14,363 → 96,811 cards). Read it from `assert_cardinality` and
-`assert_edge_stamp`, never from prose — including this file's.
+**The corpus and the graph are fixed.** One dataset, one schema, one load —
+every arm in every table above is measured on exactly these rows, which is what
+makes the paired bootstrap a comparison rather than four experiments. The counts
+are still read from `assert_cardinality` and `assert_edge_stamp` at run time
+rather than from prose, because a gate that recounts is what proves the constant
+held.
 
 ---
 
