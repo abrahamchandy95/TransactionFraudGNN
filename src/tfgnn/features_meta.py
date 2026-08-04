@@ -595,6 +595,34 @@ def set_embedding_features(columns: list[str]) -> None:
 #: in one run.
 TEMPORAL_EMBEDDING_FEATURES: list[str] = []
 
+#: Pair-interaction columns derived from an embedding family: dot product,
+#: cosine and L2 distance between a row's card and merchant vectors.
+#:
+#: THREE COLUMNS INSTEAD OF 128 OR 200, and the reason is structural rather than
+#: economical. A link-prediction GNN encodes what it knows about a pair in the
+#: INTERACTION of the two vectors; a tree splits one dimension at a time and
+#: cannot form that interaction. Stage 4a's FraudHead already acts on this --
+#: it takes the elementwise product explicitly -- and these arms carry the same
+#: reasoning into the XGBoost comparison.
+RGCN_PAIR_FEATURES: list[str] = []
+TGN_PAIR_FEATURES: list[str] = []
+
+RGCN_PAIR_PREFIX = "rgcn_pair"
+TGN_PAIR_PREFIX = "tgn_pair"
+
+
+def set_rgcn_pair_features(columns: list[str]) -> None:
+    """Register the Stage 2 pair-score columns present in the matrix."""
+    global RGCN_PAIR_FEATURES
+    RGCN_PAIR_FEATURES = list(columns)
+
+
+def set_tgn_pair_features(columns: list[str]) -> None:
+    """Register the Stage 4 pair-score columns present in the matrix."""
+    global TGN_PAIR_FEATURES
+    TGN_PAIR_FEATURES = list(columns)
+
+
 #: Column prefixes for Stage 4's export. Declared HERE rather than in
 #: tfgnn.stage4.run so that baseline.dataset can read them without importing
 #: torch -- the offline validators and the smoke run without it.
@@ -648,6 +676,54 @@ def variant_columns(variant: str) -> list[str]:
             FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
             + TEMPORAL_FEATURES
         )
+    if variant == "raw_plus_aggregates_embeddings":
+        # THE REPLACEMENT QUESTION, and no other arm asks it. Every embedding arm
+        # carries the hand-built GRAPH block alongside the embeddings, so nothing
+        # tests whether the GNN can STAND IN for PageRank, entity resolution and
+        # pair geography rather than pile on top of them. This arm drops the graph
+        # block and keeps the embeddings, so its comparison against
+        # raw_plus_graph is "learned structure versus engineered structure" at the
+        # same level of investment.
+        #
+        # ARCHITECTURE.md's design implies this question -- the whole point of a
+        # GNN over a graph database is that it learns what you would otherwise
+        # hand-build -- and never states it, so it was never measured.
+        if not EMBEDDING_FEATURES:
+            raise ValueError(
+                "raw_plus_aggregates_embeddings needs the Stage 2 embedding "
+                "columns. Run `python -m tfgnn.stage2.run` first."
+            )
+        return FACT_FEATURES + AGGREGATE_FEATURES + EMBEDDING_FEATURES
+
+    if variant == "raw_plus_pair_scores":
+        # Sibling of raw_plus_embeddings off the SAME base, differing only in how
+        # the R-GCN is presented: three pair statistics rather than 128 raw
+        # dimensions. The pair of arms isolates dilution from information.
+        if not RGCN_PAIR_FEATURES:
+            raise ValueError(
+                "raw_plus_pair_scores needs the Stage 2 pair-score columns. Run "
+                "`python -m tfgnn.stage2.run` first; they are derived from its "
+                "embedding tables at load time."
+            )
+        return (
+            FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+            + RGCN_PAIR_FEATURES
+        )
+
+    if variant == "raw_plus_temporal_pair_scores":
+        # Sibling of raw_plus_temporal_embeddings off raw_plus_temporal, same
+        # contrast for the TGN: three pair statistics rather than 200 dimensions.
+        if not TGN_PAIR_FEATURES:
+            raise ValueError(
+                "raw_plus_temporal_pair_scores needs the Stage 4 pair-score "
+                "columns. Run `python -m tfgnn.stage4.run --objective link` "
+                "first; they are derived from its embedding tables at load time."
+            )
+        return (
+            FACT_FEATURES + AGGREGATE_FEATURES + GRAPH_FEATURES
+            + TEMPORAL_FEATURES + TGN_PAIR_FEATURES
+        )
+
     if variant == "raw_plus_embeddings":
         # Stage 1's full column set PLUS the GNN. Built on raw_plus_graph, not
         # on raw, so the lift measures what the GNN adds to the graph features

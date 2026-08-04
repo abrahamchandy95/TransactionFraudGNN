@@ -65,6 +65,11 @@ ARM_ORDER = (
     "raw_plus_embeddings",
     "raw_plus_temporal",
     "raw_plus_temporal_embeddings",
+    # the presentation arms: same encoders, three pair statistics instead of
+    # the raw dimensions, plus the GNN-as-replacement arm.
+    "raw_plus_pair_scores",
+    "raw_plus_temporal_pair_scores",
+    "raw_plus_aggregates_embeddings",
 )
 
 ARM_LABEL = {
@@ -77,6 +82,9 @@ ARM_LABEL = {
     "raw_plus_embeddings": "+ R-GCN embeddings",
     "raw_plus_temporal": "+ temporal",
     "raw_plus_temporal_embeddings": "+ TGN embeddings",
+    "raw_plus_pair_scores": "+ R-GCN pair score",
+    "raw_plus_temporal_pair_scores": "+ TGN pair score",
+    "raw_plus_aggregates_embeddings": "R-GCN instead of graph",
 }
 
 # Verdict colours, shared by the lift panel and its legend.

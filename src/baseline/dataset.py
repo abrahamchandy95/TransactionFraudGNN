@@ -459,7 +459,14 @@ def _attach_embedding_family(
 #: The two encoder families, by the registry each one feeds.
 RGCN_FAMILY = "rgcn"
 TGN_FAMILY = "tgn"
-ALL_FAMILIES = frozenset({RGCN_FAMILY, TGN_FAMILY})
+#: The pair-score views of the same two encoders. Separate families because they
+#: read the same directories but attach 3 columns instead of 128/200, so an arm
+#: that wants only the scores must not pay for the wide block.
+RGCN_PAIR_FAMILY = "rgcn_pair"
+TGN_PAIR_FAMILY = "tgn_pair"
+ALL_FAMILIES = frozenset(
+    {RGCN_FAMILY, TGN_FAMILY, RGCN_PAIR_FAMILY, TGN_PAIR_FAMILY}
+)
 
 
 def probe_embedding_families(source: DataSource) -> frozenset[str]:
@@ -472,14 +479,139 @@ def probe_embedding_families(source: DataSource) -> frozenset[str]:
     the planned arms will actually select.
     """
     present: set[str] = set()
-    for family, key, default in (
-        (RGCN_FAMILY, "embeddings_dir", "artifacts/stage2/embeddings"),
-        (TGN_FAMILY, "temporal_embeddings_dir", "artifacts/stage4/embeddings"),
+    for family, pair_family, key, default in (
+        (RGCN_FAMILY, RGCN_PAIR_FAMILY, "embeddings_dir",
+         "artifacts/stage2/embeddings"),
+        (TGN_FAMILY, TGN_PAIR_FAMILY, "temporal_embeddings_dir",
+         "artifacts/stage4/embeddings"),
     ):
         directory = _resolve(source.get(key, default))
         if directory.is_dir() and any(directory.glob("*__*.parquet")):
             present.add(family)
+            # The pair scores are DERIVED from the same tables, so availability is
+            # identical -- but they are attached separately.
+            present.add(pair_family)
     return frozenset(present)
+
+
+def _attach_pair_scores(
+    frame: pd.DataFrame,
+    embeddings_dir: str,
+    card_prefix: str,
+    merchant_prefix: str,
+    family: str,
+    out_prefix: str,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Add THREE pair-interaction columns instead of the whole embedding block.
+
+    ======================================================================
+    WHY THREE NUMBERS AND NOT TWO HUNDRED
+    ======================================================================
+    A GNN trained on link prediction encodes what it knows about a (card,
+    merchant) pair in the INTERACTION between the two vectors -- for a DistMult
+    decoder, literally their dot product. A gradient-boosted tree splits one
+    dimension at a time and cannot form that product, so handing it the raw
+    dimensions asks it to rediscover a dot product through axis-aligned splits.
+    It structurally cannot, and the measured consequence is the R-GCN arm
+    destroying 53% of the gain the hand-built features had earned.
+
+    This project already learned that lesson on the neural side. Stage 4a's
+    `FraudHead` takes `card_memory * merchant_memory` as an explicit input,
+    with the note that "a tree cannot form an interaction between two embedding
+    blocks, so handing the model the product rather than hoping it is discovered
+    is the one structural lesson that transfers." Nobody applied it to the
+    XGBoost arms.
+
+    The three statistics are RELATION-FREE on purpose. A trained DistMult score
+    needs the decoder's relation vector, which is not in the exported tables, so
+    using it would mean re-exporting. The dot product is DistMult with the
+    relation set to ones -- which is how Stage 4's `LinkHead` initialises it --
+    and cosine and L2 add scale-invariant and metric views of the same pair.
+
+    ======================================================================
+    IT IS ALSO WHY THIS ARM FITS IN MEMORY
+    ======================================================================
+    The wide block is never joined. Both embedding tables are tiny (68,618 and
+    1,027 rows), so they are read into small matrices and gathered per row in
+    chunks: three output columns instead of 200, and a bounded transient rather
+    than 16.8 GiB.
+    """
+    directory = _resolve(embeddings_dir)
+    if not directory.is_dir():
+        return frame, []
+
+    vectors: dict[str, tuple[pd.Index, np.ndarray]] = {}
+    for node_type, prefix in (("Card", card_prefix), ("Merchant", merchant_prefix)):
+        parts = sorted(directory.glob(f"{node_type}__*.parquet"))
+        if not parts:
+            return frame, []
+        stacked = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+        if "build_id" not in stacked.columns:
+            raise ValueError(
+                f"{family} tables in {directory} have no `build_id`; the pair "
+                "score is per (key, build_id) like the embeddings themselves."
+            )
+        columns = [c for c in stacked.columns if c.startswith(prefix)]
+        keys = pd.MultiIndex.from_arrays(
+            [stacked["_key"].astype("string"), stacked["build_id"].astype("string")]
+        )
+        vectors[node_type] = (keys, stacked[columns].to_numpy(dtype="float32"))
+        del stacked
+
+    card_keys, card_matrix = vectors["Card"]
+    merchant_keys, merchant_matrix = vectors["Merchant"]
+    if card_matrix.shape[1] != merchant_matrix.shape[1]:
+        raise ValueError(
+            f"{family}: card vectors are {card_matrix.shape[1]}-dim and merchant "
+            f"vectors {merchant_matrix.shape[1]}-dim, so no pair score is defined."
+        )
+
+    build = frame["build_id"].astype("string")
+    card_row = card_keys.get_indexer(
+        pd.MultiIndex.from_arrays([frame["card_number"].astype("string"), build])
+    )
+    merchant_row = merchant_keys.get_indexer(
+        pd.MultiIndex.from_arrays([frame["merchant_id"].astype("string"), build])
+    )
+
+    rows = len(frame)
+    dot = np.full(rows, np.nan, dtype="float32")
+    cosine = np.full(rows, np.nan, dtype="float32")
+    distance = np.full(rows, np.nan, dtype="float32")
+    # A miss on either side leaves all three NaN, which is the same convention the
+    # embedding block uses for an entity a snapshot never saw.
+    both = (card_row >= 0) & (merchant_row >= 0)
+
+    chunk = 1_000_000
+    present = np.flatnonzero(both)
+    for start in range(0, present.size, chunk):
+        index = present[start : start + chunk]
+        left = card_matrix[card_row[index]]
+        right = merchant_matrix[merchant_row[index]]
+        products = left * right
+        inner = products.sum(axis=1)
+        left_norm = np.linalg.norm(left, axis=1)
+        right_norm = np.linalg.norm(right, axis=1)
+        scale = left_norm * right_norm
+        dot[index] = inner
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cosine[index] = np.where(scale > 0, inner / scale, np.nan)
+        distance[index] = np.linalg.norm(left - right, axis=1)
+        del left, right, products
+
+    added = [f"{out_prefix}_dot", f"{out_prefix}_cosine", f"{out_prefix}_l2"]
+    block = pd.DataFrame(
+        np.stack([dot, cosine, distance]).T, columns=added, index=frame.index,
+        copy=False,
+    )
+    frame = pd.concat([frame, block], axis=1)
+    miss = 1.0 - float(both.mean())
+    print(
+        f"derived {len(added)} {family} pair-score columns from {directory} "
+        f"({miss:.1%} of rows miss one side and stay NaN)"
+    )
+    report_memory(f"after {family} pair scores")
+    return frame, added
 
 
 def _attach_embeddings(
@@ -505,10 +637,14 @@ def _attach_embeddings(
     per family instead.
     """
     from tfgnn.features_meta import (
+        RGCN_PAIR_PREFIX,
         TEMPORAL_CARD_EMBED_PREFIX,
         TEMPORAL_MERCHANT_EMBED_PREFIX,
+        TGN_PAIR_PREFIX,
         set_embedding_features,
+        set_rgcn_pair_features,
         set_temporal_embedding_features,
+        set_tgn_pair_features,
     )
     from tfgnn.stage2.embed import CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX
 
@@ -532,6 +668,24 @@ def _attach_embeddings(
         set_temporal_embedding_features(tgn)
     else:
         set_temporal_embedding_features([])
+
+    if RGCN_PAIR_FAMILY in families:
+        frame, pair = _attach_pair_scores(
+            frame, embeddings_dir, CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX,
+            "Stage 2 R-GCN", RGCN_PAIR_PREFIX,
+        )
+        set_rgcn_pair_features(pair)
+    else:
+        set_rgcn_pair_features([])
+
+    if TGN_PAIR_FAMILY in families:
+        frame, pair = _attach_pair_scores(
+            frame, temporal_embeddings_dir, TEMPORAL_CARD_EMBED_PREFIX,
+            TEMPORAL_MERCHANT_EMBED_PREFIX, "Stage 4 TGN", TGN_PAIR_PREFIX,
+        )
+        set_tgn_pair_features(pair)
+    else:
+        set_tgn_pair_features([])
 
     return frame
 

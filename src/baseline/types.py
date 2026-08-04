@@ -29,6 +29,9 @@ type Variant = Literal[
     "raw_plus_temporal",
     "raw_plus_embeddings",
     "raw_plus_temporal_embeddings",
+    "raw_plus_aggregates_embeddings",
+    "raw_plus_pair_scores",
+    "raw_plus_temporal_pair_scores",
 ]
 
 type FloatArray = npt.NDArray[np.float64]
@@ -44,6 +47,9 @@ VARIANTS: tuple[Variant, ...] = (
     "raw_plus_temporal",
     "raw_plus_embeddings",
     "raw_plus_temporal_embeddings",
+    "raw_plus_aggregates_embeddings",
+    "raw_plus_pair_scores",
+    "raw_plus_temporal_pair_scores",
 )
 
 

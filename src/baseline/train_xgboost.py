@@ -177,6 +177,9 @@ _CLI_VARIANTS: tuple[str, ...] = (
     "raw_plus_temporal",
     "raw_plus_embeddings",
     "raw_plus_temporal_embeddings",
+    "raw_plus_aggregates_embeddings",
+    "raw_plus_pair_scores",
+    "raw_plus_temporal_pair_scores",
 )
 
 
@@ -202,6 +205,7 @@ class XGBoostTrainer:
     _early_stopping_rounds: int
     _booster: xgb.Booster | None
     _best_iteration: int | None
+    _train_matrix: xgb.DMatrix | None
 
     def __init__(self, model: _Model, seed: int) -> None:
         configured = model["params"]
@@ -231,6 +235,7 @@ class XGBoostTrainer:
         self._early_stopping_rounds = configured["early_stopping_rounds"]
         self._booster = None
         self._best_iteration = None
+        self._train_matrix = None
 
     @property
     def best_iteration(self) -> int:
@@ -256,16 +261,28 @@ class XGBoostTrainer:
         val_matrix = xgb.DMatrix(
             data.X.val, label=data.y.val, feature_names=data.feature_names
         )
+        # NO `(train_matrix, "train")` IN evals. Early stopping reads only the
+        # LAST eval entry, so the train evaluation never influenced it -- verified
+        # by comparing best_iteration and the serialised model with and without
+        # it: byte-identical. It was one extra full-train prediction per boosting
+        # round, and the train AUC-PR that is actually reported is recomputed
+        # later from the saved model anyway.
         booster = xgb.train(
             params=params,
             dtrain=train_matrix,
             num_boost_round=self._num_boost_round,
-            evals=[(train_matrix, "train"), (val_matrix, "val")],
+            evals=[(val_matrix, "val")],
             early_stopping_rounds=self._early_stopping_rounds,
             verbose_eval=False,
         )
         self._booster = booster
         self._best_iteration = int(cast(SupportsInt, booster.best_iteration))
+        # RETAINED so the train prediction can reuse it. Rebuilding a DMatrix over
+        # the train frame later costs ~39 GiB on the widest arm, and this one
+        # already exists. The caller frees it via `release_train_matrix()` once the
+        # train prediction is taken -- and, in exchange, may drop its own reference
+        # to X.train as soon as fit returns.
+        self._train_matrix = train_matrix
 
         # TOP FEATURES BY TOTAL GAIN. Added 2026-08-03 because nothing in this
         # repo reported them, and the first time an arm moved by a suspicious
@@ -309,6 +326,33 @@ class XGBoostTrainer:
                 matrix, iteration_range=(0, self.best_iteration + 1)
             ),
         )
+
+    def predict_matrix(self, matrix: xgb.DMatrix) -> PredictionArray:
+        """Predict from an already-built DMatrix.
+
+        Exists so the train prediction can reuse the matrix `fit` already built
+        instead of constructing a second one over the same 19.6M x 260 frame.
+        Verified 0.0 max abs difference against the freshly-built path.
+        """
+        if self._booster is None:
+            raise RuntimeError("model has not been fitted or loaded")
+        return cast(
+            PredictionArray,
+            self._booster.predict(
+                matrix, iteration_range=(0, self.best_iteration + 1)
+            ),
+        )
+
+    @property
+    def train_matrix(self) -> xgb.DMatrix:
+        if self._train_matrix is None:
+            raise RuntimeError("fit has not run, so no train matrix was retained")
+        return self._train_matrix
+
+    def release_train_matrix(self) -> None:
+        """Drop the retained train DMatrix. Call once the train prediction is in."""
+        self._train_matrix = None
+        _ = gc.collect()
 
     def save(self, path: Path) -> None:
         if self._booster is None:
@@ -358,6 +402,12 @@ def run_variant(
 
     trainer = XGBoostTrainer(model, seed)
     trainer.fit(data)
+    # X.train IS DEAD FROM HERE. `fit` retained the DMatrix built from it, which
+    # is what the train prediction below uses, so the 19.6 GiB frame has no
+    # remaining reader. FeatureDataset is a plain dataclass, so rebinding X is
+    # allowed; only Partitions itself is frozen.
+    data.X = Partitions(train=pd.DataFrame(), val=data.X.val, test=data.X.test)
+    _ = gc.collect()
     before = trainer.predict(data.X.test, data.feature_names)
     trainer.save(model_path)
 
@@ -379,7 +429,9 @@ def run_variant(
             f"max_abs_diff={max_abs_diff}"
         )
 
-    train_prediction = reloaded.predict(data.X.train, data.feature_names)
+    # From the RETAINED matrix, not a rebuilt one: same numbers, ~39 GiB less.
+    train_prediction = reloaded.predict_matrix(trainer.train_matrix)
+    trainer.release_train_matrix()
     val_prediction = reloaded.predict(data.X.val, data.feature_names)
 
     labels: dict[Part, npt.NDArray[np.float64]] = {
@@ -605,16 +657,20 @@ def run_all(
     # 2 had exported, feeding it the R-GCN's vectors and reporting the result as
     # the TGN's. Skipping stays announced -- a silently absent arm reads as "that
     # stage added nothing".
+    _RGCN_DIR, _RGCN_CMD = "artifacts/stage2/embeddings", "python -m tfgnn.stage2.run"
+    _TGN_DIR = "artifacts/stage4/embeddings"
+    _TGN_CMD = "python -m tfgnn.stage4.run --objective link"
     _REQUIRES: dict[str, tuple[str, str, str]] = {
-        "raw_plus_embeddings": (
-            dataset.RGCN_FAMILY,
-            "artifacts/stage2/embeddings",
-            "python -m tfgnn.stage2.run",
+        "raw_plus_embeddings": (dataset.RGCN_FAMILY, _RGCN_DIR, _RGCN_CMD),
+        "raw_plus_temporal_embeddings": (dataset.TGN_FAMILY, _TGN_DIR, _TGN_CMD),
+        # The replacement arm reads the same R-GCN tables, so it rides in the
+        # rgcn group rather than forcing a fourth load.
+        "raw_plus_aggregates_embeddings": (
+            dataset.RGCN_FAMILY, _RGCN_DIR, _RGCN_CMD
         ),
-        "raw_plus_temporal_embeddings": (
-            dataset.TGN_FAMILY,
-            "artifacts/stage4/embeddings",
-            "python -m tfgnn.stage4.run --objective link",
+        "raw_plus_pair_scores": (dataset.RGCN_PAIR_FAMILY, _RGCN_DIR, _RGCN_CMD),
+        "raw_plus_temporal_pair_scores": (
+            dataset.TGN_PAIR_FAMILY, _TGN_DIR, _TGN_CMD
         ),
     }
     planned = [
@@ -636,11 +692,30 @@ def run_all(
         print(f"\nNOTE excluding {variant}: asked for with --exclude.")
 
     # Group the plan: arms needing no family ride along with the first group.
-    groups: list[tuple[frozenset[str], list[str]]] = []
+    # GROUPED BY FAMILY, not one group per arm: several arms read the same tables,
+    # and loading the matrix once per ARM would pay the read four or five times.
+    # The pair-score families cost three columns, so they ride with their own
+    # encoder's group rather than alone.
+    by_family: dict[str, list[str]] = {}
     plain = [v for v in planned if v not in _REQUIRES]
     for variant in planned:
         if variant in _REQUIRES:
-            groups.append((frozenset({_REQUIRES[variant][0]}), [variant]))
+            by_family.setdefault(_REQUIRES[variant][0], []).append(variant)
+
+    # rgcn and rgcn_pair read one directory; pairing them keeps the load count at
+    # one per encoder rather than one per family.
+    merged: dict[frozenset[str], list[str]] = {}
+    for encoder, pair in (
+        (dataset.RGCN_FAMILY, dataset.RGCN_PAIR_FAMILY),
+        (dataset.TGN_FAMILY, dataset.TGN_PAIR_FAMILY),
+    ):
+        variants = by_family.pop(encoder, []) + by_family.pop(pair, [])
+        if variants:
+            merged[frozenset({encoder, pair})] = variants
+    for family, variants in by_family.items():
+        merged[frozenset({family})] = variants
+
+    groups: list[tuple[frozenset[str], list[str]]] = list(merged.items())
     if groups:
         groups[0] = (groups[0][0], plain + groups[0][1])
     else:
@@ -774,6 +849,60 @@ def run_all(
                 seed=seed,
             )
         )
+
+    # ---- the three arms added 2026-08-04, each answering a question the
+    # ---- original six could not.
+    def _optional(base: str, candidate: str, claim: str) -> None:
+        if base in predictions and candidate in predictions:
+            lifts.append(
+                _lift(
+                    labels,
+                    (base, predictions[base]),
+                    (candidate, predictions[candidate]),
+                    claim,
+                    resamples=evaluation["bootstrap_resamples"],
+                    level=evaluation["bootstrap_level"],
+                    seed=seed,
+                )
+            )
+
+    # REPLACEMENT, not addition. Every other embedding arm carries the hand-built
+    # graph block alongside the embeddings, so none of them can answer "could the
+    # GNN stand in for PageRank and entity resolution". This one drops the graph
+    # block and keeps the embeddings, so a positive lift means the GNN learned
+    # what was hand-built, and a negative one means it did not.
+    _optional(
+        "raw_plus_graph", "raw_plus_aggregates_embeddings",
+        "GNN INSTEAD OF the graph features, not on top of them. Positive means "
+        "the R-GCN learned what PageRank, entity resolution and pair geography "
+        "were hand-built to provide; negative means hand-building won.",
+    )
+
+    # PRESENTATION. Same encoder, same base, three pair statistics instead of the
+    # raw dimensions. Against raw_plus_embeddings this isolates dilution -- a tree
+    # cannot form the dot product the decoder was trained to produce, so the raw
+    # dimensions may carry information it structurally cannot reach.
+    _optional(
+        "raw_plus_graph", "raw_plus_pair_scores",
+        "R-GCN presented as three PAIR statistics (dot, cosine, L2) rather than "
+        "128 raw dimensions. Compare with the R-GCN embedding lift off the same "
+        "base: a gap between them is dilution, not information.",
+    )
+    _optional(
+        "raw_plus_embeddings", "raw_plus_pair_scores",
+        "Pair score versus raw dimensions, same encoder, same base. Positive "
+        "means the 128 dimensions were diluting a signal three columns deliver.",
+    )
+    _optional(
+        "raw_plus_temporal", "raw_plus_temporal_pair_scores",
+        "TGN presented as three PAIR statistics rather than 200 raw dimensions, "
+        "on the temporal base. The Stage 4b question with the dilution removed.",
+    )
+    _optional(
+        "raw_plus_temporal_embeddings", "raw_plus_temporal_pair_scores",
+        "Pair score versus raw dimensions for the TGN. Same reading as the "
+        "R-GCN pair.",
+    )
 
     comparison: _Comparison = {
         "results": results,

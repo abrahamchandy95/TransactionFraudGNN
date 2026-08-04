@@ -405,8 +405,18 @@ def build_features(
             # reindex below and XGBoost's own DMatrix it summed to ~134 GiB on a
             # 138 GiB box, and the OOM killer took the process with no traceback.
             # One allocation of 19.3 GiB replaces the pair.
+            # ALLOCATED (ncols, nrows) AND TRANSPOSED, which is the layout pandas
+            # stores internally. Built the natural way round, `pd.DataFrame(values,
+            # ...)` has to copy to reach its own block layout -- a second 19.3 GiB
+            # on the widest arm. `values.T` with `copy=False` hands the array over
+            # directly: measured 0 MB of growth, one block, C-contiguous, and
+            # `np.shares_memory` True.
+            #
+            # `copy=False` on the (nrows, ncols) form also avoids the copy but
+            # leaves the block F-contiguous, which makes every column a strided
+            # read for XGBoost's per-column extraction. The transpose avoids both.
             values = np.empty(
-                (len(frames[part]), len(dimension_columns)), dtype="float32"
+                (len(dimension_columns), len(frames[part])), dtype="float32"
             )
             # THE CHECKS RUN PER COLUMN, INSIDE THIS LOOP. They used to run once
             # over the whole assembled array, and that was the largest allocation
@@ -441,9 +451,16 @@ def build_features(
                         f"{part} column {column!r} contains "
                         "accumulator-default-sized values (>1e30)"
                     )
-                values[:, index] = col
+                values[index, :] = col
+            # `values` is fully filled here and never written afterwards -- the
+            # next partition rebinds it to a fresh np.empty -- so handing it over
+            # without a copy is safe, and a hypothetical later write to the frame
+            # would trigger copy-on-write rather than corrupt the array.
             block = pd.DataFrame(
-                values, columns=dimension_columns, index=frames[part].index
+                values.T,
+                columns=dimension_columns,
+                index=frames[part].index,
+                copy=False,
             )
             blocks[part].append(block)
         names.extend(dimension_columns)
