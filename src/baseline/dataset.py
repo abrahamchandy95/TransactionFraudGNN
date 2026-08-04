@@ -119,16 +119,48 @@ def _require(frame: pd.DataFrame, required: Iterable[str], label: str) -> None:
         raise ValueError(f"the assembled matrix is missing {label}: {missing}")
 
 
+def report_memory(label: str) -> None:
+    """Print resident and peak RSS.
+
+    THE FAILURE MODE IN THIS FILE IS SIGKILL. The OOM killer leaves no traceback
+    and no partial output, so the only evidence is which line printed last -- and
+    across four attempts on 2026-08-04 that evidence was used to blame the merge,
+    the split, `build_features` and `_validate` in turn. Printing RSS at every
+    step of the load replaces inference with a number.
+    """
+    import resource
+    import sys
+
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    # ru_maxrss is KiB on Linux and BYTES on macOS -- so the divisor to reach GiB
+    # differs by 1024 between them, and getting it wrong prints a number that is
+    # confidently off by three orders of magnitude. The first version of this
+    # function did exactly that and reported 206.8 GiB for a fresh interpreter.
+    peak = usage.ru_maxrss / (1024**3 if sys.platform == "darwin" else 1024**2)
+    current = peak
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as handle:
+            current = int(handle.read().split()[1]) * 4096 / 1024**3
+    except OSError:
+        pass
+    print(f"  [mem] {label:<46s} now {current:6.1f} GiB  peak {peak:6.1f} GiB")
+
+
 def _validate(frame: pd.DataFrame, require_features: bool) -> None:
+    report_memory("validate: start")
     _require(frame, METADATA_COLUMNS + [LABEL, SPLIT], "required columns")
     if require_features:
         _require(frame, ALL_FEATURE_COLUMNS, "feature columns")
 
     if frame[FACT_ID].isna().any():
         raise ValueError(f"{FACT_ID} contains null values")
+    # `duplicated()` hashes 22.5M strings; it is the one step here that is not
+    # per-column, so it gets its own marker.
+    report_memory(f"validate: before {FACT_ID} uniqueness")
     duplicates = int(cast(SupportsInt, frame[FACT_ID].duplicated().sum()))
     if duplicates:
         raise ValueError(f"{FACT_ID} is not unique: {duplicates:,} duplicates")
+    report_memory(f"validate: after {FACT_ID} uniqueness")
 
     labels = set(frame[LABEL].dropna().astype(int).unique().tolist())
     if not labels.issubset({0, 1}):
@@ -162,6 +194,7 @@ def _validate(frame: pd.DataFrame, require_features: bool) -> None:
     # casting to float32 would turn a genuine 1e40 into inf and report it as the
     # wrong fault. The offending columns are now collected in the SAME pass that
     # counts, replacing a second sweep that recomputed np.where per column.
+    report_memory(f"validate: before {len(numeric)} numeric column checks")
     infinite = 0
     huge = 0
     huge_columns: list[str] = []
@@ -188,6 +221,7 @@ def _validate(frame: pd.DataFrame, require_features: bool) -> None:
             "correlates with time."
         )
 
+    report_memory("validate: before null fractions")
     # Per column for the same reason: `frame[numeric].isna()` is a bool frame the
     # shape of the whole matrix, 4.1 GiB on the R-GCN pass, to produce one number
     # per column.
@@ -345,6 +379,7 @@ def _attach_embedding_family(
             "embedding -- an entity the snapshot never saw, which is the "
             "inductive case and stays NaN)"
         )
+        report_memory(f"after {family} join")
         # A GATE, not a note (2026-08-02). This number was computed and
         # printed and nothing acted on it, which made it useless in the one
         # case it exists for: embeddings that do not correspond to this
@@ -479,7 +514,12 @@ def load(
     table = pads.dataset([str(path) for path in files], format="parquet").to_table(
         columns=columns
     )
+    report_memory("arrow table read")
     frame = table.to_pandas()
+    # DROPPED EXPLICITLY. `to_pandas` copies, so the arrow table is dead weight
+    # from here on -- and it is the size of the matrix.
+    del table
+    report_memory("arrow -> pandas")
 
     for column in [FACT_ID, "card_number", "merchant_id", "mer_cat", "build_id"]:
         if column in frame:
@@ -488,6 +528,7 @@ def load(
         if column in frame:
             frame[column] = frame[column].fillna("").astype("string")
     frame[LABEL] = frame[LABEL].astype("int8")
+    report_memory("dtypes coerced")
 
     frame = _attach_embeddings(
         frame,

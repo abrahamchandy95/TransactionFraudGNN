@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import sys
 import time
 from pathlib import Path
 from typing import (
@@ -323,29 +322,8 @@ def _output_dir(value: str) -> Path:
     return path if path.is_absolute() else project_root() / path
 
 
-def report_memory(label: str) -> None:
-    """Print current and peak RSS.
-
-    EXISTS BECAUSE THE FAILURE MODE HERE IS SIGKILL. The OOM killer leaves no
-    traceback, and `run_all.sh` pipes stdout to a log, so Python block-buffers it
-    and the last line written is NOT where the process died -- three separate
-    diagnoses in this file were made against a misleading final line. A peak-RSS
-    figure per stage turns "Killed somewhere" into "this arm reached N GiB".
-    """
-    import resource
-
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    # ru_maxrss is KiB on Linux and bytes on macOS.
-    scale = 1024**2 if sys.platform == "darwin" else 1024
-    peak = usage.ru_maxrss / scale
-    current = peak
-    try:
-        with open("/proc/self/statm", encoding="utf-8") as handle:
-            pages = int(handle.read().split()[1])
-        current = pages * 4096 / 1024**3
-    except OSError:
-        pass
-    print(f"  [mem] {label:<44s} now {current:6.1f} GiB  peak {peak:6.1f} GiB")
+#: One definition, in dataset, because the load is where the kills happen.
+report_memory = dataset.report_memory
 
 
 def load_partitions(
