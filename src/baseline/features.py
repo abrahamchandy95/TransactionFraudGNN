@@ -187,16 +187,35 @@ def _target_encode(
         name = f"te_{column}"
         names.append(name)
 
+        # ============================================================
+        # STORED AS float32, AND THIS IS A MEMORY DECISION, NOT A PRECISION ONE.
+        # ============================================================
+        # The encoding is COMPUTED in float64 -- the aggregation and smoothing in
+        # `_te_map` need it -- and narrowed only once it is a column.
+        #
+        # These two columns used to be the only float64 in the assembled feature
+        # matrix, and a single float64 column promotes the WHOLE dense array
+        # XGBoost builds from the frame. On the TGN arm (19.6M x 260) that is
+        # 38.0 GiB instead of 19.0 GiB -- 19 GiB of padding around two columns of
+        # real float64. It is what took the 2026-08-04 lift run to a 131.7 GiB
+        # high-water mark and got it killed on the last of six arms.
+        #
+        # float32 holds ~7 significant digits; a smoothed fraud rate near 0.0014
+        # keeps every digit that a tree split could use.
         blocks.train[name] = _forward_chaining_encode(
             train, column, plan["smoothing"], plan["n_folds"]
-        )
+        ).astype("float32")
 
         # Val and test both encode from the full training window and nothing
         # later. See the module note on model-selection coupling.
         prior = _mean(train[TARGET])
         mapping = _te_map(train, column, plan["smoothing"], prior)
-        blocks.val[name] = _encode(frames.val[column], mapping, prior)
-        blocks.test[name] = _encode(frames.test[column], mapping, prior)
+        blocks.val[name] = _encode(frames.val[column], mapping, prior).astype(
+            "float32"
+        )
+        blocks.test[name] = _encode(frames.test[column], mapping, prior).astype(
+            "float32"
+        )
 
     return blocks, names
 
@@ -411,6 +430,25 @@ def build_features(
         blocks[part].clear()  # the blocks are now aliased by `combined`
         if list(combined.columns) != names:
             combined = combined.reindex(columns=names)
+        # A GATE, because the cost is invisible and the cause is one column.
+        # XGBoost builds a DENSE array from this frame, so its dtype is the
+        # promotion of every column's: one float64 doubles the whole thing.
+        # 19.0 -> 38.0 GiB on the TGN arm, which is what got a run killed.
+        wide = sorted(
+            {
+                str(name)
+                for name, dtype in combined.dtypes.items()
+                if dtype == np.float64
+            }
+        )
+        if wide:
+            raise ValueError(
+                f"{part} feature block has float64 columns {wide}. XGBoost "
+                "materialises this frame as one dense array, so a single float64 "
+                "column promotes every other column and doubles the allocation. "
+                "Narrow them where they are produced -- compute in float64 if the "
+                "arithmetic needs it, store float32."
+            )
         return combined
 
     X = Partitions(
