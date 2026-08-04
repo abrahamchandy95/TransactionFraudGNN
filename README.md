@@ -412,22 +412,57 @@ Every number below should be read against that, not against 1.0.
 | + graph | 51 | 0.2150 | [0.1961, 0.2320] | 166× | 0.9441 |
 | **+ temporal** | **60** | **0.5631** | **[0.5412, 0.5840]** | **436×** | **0.9909** |
 | + R-GCN embeddings | 179 | 0.1919 | [0.1756, 0.2094] | 149× | 0.9425 |
+| R-GCN instead of graph | 163 | 0.1924 | [0.1768, 0.2149] | 149× | 0.9161 |
+| + R-GCN pair score | 54 | 0.2161 | [0.1981, 0.2355] | 167× | 0.9486 |
+| **+ TGN pair score** | **63** | **0.5635** | **[0.5423, 0.5888]** | **436×** | **0.9908** |
 | + TGN embeddings | 260 | *not measured* | — | — | — |
 
-| lift | value | 95% interval | verdict |
-|---|---|---|---|
-| raw → aggregates | +0.0341 | [+0.0232, +0.0452] | significant |
-| aggregates → graph | +0.0099 | [+0.0025, +0.0171] | significant, thin |
-| graph → **temporal** | **+0.3481** | pending | **the project's result** |
-| graph → R-GCN | **−0.0231** | [−0.0325, −0.0129] | **worse** |
-| temporal → TGN | *not measured* | — | — |
+| lift | value | 95% interval | P(better) | verdict |
+|---|---|---|---|---|
+| raw → aggregates | +0.0341 | [+0.0232, +0.0452] | 1.000 | significant |
+| aggregates → graph | +0.0098 | [+0.0025, +0.0171] | 1.000 | significant, thin |
+| graph → **temporal** | **+0.3482** | [+0.3253, +0.3698] | 1.000 | **the project's result** |
+| graph → R-GCN embeddings | **−0.0231** | [−0.0325, −0.0129] | 0.000 | **worse** |
+| graph → R-GCN *instead of* graph | **−0.0226** | [−0.0327, −0.0116] | 0.000 | **worse** |
+| graph → R-GCN pair score | +0.0011 | [−0.0063, +0.0079] | 0.630 | **zero** |
+| R-GCN embeddings → R-GCN pair score | **+0.0242** | [+0.0171, +0.0317] | 1.000 | **significant** |
+| temporal → TGN pair score | +0.0003 | [−0.0077, +0.0078] | 0.460 | **zero** |
 
-The **paired** lift intervals come from a run that reaches the end, and the run of
-record died on the sixth arm — so `raw → aggregates` and `graph → R-GCN` carry
-forward from the previous run (both arms reproduced their AUC-PR to six decimal
-places, so their paired resamples do too) and `graph → temporal` is a point
-estimate until a completed run recomputes it. Point estimates are subtraction;
-the intervals are not, and the difference is stated rather than papered over.
+Every interval is a paired percentile bootstrap on the *difference*: both arms are
+resampled with the same row weights on each draw, so two overlapping single-arm
+intervals are still compatible with a difference that is positive on every
+resample. `P(better)` is the share of resamples in which the candidate wins.
+
+### The GNN result, in three lifts
+
+The last three rows are the point of the 2026-08-04 run, and together they say
+something more precise than "the GNN did not help."
+
+**Presenting 128 raw dimensions to a tree is actively harmful.** Same encoder,
+same base, only the presentation changed — three pair statistics (dot, cosine, L2)
+instead of 128 dimensions — and the pair form wins by **+0.0242**, interval clear
+of zero, P(better) = 1.000. The −0.0231 was **dilution**, not the encoder being
+uninformative. A tree splits one dimension at a time and cannot form the dot
+product a link-prediction decoder was trained to produce.
+
+**But the R-GCN's information content, once the dilution is removed, is zero.**
+`graph → R-GCN pair score` is **+0.0011 [−0.0063, +0.0079]**, P(better) = 0.630 —
+indistinguishable from noise. Not negative. Not positive. Nothing. The encoder
+knows nothing about fraud that PageRank, entity resolution and pair geography do
+not already say.
+
+**And the same for the TGN.** `temporal → TGN pair score` is **+0.0003 [−0.0077,
++0.0078]**, P(better) = 0.460. Stage 4b's question is therefore **answered**
+without the 260-column arm: the TGN read-out adds nothing to the temporal features
+it was itself fed. Which is exactly what the redundancy argument in §5 predicts —
+its message vector *is* those columns.
+
+**A fourth reading, from the arms rather than the lifts.** `+ R-GCN embeddings`
+scores 0.1919 and `R-GCN instead of graph` scores 0.1924 — statistically the same.
+So *adding the whole hand-built graph block on top of the embeddings buys nothing*.
+128 dense columns do not merely fail to add; they crowd out features that were
+worth +0.0098 on their own. The dilution is visible twice, from two directions.
+
 
 **The `+ TGN embeddings` row is unmeasured, and the number that used to sit there
 was not a TGN result.** It read 185 features and 0.4768. The arithmetic gives it away:
@@ -440,6 +475,11 @@ export could not have reached the table under any configuration: it wrote no
 `build_id`, which is half the join key. Both are fixed (`temb_c`/`temb_m` in
 their own registry, per-build snapshots), and the arm now carries a genuine TGN
 read-out from an `--objective link` run.
+
+**And its question is already answered by the pair-score arm.** `+ TGN pair score`
+carries the same encoder in three columns and lands at +0.0003 [−0.0077, +0.0078] —
+zero. The 260-column version would test presentation, not information, and the
+information is what was in doubt.
 
 Stage 4a (supervised TGN, scores transactions directly, **breaks D5**):
 **0.3241** AUC-PR, ROC-AUC 0.9805, **251× base rate**. Graph attention on, 10
@@ -471,15 +511,14 @@ Stage 4 was unseeded until 2026-08-03.
 ### What that says
 
 **Graph features help, modestly.** +0.0098 over the cheap aggregates, interval
-clear of zero but with a lower bound of +0.0025. Earned with **23 of 74 columns
-dead** — 7 all-NaN (disabled optional families) and 16 constant, because WCC
+clear of zero but with a lower bound of +0.0025. Earned with **23 of 74 columns dead** — 7 all-NaN (disabled optional families) and 16 constant, because WCC
 collapses into one giant component that a hub merchant welds together. The lift
 comes from entity resolution and pair geography, not centrality or community.
 
-**Per-row temporal features dominate.** **+0.3481 from nine features**, and that is
+**Per-row temporal features dominate.** **+0.3482 from nine features**, and that is
 the largest effect in the project by a factor of thirty-five over the graph block.
 The driver is
-`row_pair_gap_seconds` at 16.3% of gain — *"this card has never used this
+`row_pair_gap_seconds` at 16.6% of gain — *"this card has never used this
 merchant before"* — measured on test at **11.3× enrichment**:
 
 ```
@@ -492,37 +531,28 @@ Half the test fraud sits in 8% of the rows, and 99.2% of first visits are
 legitimate — so it is a calibrated signal, not the generator handing over the
 label.
 
-**Graph-neural embeddings hurt, and the baseline that shows it is the right one.**
-The R-GCN arm scores 0.1919, which is *above* raw's 0.1711 — so read carelessly it
-looks like a win. It isn't, because the arm is a **strict superset** of
-`raw_plus_graph`: 187 columns = the same 59 plus 128 embedding dims. Comparing it
-to raw credits the GNN with the +0.0340 the aggregates earned and the +0.0099 the
-graph features earned, both of which are sitting inside it. Isolating the 128 dims
-means comparing against the arm that has everything except them:
+**Graph-neural embeddings hurt as presented, and carry nothing once they aren't.**
+The R-GCN arm scores 0.1919, *above* raw's 0.1711 — so read carelessly it looks
+like a win. It isn't: the arm is a **strict superset** of `+ graph` (187 columns =
+the same 59 plus 128 embedding dims), so comparing it to raw credits the GNN with
+the +0.0341 the aggregates earned and the +0.0098 the graph features earned. Against
+the arm holding everything except those 128 columns it costs **0.0231** — 53% of the
++0.0439 the feature engineering had earned.
 
-```
-gain the aggregates + graph features earned : +0.0439
-gain still standing once embeddings are added: +0.0208
-destroyed by the 128 embedding dims          : +0.0231  = 53% of it
-```
+And the three-lift reading above says why: **+0.0242 of that was dilution** (the
+pair form recovers it) and **the remaining information content is zero** (+0.0011,
+interval spanning zero). The mechanism is visible in the importances too —
+`best_iteration` collapsed to 53 while the temporal arm reached 148, and only one
+embedding (`cemb_13`, 2.1%) makes the top eight, below the hand-built
+`card_pagerank` (5.6%) and `mer_pagerank` (5.5%).
 
-The embeddings wiped out over half of what the feature engineering had earned. The
-arm clears raw only because it kept the other half.
+**The GNN cannot replace the hand-built graph features either.** That comparison
+did not exist until 2026-08-04 — every embedding arm carried the graph block
+*alongside* the embeddings, so nothing tested substitution. `R-GCN instead of graph`
+drops PageRank, entity resolution and pair geography and keeps the 128 dimensions:
+**−0.0226 [−0.0327, −0.0116]**, P(better) = 0.000. Engineered structure beats
+learned structure on this graph, significantly.
 
-The dilution mechanism is visible: `best_iteration` rose 114 → 147 while train
-AUC-PR rose and test fell, and `best_iteration` collapsed to 53 while the temporal arm reached 139, and only one
-embedding (`cemb_13`, 2.1%) makes the top eight — below the hand-built
-`card_pagerank` (5.6%) and `mer_pagerank` (5.5%). A tree thresholds one
-dimension at a time and cannot form
-interactions across 128 correlated dense dims, so they spend regularisation
-budget and crowd out the feature carrying the arm.
-
-**One comparison this ablation never makes.** Every embedding arm carries the
-hand-built graph features alongside the embeddings, so nothing here tests the GNN
-as a *replacement* for them — "skip PageRank and entity resolution, let the network
-learn it." That would be `raw + aggregates + embeddings` against `raw + graph`. It
-needs no GPU time (the embeddings are on disk) and it is the GNN's fairest framing.
-Untested.
 
 ---
 
