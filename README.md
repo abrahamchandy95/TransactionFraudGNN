@@ -255,22 +255,26 @@ be FALSE.
 eliminates some architectures outright"* — including the AWS-style R-GCN with
 per-node embeddings for featureless vertices.
 
-**One number to reconcile before quoting this.** §2 reports test as **36.4%
-inductive** (card 35.6%, merchant 1.2%), which would mean the setting is
-exercised by the data. `docs/STAGE1_RUNBOOK.md` carries a caveat stamped to the
-**2026-07-30** load saying the opposite — every evaluated card and merchant was
-also trained on, so the requirement was *"satisfied in the code and never
-exercised by the data."* Those cannot both describe the current matrix. The
-manifest settles it:
+**Measured, and it is a result rather than a property.** `manifest.json`'s
+`inductive_reach`, read on 2026-08-04:
 
-```bash
-python -c "import json;print(json.load(open('data/stage1/matrix/manifest.json'))['inductive_reach'])"
-```
+| test | count | share |
+|---|---|---|
+| cards the training set never saw | **5,287 of 12,868** | 41.1% of test cards |
+| merchants never seen | 50 of 462 | 10.8% of test merchants |
+| **test rows carrying either** | **552,579 of 1,519,190** | **36.4%** |
+| — via an unseen card | | 35.6% |
+| — via an unseen merchant | | 1.2% |
 
-If the reach is non-zero, the runbook's caveat is stale and inductive
-generalisation is a **result**. If it is zero, 36.4% is stale and the setting is
-a property of the code only. Do not make an inductive claim until that command
-has been run.
+Validation for contrast: 11.8% of rows, 20.8% of its cards. Training saw 63,061
+cards and 975 merchants.
+
+**So every number in §6 is measured WITH those 552,579 cold-start rows in it.**
+0.5631 AUC-PR and 436× base rate are not a score on the easy subset — 36.4% of the
+test set involves an entity the model had never trained on, and D3d's no-ID-embedding
+rule is what makes those rows scoreable at all. `docs/STAGE1_RUNBOOK.md` carries a
+caveat stamped to the **2026-07-30** load saying the reach was zero; that load is
+superseded and the caveat no longer applies to this matrix.
 
 ### Sentinels: −1 means "not computed", never 0
 
@@ -583,12 +587,11 @@ depends on whether you have 22M rows or 22B.
 **Synthetic data.** Magnitudes reflect the generator. The *ordering* of the six
 arms transfers; 0.5631 does not.
 
-**The inductive setting may not be exercised.** The code satisfies D3d — no
-learnable per-node ID embeddings, topology withheld at the export — but whether
-the *data* ever tests it is a separate question, and §4 records a contradiction
-between §2's 36.4% and a runbook caveat saying the reach was zero. Until
-`inductive_reach` is read from the manifest, treat inductivity as a property of
-the architecture and not as a demonstrated result.
+**The inductive setting is exercised, and that is worth stating precisely.** 36.4%
+of test rows carry a card or merchant absent from training (41.1% of test cards),
+so cold-start generalisation is demonstrated rather than merely permitted by the
+architecture. What is *not* demonstrated is that it holds under real entity churn:
+this is one synthetic load, and a bank's churn profile differs.
 
 **Deep and narrow; a bank is shallow and wide.** 8,000 parties over 20 years,
 against 50M customers over 18 months of retention. `row_card_tenure_seconds`

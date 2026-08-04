@@ -358,9 +358,12 @@ It is measured over the MATRIX, not the fact table, which matters under forward
 chaining: the warm-up fold is dropped during assembly, so a card appearing only
 in warm-up is one the model never saw a labelled example of.
 
-**All zeros is not a failure.** On the 2026-07-30 load every evaluated card and
-merchant was also trained on, so the inductive requirement is satisfied in the
-code and never exercised by the data. Say that next to any inductive claim
+**All zeros is not a failure, but this load is not all zeros.** On the 2026-07-30
+load every evaluated card and merchant was also trained on, so the inductive
+requirement was satisfied in the code and never exercised by the data. **That is no
+longer the current state:** on the load of record, `inductive_reach` reports 5,287
+of 12,868 test cards and 50 of 462 merchants unseen, affecting 36.4% of test rows.
+Cold-start generalisation is measured on this matrix. Say that next to any inductive claim
 rather than implying the setting was tested. Entity churn in a regenerated load
 is what turns the claim into a result. Nothing here gates on it.
 
