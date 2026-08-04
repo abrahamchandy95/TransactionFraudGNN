@@ -322,10 +322,14 @@ def _output_dir(value: str) -> Path:
     return path if path.is_absolute() else project_root() / path
 
 
-def load_partitions(config: Config) -> Partitions[pd.DataFrame]:
+def load_partitions(
+    config: Config, families: frozenset[str] | None = None
+) -> Partitions[pd.DataFrame]:
     source = _DATA_ADAPTER.validate_python(_config_value(config, "data"))
     plan = _SPLIT_ADAPTER.validate_python(_config_value(config, "split"))
-    return split.split(dataset.load(source), plan)
+    if families is None:
+        families = dataset.ALL_FAMILIES
+    return split.split(dataset.load(source, families), plan)
 
 
 def run_variant(
@@ -546,32 +550,54 @@ def _lift(
 def run_all(
     config: Config, partitions: Partitions[pd.DataFrame] | None = None
 ) -> _Comparison:
-    shared = partitions if partitions is not None else load_partitions(config)
     stage1 = _STAGE1_ADAPTER.validate_python(_config_value(config, "stage1"))
     seed = _SEED_ADAPTER.validate_python(_config_value(config, "seed"))
     evaluation = stage1["evaluation"]
 
     results: dict[str, _Result] = {}
     predictions: dict[str, PredictionArray] = {}
-    # "all" means all AVAILABLE arms. raw_plus_embeddings needs Stage 2 to have
-    # run, and Stage 1 must keep working before it ever has -- so the arm is
-    # skipped rather than fatal when there are no embedding columns. Skipping is
-    # announced: a silently absent arm reads as "Stage 2 added nothing".
-    from tfgnn.features_meta import EMBEDDING_FEATURES, TEMPORAL_EMBEDDING_FEATURES
 
-    # EACH embedding arm gates on ITS OWN family. Gating both on
-    # EMBEDDING_FEATURES ran raw_plus_temporal_embeddings whenever STAGE 2 had
-    # exported, feeding it Stage 2's R-GCN vectors and reporting the result as
-    # the TGN's contribution. Skipping stays announced either way: a silently
-    # absent arm reads as "that stage added nothing".
-    _REQUIRES = {
+    # ONE PASS PER EMBEDDING FAMILY, and the reason is memory rather than tidiness.
+    # The R-GCN block is 128 float32 columns and the TGN block is 200; on 22.5M
+    # rows that is 11.5 GB and 18 GB. Holding both in one frame is 29.5 GB and the
+    # OOM killer took a lift run on 2026-08-04 the moment the second family
+    # existed -- `Killed`, SIGKILL, no traceback to read. No arm reads more than
+    # one family, so the frame is loaded once per family group and freed between.
+    #
+    # A caller that passes `partitions` explicitly (the offline smoke) keeps the
+    # single-pass path: it builds a tiny synthetic frame where none of this bites.
+    source = _DATA_ADAPTER.validate_python(_config_value(config, "data"))
+    if partitions is not None:
+        # A caller-supplied frame is already loaded, so what is available is
+        # whatever its load REGISTERED -- not what is on disk. Reading the disk
+        # here is what broke the offline smoke: it hands in a synthetic frame with
+        # no embeddings, and probing found the developer's real artifacts,
+        # planning two arms whose columns the frame does not carry.
+        from tfgnn.features_meta import (
+            EMBEDDING_FEATURES,
+            TEMPORAL_EMBEDDING_FEATURES,
+        )
+
+        available = frozenset(
+            ([dataset.RGCN_FAMILY] if EMBEDDING_FEATURES else [])
+            + ([dataset.TGN_FAMILY] if TEMPORAL_EMBEDDING_FEATURES else [])
+        )
+    else:
+        available = dataset.probe_embedding_families(source)
+
+    # "all" means all AVAILABLE arms. Each embedding arm gates on ITS OWN family:
+    # gating both on one registry ran raw_plus_temporal_embeddings whenever STAGE
+    # 2 had exported, feeding it the R-GCN's vectors and reporting the result as
+    # the TGN's. Skipping stays announced -- a silently absent arm reads as "that
+    # stage added nothing".
+    _REQUIRES: dict[str, tuple[str, str, str]] = {
         "raw_plus_embeddings": (
-            bool(EMBEDDING_FEATURES),
+            dataset.RGCN_FAMILY,
             "artifacts/stage2/embeddings",
             "python -m tfgnn.stage2.run",
         ),
         "raw_plus_temporal_embeddings": (
-            bool(TEMPORAL_EMBEDDING_FEATURES),
+            dataset.TGN_FAMILY,
             "artifacts/stage4/embeddings",
             "python -m tfgnn.stage4.run --objective link",
         ),
@@ -579,20 +605,52 @@ def run_all(
     planned = [
         variant
         for variant in VARIANTS
-        if variant not in _REQUIRES or _REQUIRES[variant][0]
+        if variant not in _REQUIRES or _REQUIRES[variant][0] in available
     ]
-    for variant, (present, directory, command) in _REQUIRES.items():
-        if not present:
+    for variant, (family, directory, command) in _REQUIRES.items():
+        if family not in available:
             print(
                 f"\nNOTE skipping {variant}: no embeddings found in "
                 f"{directory}. Run `{command}` and re-run this trainer to add "
                 "that arm."
             )
-    for variant in planned:
-        results[variant], predictions[variant] = run_variant(config, variant, shared)
-        _ = gc.collect()
 
-    labels = shared.test[LABEL].to_numpy(dtype="float64")
+    # Group the plan: arms needing no family ride along with the first group.
+    groups: list[tuple[frozenset[str], list[str]]] = []
+    plain = [v for v in planned if v not in _REQUIRES]
+    for variant in planned:
+        if variant in _REQUIRES:
+            groups.append((frozenset({_REQUIRES[variant][0]}), [variant]))
+    if groups:
+        groups[0] = (groups[0][0], plain + groups[0][1])
+    else:
+        groups.append((frozenset(), plain))
+
+    labels: PredictionArray | None = None
+    for index, (families, variants) in enumerate(groups):
+        if partitions is not None:
+            shared = partitions
+        else:
+            if len(groups) > 1:
+                print(
+                    f"\n--- load {index + 1}/{len(groups)}: "
+                    f"{', '.join(sorted(families)) or 'no embeddings'} "
+                    f"for {', '.join(variants)} ---"
+                )
+            shared = load_partitions(config, families)
+        if labels is None:
+            labels = shared.test[LABEL].to_numpy(dtype="float64")
+        for variant in variants:
+            results[variant], predictions[variant] = run_variant(
+                config, variant, shared
+            )
+            _ = gc.collect()
+        if partitions is None:
+            del shared
+            _ = gc.collect()
+
+    if labels is None:
+        raise RuntimeError("no arms were planned, so there is nothing to compare")
     lifts = [
         _lift(
             labels,

@@ -253,22 +253,51 @@ def _attach_embedding_family(
             )
         stacked[key_column] = stacked[key_column].astype("string")
         stacked["build_id"] = stacked["build_id"].astype("string")
-        before = len(frame)
-        frame = frame.merge(stacked, how="left", on=[key_column, "build_id"])
-        if len(frame) != before:
-            raise RuntimeError(
-                f"joining {node_type} embeddings changed the row count "
-                f"{before:,} -> {len(frame):,}. Some (key, build_id) is "
-                "duplicated in the embedding tables."
+
+        # COLUMN BY COLUMN, not `frame.merge(...)`. A left merge builds a whole
+        # second frame before releasing the first, so peak memory is ~2x the
+        # result -- and the result is large: 22.5M rows x 200 float32 columns is
+        # 18 GB for the TGN family alone. The merge form OOM-killed a lift run on
+        # 2026-08-04 (`Killed`, SIGKILL, no traceback) the moment a second
+        # embedding family existed. Assigning per column holds one column of
+        # overhead instead of a full copy.
+        cols = [c for c in stacked.columns if c.startswith(prefix)]
+        if not cols:
+            raise ValueError(
+                f"{family} tables in {directory} have no columns starting with "
+                f"{prefix!r}. The families are distinguished by prefix, so a "
+                "mismatch here means the wrong stage wrote this directory."
             )
-        added.extend(c for c in stacked.columns if c.startswith(prefix))
+        keyed = stacked.set_index([key_column, "build_id"])
+        if keyed.index.has_duplicates:
+            raise RuntimeError(
+                f"{family}/{node_type}: a (key, build_id) is duplicated in the "
+                "embedding tables, so the join would be ambiguous."
+            )
+        target = pd.MultiIndex.from_arrays(
+            [frame[key_column], frame["build_id"]]
+        )
+        for column in cols:
+            # float32 explicitly: reindex against a MultiIndex with misses
+            # produces NaN and would otherwise promote to float64, doubling this
+            # block for no precision the model uses.
+            frame[column] = (
+                keyed[column].reindex(target).to_numpy(dtype="float32")
+            )
+        del keyed, target, stacked
+        added.extend(cols)
 
     if added:
         null_share = float(frame[added[0]].isna().mean())
+        # SIZE PRINTED, because this block is the largest thing in the process and
+        # its failure mode is silent: the OOM killer sends SIGKILL, so there is no
+        # traceback to read afterwards, only `Killed`.
+        gib = len(frame) * len(added) * 4 / 1024**3
         print(
             f"joined {len(added)} {family} embedding columns from {directory} "
-            f"({null_share:.1%} of rows have no embedding -- an entity the "
-            "snapshot never saw, which is the inductive case and stays NaN)"
+            f"(~{gib:.1f} GiB float32; {null_share:.1%} of rows have no "
+            "embedding -- an entity the snapshot never saw, which is the "
+            "inductive case and stays NaN)"
         )
         # A GATE, not a note (2026-08-02). This number was computed and
         # printed and nothing acted on it, which made it useless in the one
@@ -297,20 +326,53 @@ def _attach_embedding_family(
     return frame, added
 
 
+#: The two encoder families, by the registry each one feeds.
+RGCN_FAMILY = "rgcn"
+TGN_FAMILY = "tgn"
+ALL_FAMILIES = frozenset({RGCN_FAMILY, TGN_FAMILY})
+
+
+def probe_embedding_families(source: DataSource) -> frozenset[str]:
+    """Which families have tables on disk, WITHOUT joining anything.
+
+    The arm plan needs to know what is available before the join, because the
+    join is the expensive part: attaching both families to a 22.5M-row frame is
+    ~29.5 GB of float32 and no single arm reads more than one of them. Reading
+    one filename per family costs nothing and lets the caller attach only what
+    the planned arms will actually select.
+    """
+    present: set[str] = set()
+    for family, key, default in (
+        (RGCN_FAMILY, "embeddings_dir", "artifacts/stage2/embeddings"),
+        (TGN_FAMILY, "temporal_embeddings_dir", "artifacts/stage4/embeddings"),
+    ):
+        directory = _resolve(source.get(key, default))
+        if directory.is_dir() and any(directory.glob("*__*.parquet")):
+            present.add(family)
+    return frozenset(present)
+
+
 def _attach_embeddings(
     frame: pd.DataFrame,
     matrix_root: Path,
     embeddings_dir: str,
     temporal_embeddings_dir: str,
+    families: frozenset[str] = ALL_FAMILIES,
 ) -> pd.DataFrame:
-    """Join every embedding family present and register each in its own slot.
+    """Join the requested embedding families and register each in its own slot.
 
     Stage 2's R-GCN and Stage 4's TGN are DIFFERENT ENCODERS feeding DIFFERENT
-    arms, so they get different registries. Either may be absent -- three of the
+    arms, so they get different registries. Either may be absent -- four of the
     six arms use neither, and Stage 1 has to keep running before Stage 2 or
     Stage 4 has ever been trained. A missing family leaves its arm to fail with a
     message naming the stage to run, which beats silently training a duplicate of
     a neighbouring arm and reporting it as the GNN's.
+
+    ``families`` EXISTS FOR MEMORY, and it is not a micro-optimisation. The R-GCN
+    block is 128 float32 columns and the TGN block is 200; on 22.5M rows that is
+    11.5 GB and 18 GB. Attaching both put 29.5 GB in one frame and the OOM killer
+    took the process. No arm reads more than one family, so the trainer loads once
+    per family instead.
     """
     from tfgnn.features_meta import (
         TEMPORAL_CARD_EMBED_PREFIX,
@@ -320,24 +382,33 @@ def _attach_embeddings(
     )
     from tfgnn.stage2.embed import CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX
 
-    frame, rgcn = _attach_embedding_family(
-        frame, embeddings_dir, CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX,
-        "Stage 2 R-GCN",
-    )
-    if rgcn:
+    # Registries are CLEARED for a family that was not requested, so a stale
+    # registration from an earlier load in the same process cannot make an arm
+    # select columns this frame does not carry.
+    if RGCN_FAMILY in families:
+        frame, rgcn = _attach_embedding_family(
+            frame, embeddings_dir, CARD_EMBED_PREFIX, MERCHANT_EMBED_PREFIX,
+            "Stage 2 R-GCN",
+        )
         set_embedding_features(rgcn)
+    else:
+        set_embedding_features([])
 
-    frame, tgn = _attach_embedding_family(
-        frame, temporal_embeddings_dir, TEMPORAL_CARD_EMBED_PREFIX,
-        TEMPORAL_MERCHANT_EMBED_PREFIX, "Stage 4 TGN",
-    )
-    if tgn:
+    if TGN_FAMILY in families:
+        frame, tgn = _attach_embedding_family(
+            frame, temporal_embeddings_dir, TEMPORAL_CARD_EMBED_PREFIX,
+            TEMPORAL_MERCHANT_EMBED_PREFIX, "Stage 4 TGN",
+        )
         set_temporal_embedding_features(tgn)
+    else:
+        set_temporal_embedding_features([])
 
     return frame
 
 
-def load(source: DataSource) -> pd.DataFrame:
+def load(
+    source: DataSource, families: frozenset[str] = ALL_FAMILIES
+) -> pd.DataFrame:
     root = _resolve(source["matrix_dir"])
     files = _parquet_files(root)
     print(f"reading {len(files):,} assembled parts from {root}")
@@ -380,6 +451,7 @@ def load(source: DataSource) -> pd.DataFrame:
         # latter precisely so the lift table cannot pick up label-trained
         # vectors by default.
         source.get("temporal_embeddings_dir", "artifacts/stage4/embeddings"),
+        families,
     )
     _validate(frame, source["require_all_feature_columns"])
     return frame

@@ -231,23 +231,35 @@ the TGN was fed the R-GCN's vectors and its −0.0496 was *the R-GCN losing on t
 temporal base*, the same encoder that lost −0.0231 on the graph base. Stage 4's
 export could not have reached the table under any configuration: it wrote no
 `build_id`, which is half the join key. Both are fixed (`temb_c`/`temb_m` in
-their own registry, per-build snapshots), so the arm is now runnable — and
-unmeasured until `--objective link` has been run.
+their own registry, per-build snapshots), and the arm now carries a genuine TGN
+read-out from an `--objective link` run.
 
 Stage 4a (supervised TGN, scores transactions directly, **breaks D5**):
-**0.3824** AUC-PR, ROC-AUC 0.9834, 296× base rate. Graph attention on, 10
-neighbours, 27 kept message columns (raw_dim 54), best epoch 24 of 29 run at
-patience 5, ~6.2 min/epoch. Two caveats travel with that number:
+**0.3241** AUC-PR, ROC-AUC 0.9805, **251× base rate**. Graph attention on, 10
+neighbours, 27 kept message columns (raw_dim 54), seed 13, best epoch 14 of 19
+run at patience 5, ~6.2 min/epoch. Two caveats travel with that number:
 
-- The attention module's edge features were **constant** for this run. `t -
-  last_update` was written the other way round, so `clamp(min=0)` zeroed every
-  edge: measured 0 of 20,507 edges carrying a non-zero time feature. Attention
-  aggregated neighbour memory but could not prefer recent neighbours over old
-  ones. Fixed; 4a needs a re-run.
 - It is **not an architecture comparison**. The TGN sees 27 columns; the 0.5264
   arm sees 57, including the 18 aggregates and the calendar/target-encoding
-  block that the message vector deliberately excludes. Read 0.3824 vs 0.5264 as
+  block that the message vector deliberately excludes. Read 0.3241 vs 0.5264 as
   two feature sets, not two models.
+- **Val is measured in a different regime from test**, by about 0.046 AUC-PR.
+  PyG's `TGNMemory.forward` returns `_get_updated_memory()` in train mode and the
+  committed table in eval mode, so a train-mode pass and an eval-mode pass over
+  the same stream leave memory in different states. Early stopping selects on the
+  train-mode number while the reported test score is eval-mode — which is the
+  deployment-faithful one. Both are leak-free; they are not the same measurement.
+  Measured on the link run: best epoch 10 reported val 0.6109, and the same
+  weights replayed in eval mode gave 0.5650.
+
+**Superseded 4a numbers**, recorded because the trajectory is the argument:
+0.3964 (memory-only, `--no-attention`, 11 message columns — uses no graph);
+0.1888 (48 message columns of which 21 were dead); 0.3824 (attention on, but its
+edge time feature was **constant** — `t - last_update` was written backwards so
+`clamp(min=0)` zeroed every edge, measured 0 of 20,507 carrying a non-zero value,
+and test was scored with memory that had skipped the whole val split). None of
+those are comparable to each other or to 0.3241: the scoring regime moved, and
+Stage 4 was unseeded until 2026-08-03.
 
 ### What that says
 
@@ -274,14 +286,35 @@ Half the test fraud sits in 8% of the rows, and 99.2% of first visits are
 legitimate — so it is a calibrated signal, not the generator handing over the
 label.
 
-**Graph-neural embeddings hurt — once, measured, and it is the R-GCN.** −0.0231
-on the graph base. The dilution mechanism is visible in the arm that used to be
-labelled TGN and was in fact the same R-GCN on the temporal base:
-`best_iteration` rose 114 → 147 while train AUC-PR rose and test fell, and
-`row_pair_gap_seconds` importance dropped 15.3% → 8.5%. Those embeddings did not
-add signal; they **diluted** the feature carrying the arm. Whether a genuine TGN
-read-out does the same is an open question, not a finding — it has never been
-measured.
+**Graph-neural embeddings hurt, and the baseline that shows it is the right one.**
+The R-GCN arm scores 0.1919, which is *above* raw's 0.1711 — so read carelessly it
+looks like a win. It isn't, because the arm is a **strict superset** of
+`raw_plus_graph`: 187 columns = the same 59 plus 128 embedding dims. Comparing it
+to raw credits the GNN with the +0.0340 the aggregates earned and the +0.0099 the
+graph features earned, both of which are sitting inside it. Isolating the 128 dims
+means comparing against the arm that has everything except them:
+
+```
+gain the aggregates + graph features earned : +0.0439
+gain still standing once embeddings are added: +0.0208
+destroyed by the 128 embedding dims          : +0.0231  = 53% of it
+```
+
+The embeddings wiped out over half of what the feature engineering had earned. The
+arm clears raw only because it kept the other half.
+
+The dilution mechanism is visible: `best_iteration` rose 114 → 147 while train
+AUC-PR rose and test fell, and `row_pair_gap_seconds` importance dropped
+15.3% → 8.5%. A tree thresholds one dimension at a time and cannot form
+interactions across 128 correlated dense dims, so they spend regularisation
+budget and crowd out the feature carrying the arm.
+
+**One comparison this ablation never makes.** Every embedding arm carries the
+hand-built graph features alongside the embeddings, so nothing here tests the GNN
+as a *replacement* for them — "skip PageRank and entity resolution, let the network
+learn it." That would be `raw + aggregates + embeddings` against `raw + graph`. It
+needs no GPU time (the embeddings are on disk) and it is the GNN's fairest framing.
+Untested.
 
 ---
 
@@ -292,7 +325,7 @@ The accuracy table undersells it, because it has only one axis:
 | | test AUC-PR | training footprint | new accounts |
 |---|---|---|---|
 | XGBoost + temporal | **0.5264** | O(rows) — whole matrix resident | features are NaN |
-| TGN (4a) | 0.3824 | **O(batch)** — one batch at a time | **real state after one event** |
+| TGN (4a) | 0.3241 | **O(batch)** — one batch at a time | **real state after one event** |
 
 Trees compute global split statistics over all rows, so there is no incremental
 version: you retrain from scratch or not at all. TGN's memory *is* state, so it
@@ -300,10 +333,10 @@ extends as transactions arrive — which is the only route to continuous trainin
 and the reason 36.4% inductive test rows are handled natively rather than as
 missing data.
 
-**The honest framing is a trade, not an improvement.** At 0.14 AUC-PR below the
-trees — on a narrower feature set, and before the attention fix — the TGN trains
-in O(batch), handles never-seen accounts, and can be driven incrementally. Whether that is worth it depends on whether you have 22M rows or
-22B.
+**The honest framing is a trade, not an improvement.** At 0.20 AUC-PR below the
+trees — on a narrower feature set — the TGN trains in O(batch), handles
+never-seen accounts, and can be driven incrementally. Whether that is worth it
+depends on whether you have 22M rows or 22B.
 
 ---
 
@@ -336,7 +369,7 @@ its pip metadata is stricter than what it actually needs.
 The real gap is not the install. **`src/tfgnn/stage4/cugraph_sampler.py` only
 PROBES.** `describe()` and `available()` are called; `build_store()` is not. The
 neighbour sampling still runs through PyG's `LastNeighborLoader`, so
-`"cugraph": true` in `stage4_metrics.json` means *available*, not *used*.
+`"cugraph": true` in `stage4_metrics_*.json` means *available*, not *used*.
 
 Wiring it means replacing that loader with a `cugraph_pyg` GraphStore over each
 window's edges. Expected effect: **throughput only.** Same last-N semantics, same
@@ -355,8 +388,23 @@ label is not comparable to arms that were not.
 The read-out itself never sees a label, and for a while that was the whole check —
 but under `--objective fraud` the *memory being read* was shaped by BCE gradients
 on `is_fraud`, so the vectors are label-shaped even though the export is not. A
-fraud run now writes to `embeddings_fraud/`, which the lift table does not read;
-only a link run writes the directory it does.
+fraud run writes to `embeddings_fraud/`, which the lift table does not read; only
+a link run writes the directory it does.
+
+**The link pretext task is close to vacuous on this graph, and that is a finding
+about the data.** The self-supervised run scored **0.5624 test AUC-PR / 0.5684
+ROC-AUC on a balanced target** — chance is 0.5 — and its training loss reached
+0.6688 against `-ln(0.5) = 0.6931`, i.e. **3.6% of the way** from knowing nothing.
+The reason is density: a card touches roughly **281 of 1,027 merchants**, so the
+bipartite graph is about **27% dense**, where Cora is 0.074% and ogbl-collab
+0.0023%. When a quarter of all possible edges exist, "does this edge exist?"
+carries almost no information — and uniform in-batch negatives are then ~27% false
+negatives, capping even a perfect model near ROC-AUC 0.863.
+
+That matters beyond Stage 4, because **link prediction is the D5-compliant pretext
+task in both GNN stages.** The R-GCN used it too and also produced a negative arm.
+Two architectures, one pretext task, one graph, same outcome — which points at the
+task rather than the models.
 
 **No comparison to published benchmarks.** NVIDIA's 0.79/0.90 are on TabFormer;
 this is not TabFormer, and 0.5264 is below them regardless. The claim worth
