@@ -58,7 +58,7 @@ held.
 ## 3. System design
 
 ```
-tf_gnn_loader_v2  ──►  TigerGraph (schema r3)
+Postgres  ──►  TigerGraph 
                             │
                     ┌───────┴────────────────────────────────┐
                     │  STAGE 1 FEATURE BUILD — all in GSQL   │
@@ -285,7 +285,122 @@ refund — so each amount block is guarded by the count written in the same
 
 ---
 
-## 5. Results
+## 5. What each GNN learns, and what each arm sees
+
+### Are the GNNs just bolted onto XGBoost at the end?
+
+For two of the three, **yes — and that is the design, not an accident.** It is the
+contract this project set out to test, mirroring the published NVIDIA recipe: train
+a GNN, read out a vector per node, append it as columns, let the tree decide. The
+third is different.
+
+| | Stage 2 — R-GCN | Stage 4a — TGN | Stage 4b — TGN |
+|---|---|---|---|
+| architecture | static heterogeneous GNN | temporal GNN + supervised head | *the same TGN*, self-supervised head |
+| trained on | link prediction, **no label** | **the fraud label** — breaks D5 | link prediction, **no label** |
+| what is used | 128 node vectors | a fraud score per transaction | 200 node vectors |
+| reaches XGBoost? | yes, as 128 columns | **no — never enters the lift table** | yes, as 200 columns |
+| the question it answers | does *learned* structure add to *engineered* structure? | can a GNN catch fraud **as it arrives**? | does learned *temporal* structure add? |
+
+4a is the only one that is a predictor rather than a feature generator. It reads
+memory and outputs a probability, so there is no tree downstream — and because it
+trains on the label it is reported alone and never inside the lift table.
+
+### What the R-GCN's 64 numbers per node contain
+
+**Its input is the Stage 1 aggregate block** — the card's own `txn_count`,
+`total_amount`, `avg/min/max_txn_amount` — shared byte for byte with the XGBoost
+arms. Plus a ones-vector for entities with no history. Explicitly **no learnable
+per-node ID embedding**, because D3d requires the model to be inductive.
+
+Message passing runs over **nine relations with separate weights per relation**
+(`Party_Has_Card`, `Party_Shares_Device`, `Party_Shares_IP`, `Merchant_Assigned`,
+the transaction relations). That is what R-GCN is for, and it is genuinely used.
+`Card_Card` is deliberately excluded — it reconstructs the target.
+
+So the 64 numbers are: *a compressed summary of my aggregates, plus the aggregates
+of everything I am connected to — my Party, that Party's shared-device partners,
+their cards, my merchants, their categories — weighted by whatever predicts my
+merchant edges.*
+
+### What the TGN's 100 numbers per node contain
+
+**Its input is 27 feature columns per event** — `amount`, `is_online`, the graph
+block, and **Stage 3's nine temporal columns** — plus 27 missingness flags. A GRU
+consumes 354 numbers on every transaction a node touches (54 raw + 100 source
+memory + 100 destination memory + 100 time encoding) and folds them into a 100-dim
+state.
+
+So the 100 numbers are: *a running compressed summary of what my recent
+transactions looked like*, in the vocabulary of those 27 features.
+
+> **R-GCN = where you sit in the graph, described by your neighbours' aggregates.**
+> **TGN = what you have been doing lately, described by your own event features.**
+
+### Why both lose — one mechanism, not two
+
+Each is a **learned, lossy approximation of something the star-schema join already
+delivers exactly.**
+
+| the network learns, approximately | the join already provides, exactly |
+|---|---|
+| R-GCN: neighbours' aggregates, mixed over the graph | `mer_*`, `cat_*`, `ccom_*`, `mcom_*`, `cre_*` — the merchant's, category's, community's and resolved entity's aggregates, on every row |
+| TGN: recent behavioural history | the nine `row_*` temporal columns — which are literally its own input |
+
+The R-GCN's inputs are the aggregate features and XGBoost has those directly. The
+TGN's inputs are the temporal features and XGBoost has those directly. Each
+compresses into 128 or 200 dense columns what the join hands over losslessly — and
+then a tree, which splits one dimension at a time, works from the compression
+instead of the original.
+
+That single mechanism explains the R-GCN's −0.0231 and the near-chance link
+pretext without either model being broken. It is also why the **pair-score arms**
+exist: three columns (dot, cosine, L2) keep whatever the encoder knows about a
+*pair* in a form a tree can actually split on.
+
+### What each arm sees
+
+`contract` is what `variant_columns` names. `+derived` adds the 19 columns
+`build_features` computes for every arm — `amount`, `is_online`, four time
+components, eleven one-hot columns, two forward-chaining target encodings.
+`-dropped` is the train-fitted removal of all-NaN and constant columns.
+
+| arm | contract | +derived | −dropped | **model sees** |
+|---|---|---|---|---|
+| raw | 4 | 19 | 0 | **19** |
+| + aggregates | 22 | 37 | 2 | **35** |
+| + graph | 59 | 74 | 23 | **51** |
+| + temporal | 68 | 83 | 23 | **60** |
+| + R-GCN embeddings | 187 | 202 | 23 | **179** |
+| + TGN embeddings | 268 | 283 | 23 | **260** |
+| R-GCN instead of graph | 150 | 165 | 2 | **163** |
+| + R-GCN pair score | 62 | 77 | 23 | **54** |
+| + TGN pair score | 71 | 86 | 23 | **63** |
+
+The blocks those counts are built from: **4** fact attributes (`amount`,
+`use_chip`, `error`, `is_online`), **18** aggregates, **37** graph, **9**
+temporal, **128** R-GCN dimensions, **200** TGN dimensions, **3** pair scores.
+
+**Every arm is a strict superset of a shallower one**, which is what makes a lift
+attributable. Two consequences that are easy to get wrong:
+
+- `+ R-GCN embeddings` **contains** the graph block, so its baseline must be
+  `+ graph`, not `raw`. Compared against raw it scores 0.1919 versus 0.1711 and
+  looks like a win; compared against the arm holding everything except its 128
+  columns it costs **0.0231**, which is 53% of the +0.0439 that the aggregates and
+  graph features had earned.
+- `+ temporal` and `+ R-GCN embeddings` are **siblings** off `+ graph` — the two
+  cells of the 2×2 — so their lifts are directly comparable. `+ TGN embeddings`
+  and `+ TGN pair score` are siblings off `+ temporal` for the same reason.
+
+**23 columns are dropped from every graph-carrying arm**: 7 all-NaN because
+`louvain`, `kcore` and `card_interval_max` are `false` in `config.yaml`, and 16
+constant because WCC collapses into one giant component. So the +0.0099 graph lift
+was earned with **51 effective features and no community signal at all**.
+
+---
+
+## 6. Results
 
 Test fraud prevalence is **0.1293%**, so random guessing scores 0.00129 AUC-PR.
 Every number below should be read against that, not against 1.0.
@@ -294,7 +409,7 @@ Every number below should be read against that, not against 1.0.
 |---|---|---|---|---|---|
 | raw | 19 | 0.1711 | [0.1560, 0.1886] | 132× | 0.9053 |
 | + aggregates | 35 | 0.2051 | [0.1868, 0.2235] | 159× | 0.9219 |
-| + graph | 36 | 0.2150 | [0.1961, 0.2320] | 166× | 0.9441 |
+| + graph | 51 | 0.2150 | [0.1961, 0.2320] | 166× | 0.9441 |
 | **+ temporal** | **60** | **0.5631** | **[0.5412, 0.5840]** | **436×** | **0.9909** |
 | + R-GCN embeddings | 179 | 0.1919 | [0.1756, 0.2094] | 149× | 0.9425 |
 | + TGN embeddings | 260 | *not measured* | — | — | — |
@@ -411,7 +526,7 @@ Untested.
 
 ---
 
-## 6. What the GNN offers that the trees do not
+## 7. What the GNN offers that the trees do not
 
 The accuracy table undersells it, because it has only one axis:
 
@@ -433,7 +548,7 @@ depends on whether you have 22M rows or 22B.
 
 ---
 
-## 7. Limitations, stated plainly
+## 8. Limitations, stated plainly
 
 **Synthetic data.** Magnitudes reflect the generator. The *ordering* of the six
 arms transfers; 0.5631 does not.
@@ -512,7 +627,7 @@ making is methodological, not a leaderboard position.
 
 ---
 
-## 8. Running it
+## 9. Running it
 
 ```bash
 make            # everything, end to end
@@ -561,7 +676,7 @@ CPU box   make ARGS=--lift-only
 
 ---
 
-## 9. Where to read further
+## 10. Where to read further
 
 | | |
 |---|---|
