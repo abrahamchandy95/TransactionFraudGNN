@@ -44,6 +44,7 @@ from typing import NotRequired, SupportsFloat, SupportsInt, TypedDict, cast
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.dataset as pads
 from pydantic import TypeAdapter
 
@@ -53,6 +54,7 @@ from tfgnn.features_meta import (
     ASSEMBLED_COLUMNS,
     FACT_CATEGORICAL,
     FACT_ID,
+    FACT_ORDERING,
     LABEL,
     METADATA_COLUMNS,
     SPLIT,
@@ -144,6 +146,53 @@ def report_memory(label: str) -> None:
     except OSError:
         pass
     print(f"  [mem] {label:<46s} now {current:6.1f} GiB  peak {peak:6.1f} GiB")
+
+
+def _resident_gib() -> float | None:
+    """Resident set size in GiB from /proc, or None where /proc is absent."""
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as handle:
+            return int(handle.read().split()[1]) * 4096 / 1024**3
+    except OSError:
+        return None
+
+
+def watch_memory(step_gib: float = 2.0, interval: float = 0.25) -> None:
+    """Print every new resident high-water mark, from a background thread.
+
+    NEEDED BECAUSE THE KILL IS SIGKILL. `report_memory` prints the high-water mark
+    as of the moment it is called, so a spike between two markers never appears --
+    and that is precisely the window this project kept dying in. A 2026-08-04 run
+    reported `peak 67.0 GiB` and was then killed in code that allocates nothing,
+    which only makes sense if the real peak arrived after the print.
+
+    SIGKILL runs no handlers and flushes no buffers, so an atexit report or a
+    final summary is worthless here. The only thing that survives is output
+    already written, which is why this prints as it climbs rather than at the end.
+    Idempotent and daemonised, so it never holds the interpreter open.
+    """
+    if _resident_gib() is None:
+        return
+    if getattr(watch_memory, "_started", False):
+        return
+    watch_memory._started = True  # type: ignore[attr-defined]
+
+    import threading
+
+    def sample() -> None:
+        import time
+
+        high = 0.0
+        while True:
+            current = _resident_gib()
+            if current is None:
+                return
+            if current >= high + step_gib:
+                high = current
+                print(f"  [mem] high-water                                  {high:6.1f} GiB")
+            time.sleep(interval)
+
+    threading.Thread(target=sample, daemon=True, name="mem-watch").start()
 
 
 def _validate(frame: pd.DataFrame, require_features: bool) -> None:
@@ -511,13 +560,47 @@ def load(
                 )
 
     columns = [name for name in ASSEMBLED_COLUMNS]
-    table = pads.dataset([str(path) for path in files], format="parquet").to_table(
-        columns=columns
+    source_dataset = pads.dataset([str(path) for path in files], format="parquet")
+
+    # ============================================================
+    # FEATURES ARE READ AS float32, NOT float64
+    # ============================================================
+    # Measured on 2026-08-04: the arrow table was 13.2 GiB and the frame it
+    # produced 27.3 GiB, before a single embedding column. Half of that is
+    # precision the model never sees -- `features.build_features` casts every
+    # feature to float32 on its way to XGBoost regardless, so a float64 column in
+    # this frame is a copy of a number that will be truncated later.
+    #
+    # ORDERING AND KEY COLUMNS ARE EXCLUDED, and that exclusion is the whole
+    # safety argument. `unix_time` near 1.5e9 needs more than float32's 24 bits of
+    # mantissa, and `event_seq` is the ordering every temporal guarantee in the
+    # project rests on. Casting either would corrupt the split silently.
+    protected = set(METADATA_COLUMNS) | set(FACT_ORDERING)
+    fields: list[pa.Field] = []
+    for name in columns:
+        field = source_dataset.schema.field(name)
+        if name not in protected and pa.types.is_float64(field.type):
+            field = field.with_type(pa.float32())
+        fields.append(field)
+    narrowed = pa.schema(fields)
+    downcast = sum(
+        1
+        for name in columns
+        if narrowed.field(name).type != source_dataset.schema.field(name).type
     )
+    if downcast:
+        print(f"reading {downcast} float64 feature columns as float32")
+        source_dataset = pads.dataset(
+            [str(path) for path in files], format="parquet", schema=narrowed
+        )
+
+    table = source_dataset.to_table(columns=columns)
     report_memory("arrow table read")
-    frame = table.to_pandas()
-    # DROPPED EXPLICITLY. `to_pandas` copies, so the arrow table is dead weight
-    # from here on -- and it is the size of the matrix.
+    # self_destruct + split_blocks RELEASE EACH ARROW CHUNK AS IT CONVERTS.
+    # Without them `to_pandas` holds the whole arrow table alongside the whole
+    # frame -- the measured 13.2 -> 27.3 GiB step was exactly that double. The
+    # table is unusable afterwards, which is why it is deleted immediately.
+    frame = table.to_pandas(self_destruct=True, split_blocks=True)
     del table
     report_memory("arrow -> pandas")
 

@@ -833,12 +833,32 @@ def main() -> None:
     _ = parser.add_argument("--variant", choices=_CLI_VARIANTS, default="all")
     args = parser.parse_args()
 
+    dataset.watch_memory()
     config = load_raw_config()
-    partitions = load_partitions(config)
 
     if args.variant == "all":
-        _ = run_all(config, partitions)
+        # NO PRE-LOAD. `run_all` loads ONCE PER EMBEDDING FAMILY, and handing it a
+        # frame here defeated that completely: the `partitions is not None` branch
+        # exists for the offline smoke, and passing a real load through it put
+        # both families in one frame -- exactly the 29.5 GiB the grouping was
+        # added to avoid.
+        #
+        # That is what killed the 2026-08-04 lift runs, and it is why the trace
+        # ended just after `joined 128 Stage 2 R-GCN embedding columns`: the very
+        # next thing was the 200-column TGN join on top of it, whose transient
+        # took the process past the machine. The marker for it never printed
+        # because SIGKILL arrived first, which made the death look like it
+        # happened in code that allocates nothing.
+        _ = run_all(config)
     else:
+        # One variant needs at most one family; loading the other is pure cost.
+        needs = {
+            "raw_plus_embeddings": frozenset({dataset.RGCN_FAMILY}),
+            "raw_plus_temporal_embeddings": frozenset({dataset.TGN_FAMILY}),
+        }
+        partitions = load_partitions(
+            config, needs.get(str(args.variant), frozenset())
+        )
         _, _ = run_variant(config, args.variant, partitions)
 
 
