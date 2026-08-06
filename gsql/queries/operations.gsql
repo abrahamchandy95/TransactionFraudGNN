@@ -1,0 +1,851 @@
+/*
+===============================================================================
+Operational census and hard load gates for TransactionFraud_GNN.
+
+These queries never mutate graph data. A non-zero output whose name ends in
+_MUST_BE_ZERO is a hard stop before export or training.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_graph_stats()
+FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  SumAccum<INT> @@parties, @@accounts, @@cards, @@merchants;
+  SumAccum<INT> @@merchant_locations, @@devices, @@ip_addresses;
+  SumAccum<INT> @@emails, @@phones, @@addresses, @@identity_documents;
+  SumAccum<INT> @@transactions;
+
+  MinAccum<UINT> @@min_event_seq, @@min_event_ts_ms;
+  MaxAccum<UINT> @@max_event_seq, @@max_event_ts_ms;
+  SumAccum<INT> @@known_labels, @@unknown_labels, @@fraud_labels;
+  MapAccum<INT, SumAccum<INT>> @@label_histogram;
+
+  p = SELECT v FROM Party:v POST-ACCUM (v) @@parties += 1;
+  a = SELECT v FROM Account:v POST-ACCUM (v) @@accounts += 1;
+  c = SELECT v FROM Card:v POST-ACCUM (v) @@cards += 1;
+  m = SELECT v FROM Merchant:v POST-ACCUM (v) @@merchants += 1;
+  l = SELECT v FROM Merchant_Location:v POST-ACCUM (v) @@merchant_locations += 1;
+  d = SELECT v FROM Device:v POST-ACCUM (v) @@devices += 1;
+  i = SELECT v FROM IP_Address:v POST-ACCUM (v) @@ip_addresses += 1;
+  e = SELECT v FROM Email:v POST-ACCUM (v) @@emails += 1;
+  ph = SELECT v FROM Phone:v POST-ACCUM (v) @@phones += 1;
+  ad = SELECT v FROM Address:v POST-ACCUM (v) @@addresses += 1;
+  doc = SELECT v FROM Identity_Document:v POST-ACCUM (v) @@identity_documents += 1;
+
+  tx = SELECT t FROM Payment_Transaction:t
+       POST-ACCUM (t)
+         @@transactions += 1,
+         @@min_event_seq += t.event_seq,
+         @@max_event_seq += t.event_seq,
+         @@min_event_ts_ms += t.event_ts_ms,
+         @@max_event_ts_ms += t.event_ts_ms,
+         @@label_histogram += (t.fraud_label -> 1),
+         IF t.label_known THEN
+           @@known_labels += 1,
+           IF t.fraud_label == 1 THEN @@fraud_labels += 1 END
+         ELSE
+           @@unknown_labels += 1
+         END;
+
+  UINT min_event_seq = @@min_event_seq;
+  UINT min_event_ts_ms = @@min_event_ts_ms;
+  IF @@transactions == 0 THEN
+    min_event_seq = 0;
+    min_event_ts_ms = 0;
+  END;
+
+  PRINT @@parties AS party_count,
+        @@accounts AS account_count,
+        @@cards AS card_count,
+        @@merchants AS merchant_count,
+        @@merchant_locations AS merchant_location_count,
+        @@devices AS device_count,
+        @@ip_addresses AS ip_address_count,
+        @@emails AS email_count,
+        @@phones AS phone_count,
+        @@addresses AS address_count,
+        @@identity_documents AS identity_document_count,
+        @@transactions AS transaction_count;
+
+  PRINT min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq,
+        min_event_ts_ms AS min_event_ts_ms,
+        @@max_event_ts_ms AS max_event_ts_ms,
+        @@known_labels AS known_label_count,
+        @@unknown_labels AS unknown_label_count,
+        @@fraud_labels AS fraud_count,
+        @@label_histogram AS label_histogram;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_validate_graph()
+FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* Transaction endpoint cardinalities. */
+  SumAccum<INT> @account_edges, @card_edges, @merchant_edges;
+  SumAccum<INT> @location_edges, @device_edges, @ip_edges;
+
+  SumAccum<INT> @@transactions;
+  MinAccum<UINT> @@min_event_seq;
+  MaxAccum<UINT> @@max_event_seq;
+  SumAccum<INT> @@sum_event_seq;
+
+  SumAccum<INT> @@empty_graph;
+  SumAccum<INT> @@event_seq_zero, @@event_ts_zero;
+  /* Cheap necessary-condition sentinel only. Exact sequence uniqueness,
+     continuity, and chronological ordering are asserted by the export client. */
+  SumAccum<INT> @@event_seq_sentinel_errors;
+  SumAccum<INT> @@amount_missing;
+  SumAccum<INT> @@empty_transaction_id;
+  SumAccum<INT> @@empty_persistent_vertex_id;
+
+  SumAccum<INT> @@label_known_bad_domain;
+  SumAccum<INT> @@label_unknown_bad_value;
+  SumAccum<INT> @@label_known_missing_availability;
+  SumAccum<INT> @@label_available_before_event;
+  SumAccum<INT> @@label_unknown_has_availability;
+
+  SumAccum<INT> @@missing_account, @@multiple_accounts;
+  SumAccum<INT> @@missing_merchant, @@multiple_merchants;
+  SumAccum<INT> @@multiple_cards, @@multiple_locations;
+  SumAccum<INT> @@multiple_devices, @@multiple_ips;
+  SumAccum<INT> @visible_owner_edges, @visible_operator_edges;
+  SumAccum<INT> @@accounts_missing_owner;
+  SumAccum<INT> @@merchants_missing_operator;
+  SumAccum<INT> @@merchants_with_multiple_operators;
+
+  SumAccum<INT> @@account_edge_seq_mismatch, @@account_edge_time_mismatch;
+  SumAccum<INT> @@card_edge_seq_mismatch, @@card_edge_time_mismatch;
+  SumAccum<INT> @@merchant_edge_seq_mismatch, @@merchant_edge_time_mismatch;
+  SumAccum<INT> @@location_edge_seq_mismatch, @@location_edge_time_mismatch;
+  SumAccum<INT> @@device_edge_seq_mismatch, @@device_edge_time_mismatch;
+  SumAccum<INT> @@ip_edge_seq_mismatch, @@ip_edge_time_mismatch;
+  SumAccum<INT> @@endpoint_first_seen_after_event_seq;
+  SumAccum<INT> @@endpoint_first_seen_after_event_ts;
+
+  SumAccum<INT> @@zero_first_seen_seq, @@zero_first_seen_ts;
+  SumAccum<INT> @@lifecycle_date_after_first_seen;
+  SumAccum<INT> @@invalid_party_type;
+  SumAccum<INT> @@invalid_static_edge_window;
+  SumAccum<INT> @@static_edge_before_endpoint;
+
+  /* Count and validate every transaction-participation edge from the
+     transaction side. Reverse edges are synchronized by TigerGraph. */
+  account_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_Account>:rel)- Account:a
+      ACCUM
+        t.@account_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@account_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@account_edge_time_mismatch += 1
+        END,
+        IF a.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF a.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  card_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Card>:rel)- Card:c
+      ACCUM
+        t.@card_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@card_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@card_edge_time_mismatch += 1
+        END,
+        IF c.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF c.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  merchant_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Merchant>:rel)- Merchant:m
+      ACCUM
+        t.@merchant_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@merchant_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@merchant_edge_time_mismatch += 1
+        END,
+        IF m.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF m.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  location_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Location>:rel)- Merchant_Location:l
+      ACCUM
+        t.@location_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@location_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@location_edge_time_mismatch += 1
+        END,
+        IF l.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF l.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  device_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Device>:rel)- Device:d
+      ACCUM
+        t.@device_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@device_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@device_edge_time_mismatch += 1
+        END,
+        IF d.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF d.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  ip_links = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_IP>:rel)- IP_Address:i
+      ACCUM
+        t.@ip_edges += 1,
+        IF rel.event_seq != t.event_seq THEN
+          @@ip_edge_seq_mismatch += 1
+        END,
+        IF rel.event_ts_ms != t.event_ts_ms THEN
+          @@ip_edge_time_mismatch += 1
+        END,
+        IF i.first_seen_seq > t.event_seq THEN
+          @@endpoint_first_seen_after_event_seq += 1
+        END,
+        IF i.first_seen_ts_ms > t.event_ts_ms THEN
+          @@endpoint_first_seen_after_event_ts += 1
+        END;
+
+  tx = SELECT t FROM Payment_Transaction:t
+       POST-ACCUM (t)
+         @@transactions += 1,
+         @@min_event_seq += t.event_seq,
+         @@max_event_seq += t.event_seq,
+         @@sum_event_seq += t.event_seq,
+
+         IF t.transaction_id == "" THEN @@empty_transaction_id += 1 END,
+         IF t.event_seq == 0 THEN @@event_seq_zero += 1 END,
+         IF t.event_ts_ms == 0 THEN @@event_ts_zero += 1 END,
+         IF NOT t.amount_present THEN @@amount_missing += 1 END,
+
+         IF t.label_known THEN
+           IF t.fraud_label != 0 AND t.fraud_label != 1 THEN
+             @@label_known_bad_domain += 1
+           END,
+           IF t.label_available_seq == 0 OR t.label_available_ts_ms == 0 THEN
+             @@label_known_missing_availability += 1
+           END,
+           IF t.label_available_seq < t.event_seq
+              OR t.label_available_ts_ms < t.event_ts_ms THEN
+             @@label_available_before_event += 1
+           END
+         ELSE
+           IF t.fraud_label != -1 THEN @@label_unknown_bad_value += 1 END,
+           IF t.label_available_seq != 0 OR t.label_available_ts_ms != 0 THEN
+             @@label_unknown_has_availability += 1
+           END
+         END,
+
+         IF t.@account_edges == 0 THEN @@missing_account += 1 END,
+         IF t.@account_edges > 1 THEN @@multiple_accounts += 1 END,
+         IF t.@merchant_edges == 0 THEN @@missing_merchant += 1 END,
+         IF t.@merchant_edges > 1 THEN @@multiple_merchants += 1 END,
+         IF t.@card_edges > 1 THEN @@multiple_cards += 1 END,
+         IF t.@location_edges > 1 THEN @@multiple_locations += 1 END,
+         IF t.@device_edges > 1 THEN @@multiple_devices += 1 END,
+         IF t.@ip_edges > 1 THEN @@multiple_ips += 1 END;
+
+  /* A compact necessary-condition sentinel; min/max/sum cannot by themselves
+     prove uniqueness. The export client must additionally assert the complete
+     snapshot is exactly 1..N and ordered by (event_ts_ms, transaction_id). */
+  IF @@transactions == 0 THEN
+    @@empty_graph += 1;
+  ELSE
+    IF @@min_event_seq != 1 THEN @@event_seq_sentinel_errors += 1; END;
+    IF @@max_event_seq != @@transactions THEN
+      @@event_seq_sentinel_errors += 1;
+    END;
+    IF @@sum_event_seq != (@@transactions * (@@transactions + 1)) / 2 THEN
+      @@event_seq_sentinel_errors += 1;
+    END;
+  END;
+
+  /* All persistent vertices must have a positive first-observation stamp. */
+  fs_party = SELECT v FROM Party:v POST-ACCUM (v)
+      IF v.party_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END,
+      IF v.customer_since_ts_ms > 0
+         AND v.customer_since_ts_ms > v.first_seen_ts_ms THEN
+        @@lifecycle_date_after_first_seen += 1
+      END,
+      IF v.party_type != "individual"
+         AND v.party_type != "company"
+         AND v.party_type != "merchant_entity"
+         AND v.party_type != "unknown" THEN
+        @@invalid_party_type += 1
+      END;
+  fs_account = SELECT v FROM Account:v POST-ACCUM (v)
+      IF v.account_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END,
+      IF v.opened_ts_ms > 0 AND v.opened_ts_ms > v.first_seen_ts_ms THEN
+        @@lifecycle_date_after_first_seen += 1
+      END;
+  fs_card = SELECT v FROM Card:v POST-ACCUM (v)
+      IF v.card_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END,
+      IF v.issued_ts_ms > 0 AND v.issued_ts_ms > v.first_seen_ts_ms THEN
+        @@lifecycle_date_after_first_seen += 1
+      END;
+  fs_merchant = SELECT v FROM Merchant:v POST-ACCUM (v)
+      IF v.merchant_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END,
+      IF v.onboarded_ts_ms > 0
+         AND v.onboarded_ts_ms > v.first_seen_ts_ms THEN
+        @@lifecycle_date_after_first_seen += 1
+      END;
+  fs_location = SELECT v FROM Merchant_Location:v POST-ACCUM (v)
+      IF v.location_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_device = SELECT v FROM Device:v POST-ACCUM (v)
+      IF v.device_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_ip = SELECT v FROM IP_Address:v POST-ACCUM (v)
+      IF v.ip_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_email = SELECT v FROM Email:v POST-ACCUM (v)
+      IF v.email_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_phone = SELECT v FROM Phone:v POST-ACCUM (v)
+      IF v.phone_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_address = SELECT v FROM Address:v POST-ACCUM (v)
+      IF v.address_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+  fs_document = SELECT v FROM Identity_Document:v POST-ACCUM (v)
+      IF v.document_id == "" THEN @@empty_persistent_vertex_id += 1 END,
+      IF v.first_seen_seq == 0 THEN @@zero_first_seen_seq += 1 END,
+      IF v.first_seen_ts_ms == 0 THEN @@zero_first_seen_ts += 1 END;
+
+  /* Slowly changing relations must have coherent visibility windows and
+     cannot predate either endpoint's first observation. */
+  own = SELECT p FROM Party:p -(Party_Owns_Account>:rel)- Account:a
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < a.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_card = SELECT a FROM Account:a -(Account_Has_Card>:rel)- Card:c
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < a.first_seen_seq
+             OR rel.valid_from_seq < c.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_email = SELECT p FROM Party:p -(Party_Has_Email>:rel)- Email:e
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < e.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_phone = SELECT p FROM Party:p -(Party_Has_Phone>:rel)- Phone:ph
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < ph.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_address = SELECT p FROM Party:p -(Party_Has_Address>:rel)- Address:ad
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < ad.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_document = SELECT p
+        FROM Party:p
+             -(Party_Has_Identity_Document>:rel)- Identity_Document:d
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < d.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  merchant_location = SELECT m
+        FROM Merchant:m -(Merchant_Has_Location>:rel)- Merchant_Location:l
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < m.first_seen_seq
+             OR rel.valid_from_seq < l.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_device = SELECT p FROM Party:p -(Party_Has_Device>:rel)- Device:d
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < d.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  has_ip = SELECT p FROM Party:p -(Party_Has_IP>:rel)- IP_Address:i
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < i.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  operates_merchant = SELECT p
+        FROM Party:p -(Party_Operates_Merchant>:rel)- Merchant:m
+        ACCUM
+          IF rel.valid_from_seq == 0
+             OR (rel.valid_to_seq > 0
+                 AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+            @@invalid_static_edge_window += 1
+          END,
+          IF rel.valid_from_seq < p.first_seen_seq
+             OR rel.valid_from_seq < m.first_seen_seq THEN
+            @@static_edge_before_endpoint += 1
+          END;
+
+  /* Every Account must remain reachable from at least one Party at the graph
+     high-water mark. Multiple visible owners are allowed for joint accounts. */
+  visible_owner_links = SELECT a
+        FROM Party:p -(Party_Owns_Account>:rel)- Account:a
+        WHERE rel.valid_from_seq <= @@max_event_seq
+          AND (rel.valid_to_seq == 0 OR @@max_event_seq < rel.valid_to_seq)
+        ACCUM a.@visible_owner_edges += 1;
+
+  account_owner_cardinality = SELECT a FROM Account:a POST-ACCUM (a)
+        IF a.@visible_owner_edges == 0 THEN
+          @@accounts_missing_owner += 1
+        END;
+
+  /* A merchant has exactly one operating Party at the graph high-water mark.
+     Historical operator edges may coexist when their validity windows do not
+     overlap the high-water snapshot. */
+  visible_operator_links = SELECT m
+        FROM Party:p -(Party_Operates_Merchant>:rel)- Merchant:m
+        WHERE rel.valid_from_seq <= @@max_event_seq
+          AND (rel.valid_to_seq == 0 OR @@max_event_seq < rel.valid_to_seq)
+        ACCUM m.@visible_operator_edges += 1;
+
+  merchant_operator_cardinality = SELECT m FROM Merchant:m POST-ACCUM (m)
+        IF m.@visible_operator_edges == 0 THEN
+          @@merchants_missing_operator += 1
+        END,
+        IF m.@visible_operator_edges > 1 THEN
+          @@merchants_with_multiple_operators += 1
+        END;
+
+  PRINT @@transactions AS transaction_count,
+        @@min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq;
+
+  PRINT @@empty_graph AS empty_graph_MUST_BE_ZERO,
+        @@event_seq_zero AS event_seq_zero_MUST_BE_ZERO,
+        @@event_ts_zero AS event_ts_zero_MUST_BE_ZERO,
+        @@event_seq_sentinel_errors
+          AS event_seq_sentinel_errors_MUST_BE_ZERO,
+        @@amount_missing AS amount_missing_MUST_BE_ZERO,
+        @@empty_transaction_id AS empty_transaction_id_MUST_BE_ZERO,
+        @@empty_persistent_vertex_id
+          AS empty_persistent_vertex_id_MUST_BE_ZERO;
+
+  PRINT @@label_known_bad_domain AS label_known_bad_domain_MUST_BE_ZERO,
+        @@label_unknown_bad_value AS label_unknown_bad_value_MUST_BE_ZERO,
+        @@label_known_missing_availability
+          AS label_known_missing_availability_MUST_BE_ZERO,
+        @@label_available_before_event
+          AS label_available_before_event_MUST_BE_ZERO,
+        @@label_unknown_has_availability
+          AS label_unknown_has_availability_MUST_BE_ZERO;
+
+  PRINT @@missing_account AS transactions_missing_account_MUST_BE_ZERO,
+        @@multiple_accounts AS transactions_with_multiple_accounts_MUST_BE_ZERO,
+        @@missing_merchant AS transactions_missing_merchant_MUST_BE_ZERO,
+        @@multiple_merchants AS transactions_with_multiple_merchants_MUST_BE_ZERO,
+        @@multiple_cards AS transactions_with_multiple_cards_MUST_BE_ZERO,
+        @@multiple_locations AS transactions_with_multiple_locations_MUST_BE_ZERO,
+        @@multiple_devices AS transactions_with_multiple_devices_MUST_BE_ZERO,
+        @@multiple_ips AS transactions_with_multiple_ips_MUST_BE_ZERO;
+
+  PRINT @@accounts_missing_owner
+          AS accounts_missing_cutoff_visible_owner_MUST_BE_ZERO,
+        @@merchants_missing_operator
+          AS merchants_missing_cutoff_visible_operator_MUST_BE_ZERO,
+        @@merchants_with_multiple_operators
+          AS merchants_with_multiple_cutoff_visible_operators_MUST_BE_ZERO;
+
+  PRINT @@account_edge_seq_mismatch AS account_edge_seq_mismatch_MUST_BE_ZERO,
+        @@account_edge_time_mismatch AS account_edge_time_mismatch_MUST_BE_ZERO,
+        @@card_edge_seq_mismatch AS card_edge_seq_mismatch_MUST_BE_ZERO,
+        @@card_edge_time_mismatch AS card_edge_time_mismatch_MUST_BE_ZERO,
+        @@merchant_edge_seq_mismatch AS merchant_edge_seq_mismatch_MUST_BE_ZERO,
+        @@merchant_edge_time_mismatch AS merchant_edge_time_mismatch_MUST_BE_ZERO,
+        @@location_edge_seq_mismatch AS location_edge_seq_mismatch_MUST_BE_ZERO,
+        @@location_edge_time_mismatch AS location_edge_time_mismatch_MUST_BE_ZERO,
+        @@device_edge_seq_mismatch AS device_edge_seq_mismatch_MUST_BE_ZERO,
+        @@device_edge_time_mismatch AS device_edge_time_mismatch_MUST_BE_ZERO,
+        @@ip_edge_seq_mismatch AS ip_edge_seq_mismatch_MUST_BE_ZERO,
+        @@ip_edge_time_mismatch AS ip_edge_time_mismatch_MUST_BE_ZERO,
+        @@endpoint_first_seen_after_event_seq
+          AS endpoint_first_seen_after_event_seq_MUST_BE_ZERO,
+        @@endpoint_first_seen_after_event_ts
+          AS endpoint_first_seen_after_event_ts_MUST_BE_ZERO;
+
+  PRINT @@zero_first_seen_seq AS zero_first_seen_seq_MUST_BE_ZERO,
+        @@zero_first_seen_ts AS zero_first_seen_ts_MUST_BE_ZERO,
+        @@lifecycle_date_after_first_seen
+          AS lifecycle_date_after_first_seen_MUST_BE_ZERO,
+        @@invalid_party_type AS invalid_party_type_MUST_BE_ZERO,
+        @@invalid_static_edge_window AS invalid_static_edge_window_MUST_BE_ZERO,
+        @@static_edge_before_endpoint AS static_edge_before_endpoint_MUST_BE_ZERO;
+}
+
+
+/* Profile tokenized identifier and infrastructure hubs at an explicit
+   historical cutoff. The degree is the number of visible Party associations,
+   not lifetime outdegree. No token values are returned. Use this output to
+   choose relation-specific fanouts and hub handling from the loaded corpus. */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_profile_shared_identifiers(
+    UINT cutoff_event_seq,
+    UINT cutoff_ts_ms,
+    INT hub_degree = 1000
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  SumAccum<INT> @visible_party_degree;
+
+  /* Fixed buckets keep the operational response bounded regardless of the
+     number of distinct degrees in the loaded graph. */
+  MapAccum<STRING, SumAccum<INT>> @@email_degree_histogram;
+  MapAccum<STRING, SumAccum<INT>> @@phone_degree_histogram;
+  MapAccum<STRING, SumAccum<INT>> @@address_degree_histogram;
+  MapAccum<STRING, SumAccum<INT>> @@document_degree_histogram;
+  MapAccum<STRING, SumAccum<INT>> @@device_degree_histogram;
+  MapAccum<STRING, SumAccum<INT>> @@ip_degree_histogram;
+
+  MaxAccum<INT> @@max_email_degree, @@max_phone_degree;
+  MaxAccum<INT> @@max_address_degree, @@max_document_degree;
+  MaxAccum<INT> @@max_device_degree, @@max_ip_degree;
+  SumAccum<INT> @@shared_emails, @@shared_phones;
+  SumAccum<INT> @@shared_addresses, @@shared_documents;
+  SumAccum<INT> @@shared_devices, @@shared_ips;
+  SumAccum<INT> @@email_hubs, @@phone_hubs, @@address_hubs, @@document_hubs;
+  SumAccum<INT> @@device_hubs, @@ip_hubs;
+  SumAccum<INT> @@bad_cutoff;
+  SumAccum<INT> @@exact_cutoff_event_count;
+  SumAccum<INT> @@cutoff_not_exact_event;
+  SumAccum<INT> @@cutoff_splits_timestamp_group;
+  SumAccum<INT> @@cutoff_clock_disagreement;
+  INT effective_hub_degree = hub_degree;
+
+  IF cutoff_event_seq == 0 OR cutoff_ts_ms == 0 THEN
+    @@bad_cutoff += 1;
+  END;
+  IF hub_degree <= 0 THEN
+    effective_hub_degree = 1;
+    @@bad_cutoff += 1;
+  END;
+
+  ExactCutoff = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq == cutoff_event_seq
+        AND t.event_ts_ms == cutoff_ts_ms
+      POST-ACCUM (t) @@exact_cutoff_event_count += 1;
+
+  LaterAtSameTimestamp = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq > cutoff_event_seq
+        AND t.event_ts_ms == cutoff_ts_ms
+      POST-ACCUM (t) @@cutoff_splits_timestamp_group += 1;
+
+  ClockDisagreement = SELECT t FROM Payment_Transaction:t
+      WHERE (t.event_seq <= cutoff_event_seq
+             AND t.event_ts_ms > cutoff_ts_ms)
+         OR (t.event_seq > cutoff_event_seq
+             AND t.event_ts_ms <= cutoff_ts_ms)
+      POST-ACCUM (t) @@cutoff_clock_disagreement += 1;
+
+  IF @@exact_cutoff_event_count != 1 THEN
+    @@cutoff_not_exact_event += 1;
+  END;
+
+  visible_emails = SELECT e
+      FROM Party:p -(Party_Has_Email>:rel)- Email:e
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND e.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM e.@visible_party_degree += 1;
+
+  visible_phones = SELECT ph
+      FROM Party:p -(Party_Has_Phone>:rel)- Phone:ph
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND ph.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM ph.@visible_party_degree += 1;
+
+  visible_addresses = SELECT a
+      FROM Party:p -(Party_Has_Address>:rel)- Address:a
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND a.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM a.@visible_party_degree += 1;
+
+  visible_documents = SELECT d
+      FROM Party:p
+           -(Party_Has_Identity_Document>:rel)- Identity_Document:d
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND d.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM d.@visible_party_degree += 1;
+
+  visible_devices = SELECT d
+      FROM Party:p -(Party_Has_Device>:rel)- Device:d
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND d.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM d.@visible_party_degree += 1;
+
+  visible_ips = SELECT i
+      FROM Party:p -(Party_Has_IP>:rel)- IP_Address:i
+      WHERE cutoff_event_seq > 0
+        AND p.first_seen_seq <= cutoff_event_seq
+        AND i.first_seen_seq <= cutoff_event_seq
+        AND rel.valid_from_seq <= cutoff_event_seq
+        AND (rel.valid_to_seq == 0 OR cutoff_event_seq < rel.valid_to_seq)
+      ACCUM i.@visible_party_degree += 1;
+
+  email_report = SELECT e FROM Email:e
+      WHERE e.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (e)
+      IF e.@visible_party_degree == 0 THEN @@email_degree_histogram += ("0" -> 1) END,
+      IF e.@visible_party_degree == 1 THEN @@email_degree_histogram += ("1" -> 1) END,
+      IF e.@visible_party_degree >= 2 AND e.@visible_party_degree <= 4 THEN @@email_degree_histogram += ("2-4" -> 1) END,
+      IF e.@visible_party_degree >= 5 AND e.@visible_party_degree <= 9 THEN @@email_degree_histogram += ("5-9" -> 1) END,
+      IF e.@visible_party_degree >= 10 AND e.@visible_party_degree <= 49 THEN @@email_degree_histogram += ("10-49" -> 1) END,
+      IF e.@visible_party_degree >= 50 AND e.@visible_party_degree <= 99 THEN @@email_degree_histogram += ("50-99" -> 1) END,
+      IF e.@visible_party_degree >= 100 AND e.@visible_party_degree <= 499 THEN @@email_degree_histogram += ("100-499" -> 1) END,
+      IF e.@visible_party_degree >= 500 AND e.@visible_party_degree <= 999 THEN @@email_degree_histogram += ("500-999" -> 1) END,
+      IF e.@visible_party_degree >= 1000 THEN @@email_degree_histogram += ("1000+" -> 1) END,
+      @@max_email_degree += e.@visible_party_degree,
+      IF e.@visible_party_degree > 1 THEN @@shared_emails += 1 END,
+      IF e.@visible_party_degree >= effective_hub_degree THEN
+        @@email_hubs += 1
+      END;
+
+  phone_report = SELECT ph FROM Phone:ph
+      WHERE ph.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (ph)
+      IF ph.@visible_party_degree == 0 THEN @@phone_degree_histogram += ("0" -> 1) END,
+      IF ph.@visible_party_degree == 1 THEN @@phone_degree_histogram += ("1" -> 1) END,
+      IF ph.@visible_party_degree >= 2 AND ph.@visible_party_degree <= 4 THEN @@phone_degree_histogram += ("2-4" -> 1) END,
+      IF ph.@visible_party_degree >= 5 AND ph.@visible_party_degree <= 9 THEN @@phone_degree_histogram += ("5-9" -> 1) END,
+      IF ph.@visible_party_degree >= 10 AND ph.@visible_party_degree <= 49 THEN @@phone_degree_histogram += ("10-49" -> 1) END,
+      IF ph.@visible_party_degree >= 50 AND ph.@visible_party_degree <= 99 THEN @@phone_degree_histogram += ("50-99" -> 1) END,
+      IF ph.@visible_party_degree >= 100 AND ph.@visible_party_degree <= 499 THEN @@phone_degree_histogram += ("100-499" -> 1) END,
+      IF ph.@visible_party_degree >= 500 AND ph.@visible_party_degree <= 999 THEN @@phone_degree_histogram += ("500-999" -> 1) END,
+      IF ph.@visible_party_degree >= 1000 THEN @@phone_degree_histogram += ("1000+" -> 1) END,
+      @@max_phone_degree += ph.@visible_party_degree,
+      IF ph.@visible_party_degree > 1 THEN @@shared_phones += 1 END,
+      IF ph.@visible_party_degree >= effective_hub_degree THEN
+        @@phone_hubs += 1
+      END;
+
+  address_report = SELECT a FROM Address:a
+      WHERE a.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (a)
+      IF a.@visible_party_degree == 0 THEN @@address_degree_histogram += ("0" -> 1) END,
+      IF a.@visible_party_degree == 1 THEN @@address_degree_histogram += ("1" -> 1) END,
+      IF a.@visible_party_degree >= 2 AND a.@visible_party_degree <= 4 THEN @@address_degree_histogram += ("2-4" -> 1) END,
+      IF a.@visible_party_degree >= 5 AND a.@visible_party_degree <= 9 THEN @@address_degree_histogram += ("5-9" -> 1) END,
+      IF a.@visible_party_degree >= 10 AND a.@visible_party_degree <= 49 THEN @@address_degree_histogram += ("10-49" -> 1) END,
+      IF a.@visible_party_degree >= 50 AND a.@visible_party_degree <= 99 THEN @@address_degree_histogram += ("50-99" -> 1) END,
+      IF a.@visible_party_degree >= 100 AND a.@visible_party_degree <= 499 THEN @@address_degree_histogram += ("100-499" -> 1) END,
+      IF a.@visible_party_degree >= 500 AND a.@visible_party_degree <= 999 THEN @@address_degree_histogram += ("500-999" -> 1) END,
+      IF a.@visible_party_degree >= 1000 THEN @@address_degree_histogram += ("1000+" -> 1) END,
+      @@max_address_degree += a.@visible_party_degree,
+      IF a.@visible_party_degree > 1 THEN @@shared_addresses += 1 END,
+      IF a.@visible_party_degree >= effective_hub_degree THEN
+        @@address_hubs += 1
+      END;
+
+  document_report = SELECT d FROM Identity_Document:d
+      WHERE d.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (d)
+      IF d.@visible_party_degree == 0 THEN @@document_degree_histogram += ("0" -> 1) END,
+      IF d.@visible_party_degree == 1 THEN @@document_degree_histogram += ("1" -> 1) END,
+      IF d.@visible_party_degree >= 2 AND d.@visible_party_degree <= 4 THEN @@document_degree_histogram += ("2-4" -> 1) END,
+      IF d.@visible_party_degree >= 5 AND d.@visible_party_degree <= 9 THEN @@document_degree_histogram += ("5-9" -> 1) END,
+      IF d.@visible_party_degree >= 10 AND d.@visible_party_degree <= 49 THEN @@document_degree_histogram += ("10-49" -> 1) END,
+      IF d.@visible_party_degree >= 50 AND d.@visible_party_degree <= 99 THEN @@document_degree_histogram += ("50-99" -> 1) END,
+      IF d.@visible_party_degree >= 100 AND d.@visible_party_degree <= 499 THEN @@document_degree_histogram += ("100-499" -> 1) END,
+      IF d.@visible_party_degree >= 500 AND d.@visible_party_degree <= 999 THEN @@document_degree_histogram += ("500-999" -> 1) END,
+      IF d.@visible_party_degree >= 1000 THEN @@document_degree_histogram += ("1000+" -> 1) END,
+      @@max_document_degree += d.@visible_party_degree,
+      IF d.@visible_party_degree > 1 THEN @@shared_documents += 1 END,
+      IF d.@visible_party_degree >= effective_hub_degree THEN
+        @@document_hubs += 1
+      END;
+
+  device_report = SELECT d FROM Device:d
+      WHERE d.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (d)
+      IF d.@visible_party_degree == 0 THEN @@device_degree_histogram += ("0" -> 1) END,
+      IF d.@visible_party_degree == 1 THEN @@device_degree_histogram += ("1" -> 1) END,
+      IF d.@visible_party_degree >= 2 AND d.@visible_party_degree <= 4 THEN @@device_degree_histogram += ("2-4" -> 1) END,
+      IF d.@visible_party_degree >= 5 AND d.@visible_party_degree <= 9 THEN @@device_degree_histogram += ("5-9" -> 1) END,
+      IF d.@visible_party_degree >= 10 AND d.@visible_party_degree <= 49 THEN @@device_degree_histogram += ("10-49" -> 1) END,
+      IF d.@visible_party_degree >= 50 AND d.@visible_party_degree <= 99 THEN @@device_degree_histogram += ("50-99" -> 1) END,
+      IF d.@visible_party_degree >= 100 AND d.@visible_party_degree <= 499 THEN @@device_degree_histogram += ("100-499" -> 1) END,
+      IF d.@visible_party_degree >= 500 AND d.@visible_party_degree <= 999 THEN @@device_degree_histogram += ("500-999" -> 1) END,
+      IF d.@visible_party_degree >= 1000 THEN @@device_degree_histogram += ("1000+" -> 1) END,
+      @@max_device_degree += d.@visible_party_degree,
+      IF d.@visible_party_degree > 1 THEN @@shared_devices += 1 END,
+      IF d.@visible_party_degree >= effective_hub_degree THEN
+        @@device_hubs += 1
+      END;
+
+  ip_report = SELECT i FROM IP_Address:i
+      WHERE i.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (i)
+      IF i.@visible_party_degree == 0 THEN @@ip_degree_histogram += ("0" -> 1) END,
+      IF i.@visible_party_degree == 1 THEN @@ip_degree_histogram += ("1" -> 1) END,
+      IF i.@visible_party_degree >= 2 AND i.@visible_party_degree <= 4 THEN @@ip_degree_histogram += ("2-4" -> 1) END,
+      IF i.@visible_party_degree >= 5 AND i.@visible_party_degree <= 9 THEN @@ip_degree_histogram += ("5-9" -> 1) END,
+      IF i.@visible_party_degree >= 10 AND i.@visible_party_degree <= 49 THEN @@ip_degree_histogram += ("10-49" -> 1) END,
+      IF i.@visible_party_degree >= 50 AND i.@visible_party_degree <= 99 THEN @@ip_degree_histogram += ("50-99" -> 1) END,
+      IF i.@visible_party_degree >= 100 AND i.@visible_party_degree <= 499 THEN @@ip_degree_histogram += ("100-499" -> 1) END,
+      IF i.@visible_party_degree >= 500 AND i.@visible_party_degree <= 999 THEN @@ip_degree_histogram += ("500-999" -> 1) END,
+      IF i.@visible_party_degree >= 1000 THEN @@ip_degree_histogram += ("1000+" -> 1) END,
+      @@max_ip_degree += i.@visible_party_degree,
+      IF i.@visible_party_degree > 1 THEN @@shared_ips += 1 END,
+      IF i.@visible_party_degree >= effective_hub_degree THEN
+        @@ip_hubs += 1
+      END;
+
+  PRINT cutoff_event_seq AS cutoff_event_seq,
+        cutoff_ts_ms AS cutoff_ts_ms,
+        hub_degree AS requested_hub_degree,
+        effective_hub_degree AS effective_hub_degree;
+
+  PRINT @@bad_cutoff AS invalid_parameters_MUST_BE_ZERO,
+        @@cutoff_not_exact_event AS cutoff_not_exact_event_MUST_BE_ZERO,
+        @@cutoff_splits_timestamp_group
+          AS cutoff_splits_timestamp_group_MUST_BE_ZERO,
+        @@cutoff_clock_disagreement
+          AS cutoff_clock_disagreement_MUST_BE_ZERO;
+
+  PRINT @@email_degree_histogram AS email_degree_histogram,
+        @@phone_degree_histogram AS phone_degree_histogram,
+        @@address_degree_histogram AS address_degree_histogram,
+        @@document_degree_histogram AS document_degree_histogram,
+        @@device_degree_histogram AS device_party_degree_histogram,
+        @@ip_degree_histogram AS ip_party_degree_histogram;
+
+  PRINT @@max_email_degree AS max_email_degree,
+        @@max_phone_degree AS max_phone_degree,
+        @@max_address_degree AS max_address_degree,
+        @@max_document_degree AS max_document_degree,
+        @@max_device_degree AS max_device_party_degree,
+        @@max_ip_degree AS max_ip_party_degree,
+        @@shared_emails AS shared_email_values,
+        @@shared_phones AS shared_phone_values,
+        @@shared_addresses AS shared_address_values,
+        @@shared_documents AS shared_document_values,
+        @@shared_devices AS devices_shared_by_parties,
+        @@shared_ips AS ips_shared_by_parties,
+        @@email_hubs AS email_values_at_or_above_hub_degree,
+        @@phone_hubs AS phone_values_at_or_above_hub_degree,
+        @@address_hubs AS address_values_at_or_above_hub_degree,
+        @@document_hubs AS document_values_at_or_above_hub_degree,
+        @@device_hubs AS devices_at_or_above_party_hub_degree,
+        @@ip_hubs AS ips_at_or_above_party_hub_degree;
+}

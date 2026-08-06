@@ -1,0 +1,142 @@
+# Results — and the four claims that did not survive audit
+
+First measured result for this architecture, on real data. It was audited by
+three independent adversarial passes before being written down, and **the audit
+killed most of the framing while leaving the number intact.** Both halves of that
+sentence matter.
+
+---
+
+## 1. The honest statement
+
+On a 2,000,001-row, 52.2-day window exported from the live instance (2,582 fraud,
+0.129%; test = 300,001 rows / 377 fraud / 0.126%), a streaming TGN + relational
+model reached **AUC-PR 0.4279** on a strictly forward-in-time test split
+(row-bootstrap CI [0.381, 0.473]; ROC 0.864; recall 0.451 at 0.1% FPR).
+
+**No temporal leak was found.** Three passes checked, by executing the code
+rather than reading docstrings: the neighbour sampler is strictly `t < t_seed`,
+memory is read before written, the encoder is fit on the train window only,
+label-timing columns are refused by an enforced contract, and the test pass runs
+under `no_grad`. A positive control — a *non-causal* device fraud count — scores
+0.8428 on the same rows, so a model consuming test labels would have scored far
+higher than observed.
+
+**The number must not be read as evidence that a graph neural network is
+required, or that this detection rate transfers.**
+
+---
+
+## 2. What the audit killed
+
+### 2.1 "340× the baseline" was circular — deleted
+
+Fraud is confirmed at exactly 30.0 days; the test window is 7.4 days. **Zero of
+377 test frauds are ever confirmed inside it**, so `recency_7d`, `persistence`
+and `edgebank_*` all return a *constant*. Their AUC-PR of 0.0012566 is the
+prevalence to seven digits, and the published "+0.3706 to +0.4780 vs best
+baseline" is arithmetically `model − prevalence`.
+
+A degenerate null is not a control. `baselines.is_degenerate` now exists so a
+caller can refuse to report one.
+
+### 2.2 The honest null is a zero-parameter counter at 0.3083 — the real margin is 1.39×
+
+*Distinct cards previously seen on this transaction's device.* No labels, no
+training, no parameters. Independently reproduced:
+
+| | AUC-PR | recall@0.1%FPR |
+|---|---:|---:|
+| best model arm (`raw_relational`, 8 ep) | 0.4279 | 0.451 |
+| **label-free device fan-out counter** | **0.3083** | 0.337 |
+
+| counter threshold | rows | fraud | precision |
+|---|---:|---:|---:|
+| ≥ 3 | 2,632 | 127 | 0.048 |
+| ≥ 4 | 154 | 121 | 0.786 |
+| **≥ 5** | **96** | **96** | **1.000** |
+
+96 of 96, 100% precision, from counting. This is a near-deterministic signature
+of the synthetic generator, not a fact about payments — which is exactly why it
+belongs here. It bounds what the model can claim beyond a counter, and it warns
+that the number will not transfer to a corpus without that signature.
+
+A *label-using* device fraud-rate aggregate scores **0.4680** — above the model.
+
+### 2.3 "Row features are near-useless" was false
+
+`raw_only = 0.0031` (ROC 0.592) was reported as a property of the data. It is
+not: a single monotone threshold on `amount` scores **0.1378** on the same rows
+(44× the reported arm), and `amount < 2` is 24 of 25 fraud. The arm is
+undertrained and the linear head cannot express the low-tail split. Every
+inference of the form "row features carry nothing" is withdrawn.
+
+Related, and separately confirmed: **three of the nine declared feature columns
+are dead constants** corpus-wide — `device_risk_score ≡ −1`, `ip_risk_score ≡
+−1`, `currency ≡ ""`. `CONSTANT_COLUMNS` did not catch them. The live feature set
+is six columns, not nine.
+
+### 2.4 The ablations do not support component attribution
+
+- They are **3-epoch** measurements compared against an **8-epoch** headline.
+  `structure_only`, `fused_no_mem_input`, `raw_only`, `memory_only` and
+  `raw_memory` have never been run at the reported budget.
+- They are **non-monotone**: `memory_only` 0.1054 → `fused_no_mem_input` 0.0685.
+  Adding raw *and* a relational block *lost* 0.037. If adding information can
+  cost 0.19 AUC-PR, then the 0.21 drop from `relational_only` → `structure_only`
+  cannot be read as information content.
+- There are **no seed replicates**. One run per arm.
+
+So the earlier claim that "the R-GCN's contribution is propagating memory, not
+topology" is **not established**. It remains the most plausible reading of the
+matched pairs, and it is now a hypothesis with a stated test (§4), not a finding.
+
+- The best arm is also mislabelled: **`raw_relational` is not memory-free.** It
+  sets `use_memory=False` but `relational_reads_memory=True`, routing the seed's
+  own memory to the head through the relational block.
+
+---
+
+## 3. Bugs found and fixed
+
+| bug | effect | status |
+|---|---|---|
+| `recall_at_fpr` not tie-safe | a constant scorer returned **recall 1.0 at 100% FPR**; three baselines shipped that way | **fixed** — ROC-interpolated |
+| no label-free structural null | the falsification gate could only ever pass | **fixed** — `fanout_score` |
+| `baselines` docstring asserted the label nulls were the hard bar | falsified by measurement | **fixed** |
+| test metric taken from the **last** epoch, validation from the **best** | the two numbers are different models | open |
+| row bootstrap on 377 frauds over **61 cards**, 86.5% repeats inside the window | CI ~2.5× too narrow | open — needs card-level block bootstrap |
+| `SplitPlan.validate()` checks a maturity value it computed itself | the guard cannot fail | open |
+| `commit` called twice per batch consumes its own pending message | docstring violated; **no score impact** (both inside `commit`) | open |
+
+---
+
+## 4. What would be required to trust this
+
+Ranked.
+
+1. **Re-run every arm at the same budget, with ≥3 seeds**, and report mean ± sd.
+   No component claim is admissible until this exists.
+2. **Report against `fanout_score`, never against a degenerate null.** The
+   comparison that matters is 0.4279 vs 0.3083.
+3. **Card-level block bootstrap** for every interval.
+4. **A longer window** — one exceeding the 30-day confirmation delay, so the
+   label-based nulls stop being constants and the evaluation resembles
+   deployment. The current protocol is not deployable: under real latency, 0
+   legitimate rows and only 797 frauds are adjudicated by test start.
+5. **Take test from the best-validation checkpoint**, not the final epoch.
+6. **Fix the encoder for `amount`** (quantile or log transform) and re-run
+   `raw_only`, before any claim about what the row features do or do not carry.
+
+---
+
+## 5. What does stand
+
+- The pipeline runs end to end at 2M events against a live TigerGraph export,
+  streaming, with bounded memory, and **no detectable temporal leak** across
+  three independent audits. That was the hard part and it holds.
+- 145 s/epoch at 2M events → ~47 min/epoch at the full 38.8M. Full-scale runs are
+  practical; `SUMMARY.md` risk #2 is resolved.
+- The model scores **0.4279 against a label-free counter's 0.3083**. That is a
+  real but modest margin, on a synthetic corpus with a near-deterministic
+  structural fraud signature, from a single unreplicated run.

@@ -1,0 +1,1373 @@
+/*
+===============================================================================
+Dataset planning, snapshot reconciliation, and temporal fanout diagnostics.
+
+These queries are read-only.  They close five contracts that the paged exports
+and single-seed context queries cannot prove by themselves:
+
+  1. master-data topology must be valid at every transaction's own event_seq;
+  2. every paged export must reconcile to one cutoff-bound manifest;
+  3. supervision pages need a separate label-eligible manifest;
+  4. chronological split boundaries must have mature labels and both classes;
+  5. relation-specific GPU fanouts must be selected from measured event hubs.
+
+No query writes split flags, aggregates, labels, or model outputs to vertices.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+
+/*
+ * Validate the business topology at each event, not merely at the current graph
+ * high-water mark.  Joint Account owners are legal; each Merchant must have one
+ * visible operator.  When Card or Merchant_Location is observed on an event, it
+ * must belong to that event's initiating Account or Merchant at the event
+ * sequence.
+ *
+ * Device/IP-to-Party agreement is deliberately not a hard gate: a new, shared,
+ * or apparently unrelated Device/IP is useful fraud evidence.  The exact
+ * per-event endpoint remains connected directly to Payment_Transaction.
+ */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_validate_point_in_time_topology()
+FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  MaxAccum<STRING> @event_account_id, @event_merchant_id;
+  SumAccum<INT> @visible_owner_count, @visible_operator_count;
+  SumAccum<INT> @card_edge_count, @matching_card_account_count;
+  SumAccum<INT> @location_edge_count, @matching_location_merchant_count;
+
+  SumAccum<INT> @@transactions;
+  SumAccum<INT> @@transactions_without_visible_owner;
+  SumAccum<INT> @@transactions_without_visible_operator;
+  SumAccum<INT> @@transactions_with_multiple_visible_operators;
+  SumAccum<INT> @@card_events_without_matching_account;
+  SumAccum<INT> @@card_events_with_multiple_matching_accounts;
+  SumAccum<INT> @@location_events_without_matching_merchant;
+  SumAccum<INT> @@location_events_with_multiple_matching_merchants;
+
+  EventAccounts = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_Account>:event_rel)- Account:a
+      ACCUM t.@event_account_id += a.account_id;
+
+  EventMerchants = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Merchant>:event_rel)- Merchant:m
+      ACCUM t.@event_merchant_id += m.merchant_id;
+
+  VisibleOwners = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_Account>:event_rel)- Account:a
+           -(Account_Owned_By_Party>:ownership)- Party:p
+      WHERE ownership.valid_from_seq <= t.event_seq
+        AND (ownership.valid_to_seq == 0
+             OR t.event_seq < ownership.valid_to_seq)
+        AND p.first_seen_seq <= t.event_seq
+      ACCUM t.@visible_owner_count += 1;
+
+  VisibleOperators = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Merchant>:event_rel)- Merchant:m
+           -(Merchant_Operated_By_Party>:operator_rel)- Party:p
+      WHERE operator_rel.valid_from_seq <= t.event_seq
+        AND (operator_rel.valid_to_seq == 0
+             OR t.event_seq < operator_rel.valid_to_seq)
+        AND p.first_seen_seq <= t.event_seq
+      ACCUM t.@visible_operator_count += 1;
+
+  EventCards = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Card>:event_rel)- Card:c
+      ACCUM t.@card_edge_count += 1;
+
+  MatchingCardAccounts = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Card>:event_rel)- Card:c
+           -(Card_Belongs_To_Account>:membership_rel)- Account:a
+      WHERE a.account_id == t.@event_account_id
+        AND membership_rel.valid_from_seq <= t.event_seq
+        AND (membership_rel.valid_to_seq == 0
+             OR t.event_seq < membership_rel.valid_to_seq)
+        AND a.first_seen_seq <= t.event_seq
+      ACCUM t.@matching_card_account_count += 1;
+
+  EventLocations = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Location>:event_rel)- Merchant_Location:l
+      ACCUM t.@location_edge_count += 1;
+
+  MatchingLocationMerchants = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Location>:event_rel)- Merchant_Location:l
+           -(Location_Belongs_To_Merchant>:membership_rel)- Merchant:m
+      WHERE m.merchant_id == t.@event_merchant_id
+        AND membership_rel.valid_from_seq <= t.event_seq
+        AND (membership_rel.valid_to_seq == 0
+             OR t.event_seq < membership_rel.valid_to_seq)
+        AND m.first_seen_seq <= t.event_seq
+      ACCUM t.@matching_location_merchant_count += 1;
+
+  Report = SELECT t FROM Payment_Transaction:t
+      POST-ACCUM (t)
+        @@transactions += 1,
+        IF t.@visible_owner_count == 0 THEN
+          @@transactions_without_visible_owner += 1
+        END,
+        IF t.@visible_operator_count == 0 THEN
+          @@transactions_without_visible_operator += 1
+        END,
+        IF t.@visible_operator_count > 1 THEN
+          @@transactions_with_multiple_visible_operators += 1
+        END,
+        IF t.@card_edge_count > 0
+           AND t.@matching_card_account_count == 0 THEN
+          @@card_events_without_matching_account += 1
+        END,
+        IF t.@card_edge_count > 0
+           AND t.@matching_card_account_count > 1 THEN
+          @@card_events_with_multiple_matching_accounts += 1
+        END,
+        IF t.@location_edge_count > 0
+           AND t.@matching_location_merchant_count == 0 THEN
+          @@location_events_without_matching_merchant += 1
+        END,
+        IF t.@location_edge_count > 0
+           AND t.@matching_location_merchant_count > 1 THEN
+          @@location_events_with_multiple_matching_merchants += 1
+        END;
+
+  PRINT @@transactions AS transaction_count;
+  PRINT @@transactions_without_visible_owner
+          AS transactions_without_event_visible_owner_MUST_BE_ZERO,
+        @@transactions_without_visible_operator
+          AS transactions_without_event_visible_operator_MUST_BE_ZERO,
+        @@transactions_with_multiple_visible_operators
+          AS transactions_with_multiple_event_visible_operators_MUST_BE_ZERO,
+        @@card_events_without_matching_account
+          AS card_events_without_matching_account_MUST_BE_ZERO,
+        @@card_events_with_multiple_matching_accounts
+          AS card_events_with_multiple_matching_accounts_MUST_BE_ZERO,
+        @@location_events_without_matching_merchant
+          AS location_events_without_matching_merchant_MUST_BE_ZERO,
+        @@location_events_with_multiple_matching_merchants
+          AS location_events_with_multiple_matching_merchants_MUST_BE_ZERO;
+}
+
+
+/*
+ * Label-free manifest for one immutable export view.  Run immediately before
+ * and after paging the snapshot; require equal canonicalized JSON results.
+ * The client must also hash sorted output files because counts are reconciliation
+ * sentinels, not a replacement for snapshot isolation or artifact checksums.
+ */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_snapshot_manifest(
+    UINT export_through_event_seq
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  SumAccum<INT> @@current_transaction_count;
+  MinAccum<UINT> @@current_min_event_seq, @@current_min_event_ts_ms;
+  MaxAccum<UINT> @@current_max_event_seq, @@current_max_event_ts_ms;
+
+  SumAccum<INT> @@cutoff_event_count;
+  MaxAccum<STRING> @@cutoff_transaction_id;
+  MaxAccum<UINT> @@cutoff_event_ts_ms;
+
+  SumAccum<INT> @@snapshot_transaction_count;
+  MinAccum<UINT> @@snapshot_min_event_seq, @@snapshot_min_event_ts_ms;
+  MaxAccum<UINT> @@snapshot_max_event_seq, @@snapshot_max_event_ts_ms;
+  SumAccum<INT> @@snapshot_sum_event_seq;
+
+  MapAccum<STRING, SumAccum<INT>> @@node_counts;
+  MapAccum<STRING, SumAccum<INT>> @@event_relation_counts;
+  MapAccum<STRING, SumAccum<INT>> @@static_relation_counts;
+
+  SumAccum<INT> @@invalid_cutoff;
+  SumAccum<INT> @@cutoff_not_an_exact_event;
+  SumAccum<INT> @@cutoff_beyond_graph_highwater;
+  SumAccum<INT> @@snapshot_sequence_sentinel_errors;
+  SumAccum<INT> @@cutoff_splits_timestamp_group;
+  SumAccum<INT> @@event_order_disagreement;
+
+  IF export_through_event_seq == 0 THEN @@invalid_cutoff += 1; END;
+
+  /* Seed zero-valued keys so an empty type or relation is explicit rather than
+     absent from the manifest response. Map order is not a comparison contract. */
+  @@node_counts += ("Payment_Transaction" -> 0);
+  @@node_counts += ("Party" -> 0);
+  @@node_counts += ("Account" -> 0);
+  @@node_counts += ("Card" -> 0);
+  @@node_counts += ("Merchant" -> 0);
+  @@node_counts += ("Merchant_Location" -> 0);
+  @@node_counts += ("Device" -> 0);
+  @@node_counts += ("IP_Address" -> 0);
+  @@node_counts += ("Email" -> 0);
+  @@node_counts += ("Phone" -> 0);
+  @@node_counts += ("Address" -> 0);
+  @@node_counts += ("Identity_Document" -> 0);
+
+  @@event_relation_counts += ("Transaction_From_Account" -> 0);
+  @@event_relation_counts += ("Transaction_Used_Card" -> 0);
+  @@event_relation_counts += ("Transaction_At_Merchant" -> 0);
+  @@event_relation_counts += ("Transaction_At_Location" -> 0);
+  @@event_relation_counts += ("Transaction_Used_Device" -> 0);
+  @@event_relation_counts += ("Transaction_From_IP" -> 0);
+
+  @@static_relation_counts += ("Party_Owns_Account" -> 0);
+  @@static_relation_counts += ("Account_Has_Card" -> 0);
+  @@static_relation_counts += ("Party_Has_Email" -> 0);
+  @@static_relation_counts += ("Party_Has_Phone" -> 0);
+  @@static_relation_counts += ("Party_Has_Address" -> 0);
+  @@static_relation_counts += ("Party_Has_Identity_Document" -> 0);
+  @@static_relation_counts += ("Party_Has_Device" -> 0);
+  @@static_relation_counts += ("Party_Has_IP" -> 0);
+  @@static_relation_counts += ("Party_Operates_Merchant" -> 0);
+  @@static_relation_counts += ("Merchant_Has_Location" -> 0);
+
+  CurrentEvents = SELECT t FROM Payment_Transaction:t
+      POST-ACCUM (t)
+        @@current_transaction_count += 1,
+        @@current_min_event_seq += t.event_seq,
+        @@current_max_event_seq += t.event_seq,
+        @@current_min_event_ts_ms += t.event_ts_ms,
+        @@current_max_event_ts_ms += t.event_ts_ms;
+
+  IF export_through_event_seq > @@current_max_event_seq THEN
+    @@cutoff_beyond_graph_highwater += 1;
+  END;
+
+  CutoffEvent = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq == export_through_event_seq
+      POST-ACCUM (t)
+        @@cutoff_event_count += 1,
+        @@cutoff_transaction_id += t.transaction_id,
+        @@cutoff_event_ts_ms += t.event_ts_ms;
+
+  IF @@cutoff_event_count != 1 THEN @@cutoff_not_an_exact_event += 1; END;
+
+  SnapshotEvents = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq <= export_through_event_seq
+      POST-ACCUM (t)
+        @@snapshot_transaction_count += 1,
+        @@snapshot_min_event_seq += t.event_seq,
+        @@snapshot_max_event_seq += t.event_seq,
+        @@snapshot_min_event_ts_ms += t.event_ts_ms,
+        @@snapshot_max_event_ts_ms += t.event_ts_ms,
+        @@snapshot_sum_event_seq += t.event_seq,
+        @@node_counts += ("Payment_Transaction" -> 1),
+        IF @@cutoff_event_count == 1
+           AND t.event_ts_ms > @@cutoff_event_ts_ms THEN
+          @@event_order_disagreement += 1
+        END;
+
+  LaterEvents = SELECT t FROM Payment_Transaction:t
+      WHERE @@cutoff_event_count == 1
+        AND t.event_seq > export_through_event_seq
+        AND t.event_ts_ms <= @@cutoff_event_ts_ms
+      POST-ACCUM (t)
+        IF t.event_ts_ms == @@cutoff_event_ts_ms THEN
+          @@cutoff_splits_timestamp_group += 1
+        ELSE
+          @@event_order_disagreement += 1
+        END;
+
+  IF @@snapshot_transaction_count > 0 THEN
+    IF @@snapshot_min_event_seq != 1 THEN
+      @@snapshot_sequence_sentinel_errors += 1;
+    END;
+    IF @@snapshot_max_event_seq != export_through_event_seq THEN
+      @@snapshot_sequence_sentinel_errors += 1;
+    END;
+    IF @@snapshot_transaction_count != export_through_event_seq THEN
+      @@snapshot_sequence_sentinel_errors += 1;
+    END;
+    IF @@snapshot_sum_event_seq
+       != (export_through_event_seq * (export_through_event_seq + 1)) / 2 THEN
+      @@snapshot_sequence_sentinel_errors += 1;
+    END;
+  END;
+
+  /* Persistent nodes exported at this cutoff. */
+  ManifestParties = SELECT v FROM Party:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Party" -> 1);
+  ManifestAccounts = SELECT v FROM Account:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Account" -> 1);
+  ManifestCards = SELECT v FROM Card:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Card" -> 1);
+  ManifestMerchants = SELECT v FROM Merchant:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Merchant" -> 1);
+  ManifestLocations = SELECT v FROM Merchant_Location:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Merchant_Location" -> 1);
+  ManifestDevices = SELECT v FROM Device:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Device" -> 1);
+  ManifestIPs = SELECT v FROM IP_Address:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("IP_Address" -> 1);
+  ManifestEmails = SELECT v FROM Email:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Email" -> 1);
+  ManifestPhones = SELECT v FROM Phone:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Phone" -> 1);
+  ManifestAddresses = SELECT v FROM Address:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Address" -> 1);
+  ManifestDocuments = SELECT v FROM Identity_Document:v
+      WHERE v.first_seen_seq <= export_through_event_seq
+      POST-ACCUM (v) @@node_counts += ("Identity_Document" -> 1);
+
+  /* Canonical event relations.  Their reverse edges are generated, not
+     exported, so the manifest counts only the six stored forward relations. */
+  ManifestEventAccount = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_Account>:rel)- Account:a
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_From_Account" -> 1);
+  ManifestEventCard = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Card>:rel)- Card:c
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_Used_Card" -> 1);
+  ManifestEventMerchant = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Merchant>:rel)- Merchant:m
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_At_Merchant" -> 1);
+  ManifestEventLocation = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Location>:rel)- Merchant_Location:l
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_At_Location" -> 1);
+  ManifestEventDevice = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_Used_Device>:rel)- Device:d
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_Used_Device" -> 1);
+  ManifestEventIP = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_From_IP>:rel)- IP_Address:i
+      WHERE t.event_seq <= export_through_event_seq
+      ACCUM @@event_relation_counts += ("Transaction_From_IP" -> 1);
+
+  /* Canonical static relations.  Keep expired history but exclude relations
+     first observed after this snapshot.  Source and target filters exactly
+     match the cutoff-aware static relation exporters. */
+  ManifestOwnsAccount = SELECT p
+      FROM Party:p -(Party_Owns_Account>:rel)- Account:a
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND a.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Owns_Account" -> 1);
+  ManifestHasCard = SELECT a
+      FROM Account:a -(Account_Has_Card>:rel)- Card:c
+      WHERE a.first_seen_seq <= export_through_event_seq
+        AND c.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Account_Has_Card" -> 1);
+  ManifestHasEmail = SELECT p
+      FROM Party:p -(Party_Has_Email>:rel)- Email:e
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND e.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Has_Email" -> 1);
+  ManifestHasPhone = SELECT p
+      FROM Party:p -(Party_Has_Phone>:rel)- Phone:ph
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND ph.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Has_Phone" -> 1);
+  ManifestHasAddress = SELECT p
+      FROM Party:p -(Party_Has_Address>:rel)- Address:ad
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND ad.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Has_Address" -> 1);
+  ManifestHasDocument = SELECT p
+      FROM Party:p
+           -(Party_Has_Identity_Document>:rel)- Identity_Document:d
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND d.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts
+          += ("Party_Has_Identity_Document" -> 1);
+  ManifestHasDevice = SELECT p
+      FROM Party:p -(Party_Has_Device>:rel)- Device:d
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND d.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Has_Device" -> 1);
+  ManifestHasIP = SELECT p
+      FROM Party:p -(Party_Has_IP>:rel)- IP_Address:i
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND i.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Has_IP" -> 1);
+  ManifestOperatesMerchant = SELECT p
+      FROM Party:p -(Party_Operates_Merchant>:rel)- Merchant:m
+      WHERE p.first_seen_seq <= export_through_event_seq
+        AND m.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Party_Operates_Merchant" -> 1);
+  ManifestMerchantLocation = SELECT m
+      FROM Merchant:m -(Merchant_Has_Location>:rel)- Merchant_Location:l
+      WHERE m.first_seen_seq <= export_through_event_seq
+        AND l.first_seen_seq <= export_through_event_seq
+        AND rel.valid_from_seq <= export_through_event_seq
+      ACCUM @@static_relation_counts += ("Merchant_Has_Location" -> 1);
+
+  UINT current_min_seq = @@current_min_event_seq;
+  UINT current_min_ts_ms = @@current_min_event_ts_ms;
+  UINT snapshot_min_seq = @@snapshot_min_event_seq;
+  UINT snapshot_min_ts_ms = @@snapshot_min_event_ts_ms;
+  IF @@current_transaction_count == 0 THEN
+    current_min_seq = 0;
+    current_min_ts_ms = 0;
+  END;
+  IF @@snapshot_transaction_count == 0 THEN
+    snapshot_min_seq = 0;
+    snapshot_min_ts_ms = 0;
+  END;
+
+  PRINT "TransactionFraud_GNN_gsql_v1" AS contract_version,
+        export_through_event_seq AS export_through_event_seq,
+        @@cutoff_transaction_id AS cutoff_transaction_id,
+        @@cutoff_event_ts_ms AS cutoff_event_ts_ms;
+
+  PRINT @@current_transaction_count AS graph_transaction_count,
+        current_min_seq AS graph_min_event_seq,
+        @@current_max_event_seq AS graph_max_event_seq,
+        current_min_ts_ms AS graph_min_event_ts_ms,
+        @@current_max_event_ts_ms AS graph_max_event_ts_ms,
+        @@snapshot_transaction_count AS snapshot_transaction_count,
+        snapshot_min_seq AS snapshot_min_event_seq,
+        @@snapshot_max_event_seq AS snapshot_max_event_seq,
+        snapshot_min_ts_ms AS snapshot_min_event_ts_ms,
+        @@snapshot_max_event_ts_ms AS snapshot_max_event_ts_ms;
+
+  PRINT @@node_counts AS node_counts_at_cutoff,
+        @@event_relation_counts AS event_relation_counts_at_cutoff,
+        @@static_relation_counts AS static_relation_counts_at_cutoff;
+
+  PRINT @@invalid_cutoff AS invalid_cutoff_MUST_BE_ZERO,
+        @@cutoff_not_an_exact_event
+          AS cutoff_not_an_exact_event_MUST_BE_ZERO,
+        @@cutoff_beyond_graph_highwater
+          AS cutoff_beyond_graph_highwater_MUST_BE_ZERO,
+        @@snapshot_sequence_sentinel_errors
+          AS snapshot_sequence_sentinel_errors_MUST_BE_ZERO,
+        @@cutoff_splits_timestamp_group
+          AS cutoff_splits_timestamp_group_MUST_BE_ZERO,
+        @@event_order_disagreement
+          AS event_order_disagreement_MUST_BE_ZERO;
+}
+
+
+/*
+ * Supervision-side companion to tfgnn_snapshot_manifest.  It exactly matches
+ * tfgnn_export_labels_page eligibility without exposing transaction IDs or
+ * mixing labels into the topology export role.  Run it before and after label
+ * paging and reconcile eligible_label_count to the exported supervision rows.
+ */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_supervision_manifest(
+    UINT export_through_event_seq,
+    UINT labels_as_of_event_seq,
+    UINT labels_as_of_ts_ms
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  SumAccum<INT> @@events_in_export_horizon;
+  SumAccum<INT> @@eligible_labels;
+  SumAccum<INT> @@eligible_fraud_labels;
+  SumAccum<INT> @@eligible_legitimate_labels;
+  SumAccum<INT> @@known_but_not_mature_labels;
+  SumAccum<INT> @@unknown_labels;
+  MapAccum<STRING, SumAccum<INT>> @@eligible_label_histogram;
+  SumAccum<INT> @@invalid_parameters;
+
+  IF export_through_event_seq == 0
+     OR labels_as_of_event_seq == 0
+     OR labels_as_of_ts_ms == 0 THEN
+    @@invalid_parameters += 1;
+  END;
+
+  @@eligible_label_histogram += ("legitimate" -> 0);
+  @@eligible_label_histogram += ("fraud" -> 0);
+
+  LabelCensus = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq <= export_through_event_seq
+      POST-ACCUM (t)
+        @@events_in_export_horizon += 1,
+        IF t.label_known
+           AND t.label_available_seq > 0
+           AND t.label_available_ts_ms > 0
+           AND t.label_available_seq <= labels_as_of_event_seq
+           AND t.label_available_ts_ms <= labels_as_of_ts_ms THEN
+          @@eligible_labels += 1,
+          IF t.fraud_label == 1 THEN
+            @@eligible_fraud_labels += 1,
+            @@eligible_label_histogram += ("fraud" -> 1)
+          ELSE
+            @@eligible_legitimate_labels += 1,
+            @@eligible_label_histogram += ("legitimate" -> 1)
+          END
+        ELSE
+          IF t.label_known THEN
+            @@known_but_not_mature_labels += 1
+          ELSE
+            @@unknown_labels += 1
+          END
+        END;
+
+  PRINT "TransactionFraud_GNN_supervision_v1" AS contract_version,
+        export_through_event_seq AS export_through_event_seq,
+        labels_as_of_event_seq AS labels_as_of_event_seq,
+        labels_as_of_ts_ms AS labels_as_of_ts_ms;
+  PRINT @@events_in_export_horizon AS events_in_export_horizon,
+        @@eligible_labels AS eligible_label_count,
+        @@eligible_fraud_labels AS eligible_fraud_label_count,
+        @@eligible_legitimate_labels AS eligible_legitimate_label_count,
+        @@known_but_not_mature_labels AS known_but_not_mature_label_count,
+        @@unknown_labels AS unknown_label_count,
+        @@eligible_label_histogram AS eligible_label_histogram;
+  PRINT @@invalid_parameters AS invalid_parameters_MUST_BE_ZERO;
+}
+
+
+/*
+ * Profile the proposed chronological split without mutating transactions.
+ * Boundaries are half-open timestamps, so an equal-millisecond event group is
+ * never divided between windows:
+ *
+ *   warmup      [dataset start, warmup_end_ts_ms)
+ *   train       [warmup_end_ts_ms, train_end_ts_ms)
+ *   validation  [train_end_ts_ms, validation_end_ts_ms)
+ *   test        [validation_end_ts_ms, test_end_ts_ms)
+ *   shadow      [test_end_ts_ms, graph high-water]
+ *
+ * Label maturity requires both availability clocks. Training uses the model-
+ * fit as-of pair; validation/test use the later evaluation as-of pair. Unknown
+ * and known-but-not-yet-mature outcomes remain unavailable for loss.
+ */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_profile_temporal_splits(
+    UINT warmup_end_ts_ms,
+    UINT train_end_ts_ms,
+    UINT validation_end_ts_ms,
+    UINT test_end_ts_ms,
+    UINT training_labels_as_of_event_seq,
+    UINT training_labels_as_of_ts_ms,
+    UINT evaluation_labels_as_of_event_seq,
+    UINT evaluation_labels_as_of_ts_ms
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING split_name,
+      UINT start_ts_ms,
+      UINT end_ts_ms,
+      INT transaction_count,
+      UINT min_event_seq,
+      UINT max_event_seq,
+      UINT min_event_ts_ms,
+      UINT max_event_ts_ms,
+      INT mature_label_count,
+      INT fraud_count,
+      INT legitimate_count,
+      INT unknown_label_count,
+      INT immature_label_count,
+      INT card_endpoint_count,
+      INT location_endpoint_count,
+      INT device_endpoint_count,
+      INT ip_endpoint_count,
+      INT transactions_with_new_account,
+      INT transactions_with_new_card,
+      INT transactions_with_new_merchant,
+      INT transactions_with_new_location,
+      INT transactions_with_new_device,
+      INT transactions_with_new_ip
+  > SplitProfileRow;
+
+  ListAccum<SplitProfileRow> @@split_rows;
+
+  OrAccum @has_card, @has_location, @has_device, @has_ip;
+  OrAccum @new_account, @new_card, @new_merchant;
+  OrAccum @new_location, @new_device, @new_ip;
+
+  SumAccum<INT> @@warmup_events, @@train_events;
+  SumAccum<INT> @@validation_events, @@test_events, @@shadow_events;
+  MinAccum<UINT> @@warmup_min_seq, @@train_min_seq;
+  MinAccum<UINT> @@validation_min_seq, @@test_min_seq;
+  MaxAccum<UINT> @@warmup_max_seq, @@train_max_seq;
+  MaxAccum<UINT> @@validation_max_seq, @@test_max_seq;
+  MinAccum<UINT> @@warmup_min_ts, @@train_min_ts;
+  MinAccum<UINT> @@validation_min_ts, @@test_min_ts;
+  MaxAccum<UINT> @@warmup_max_ts, @@train_max_ts;
+  MaxAccum<UINT> @@validation_max_ts, @@test_max_ts;
+
+  SumAccum<INT> @@warmup_mature, @@train_mature;
+  SumAccum<INT> @@validation_mature, @@test_mature;
+  SumAccum<INT> @@warmup_fraud, @@train_fraud;
+  SumAccum<INT> @@validation_fraud, @@test_fraud;
+  SumAccum<INT> @@warmup_legitimate, @@train_legitimate;
+  SumAccum<INT> @@validation_legitimate, @@test_legitimate;
+  SumAccum<INT> @@warmup_unknown, @@train_unknown;
+  SumAccum<INT> @@validation_unknown, @@test_unknown;
+  SumAccum<INT> @@warmup_immature, @@train_immature;
+  SumAccum<INT> @@validation_immature, @@test_immature;
+
+  SumAccum<INT> @@warmup_cards, @@train_cards;
+  SumAccum<INT> @@validation_cards, @@test_cards;
+  SumAccum<INT> @@warmup_locations, @@train_locations;
+  SumAccum<INT> @@validation_locations, @@test_locations;
+  SumAccum<INT> @@warmup_devices, @@train_devices;
+  SumAccum<INT> @@validation_devices, @@test_devices;
+  SumAccum<INT> @@warmup_ips, @@train_ips;
+  SumAccum<INT> @@validation_ips, @@test_ips;
+
+  SumAccum<INT> @@validation_new_accounts, @@test_new_accounts;
+  SumAccum<INT> @@validation_new_cards, @@test_new_cards;
+  SumAccum<INT> @@validation_new_merchants, @@test_new_merchants;
+  SumAccum<INT> @@validation_new_locations, @@test_new_locations;
+  SumAccum<INT> @@validation_new_devices, @@test_new_devices;
+  SumAccum<INT> @@validation_new_ips, @@test_new_ips;
+
+  MapAccum<STRING, SumAccum<INT>> @@mature_label_delay_histogram;
+
+  SumAccum<INT> @@invalid_boundaries;
+  SumAccum<INT> @@empty_warmup_window, @@empty_train_window;
+  SumAccum<INT> @@empty_validation_window;
+  SumAccum<INT> @@empty_test_window;
+  SumAccum<INT> @@train_without_mature_labels;
+  SumAccum<INT> @@validation_without_mature_labels;
+  SumAccum<INT> @@test_without_mature_labels;
+  SumAccum<INT> @@train_missing_class;
+  SumAccum<INT> @@validation_missing_class;
+  SumAccum<INT> @@test_missing_class;
+  SumAccum<INT> @@validation_incomplete_supervision;
+  SumAccum<INT> @@test_incomplete_supervision;
+
+  IF warmup_end_ts_ms == 0
+     OR warmup_end_ts_ms >= train_end_ts_ms
+     OR train_end_ts_ms >= validation_end_ts_ms
+     OR validation_end_ts_ms >= test_end_ts_ms
+     OR training_labels_as_of_event_seq == 0
+     OR training_labels_as_of_ts_ms == 0
+     OR evaluation_labels_as_of_event_seq == 0
+     OR evaluation_labels_as_of_ts_ms == 0
+     OR training_labels_as_of_event_seq
+        > evaluation_labels_as_of_event_seq
+     OR training_labels_as_of_ts_ms > evaluation_labels_as_of_ts_ms
+     OR training_labels_as_of_ts_ms > train_end_ts_ms THEN
+    @@invalid_boundaries += 1;
+  END;
+
+  CardCoverage = SELECT t
+      FROM Payment_Transaction:t -(Transaction_Used_Card>:rel)- Card:c
+      ACCUM
+        t.@has_card += TRUE,
+        IF c.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_card += TRUE
+        END;
+
+  LocationCoverage = SELECT t
+      FROM Payment_Transaction:t
+           -(Transaction_At_Location>:rel)- Merchant_Location:l
+      ACCUM
+        t.@has_location += TRUE,
+        IF l.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_location += TRUE
+        END;
+
+  DeviceCoverage = SELECT t
+      FROM Payment_Transaction:t -(Transaction_Used_Device>:rel)- Device:d
+      ACCUM
+        t.@has_device += TRUE,
+        IF d.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_device += TRUE
+        END;
+
+  IPCoverage = SELECT t
+      FROM Payment_Transaction:t -(Transaction_From_IP>:rel)- IP_Address:i
+      ACCUM
+        t.@has_ip += TRUE,
+        IF i.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_ip += TRUE
+        END;
+
+  AccountNovelty = SELECT t
+      FROM Payment_Transaction:t -(Transaction_From_Account>:rel)- Account:a
+      ACCUM
+        IF a.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_account += TRUE
+        END;
+
+  MerchantNovelty = SELECT t
+      FROM Payment_Transaction:t -(Transaction_At_Merchant>:rel)- Merchant:m
+      ACCUM
+        IF m.first_seen_ts_ms >= train_end_ts_ms THEN
+          t.@new_merchant += TRUE
+        END;
+
+  SplitScan = SELECT t FROM Payment_Transaction:t
+      POST-ACCUM (t)
+        IF t.event_ts_ms < warmup_end_ts_ms THEN
+          @@warmup_events += 1,
+          @@warmup_min_seq += t.event_seq,
+          @@warmup_max_seq += t.event_seq,
+          @@warmup_min_ts += t.event_ts_ms,
+          @@warmup_max_ts += t.event_ts_ms,
+          IF t.@has_card THEN @@warmup_cards += 1 END,
+          IF t.@has_location THEN @@warmup_locations += 1 END,
+          IF t.@has_device THEN @@warmup_devices += 1 END,
+          IF t.@has_ip THEN @@warmup_ips += 1 END,
+          IF t.label_known
+             AND t.label_available_seq > 0
+             AND t.label_available_ts_ms > 0
+             AND t.label_available_seq <= training_labels_as_of_event_seq
+             AND t.label_available_ts_ms <= training_labels_as_of_ts_ms THEN
+            @@warmup_mature += 1,
+            IF t.fraud_label == 1 THEN
+              @@warmup_fraud += 1
+            ELSE
+              @@warmup_legitimate += 1
+            END
+          ELSE
+            IF t.label_known THEN
+              @@warmup_immature += 1
+            ELSE
+              @@warmup_unknown += 1
+            END
+          END
+        ELSE
+          IF t.event_ts_ms < train_end_ts_ms THEN
+            @@train_events += 1,
+            @@train_min_seq += t.event_seq,
+            @@train_max_seq += t.event_seq,
+            @@train_min_ts += t.event_ts_ms,
+            @@train_max_ts += t.event_ts_ms,
+            IF t.@has_card THEN @@train_cards += 1 END,
+            IF t.@has_location THEN @@train_locations += 1 END,
+            IF t.@has_device THEN @@train_devices += 1 END,
+            IF t.@has_ip THEN @@train_ips += 1 END,
+            IF t.label_known
+               AND t.label_available_seq > 0
+               AND t.label_available_ts_ms > 0
+               AND t.label_available_seq <= training_labels_as_of_event_seq
+               AND t.label_available_ts_ms <= training_labels_as_of_ts_ms THEN
+              @@train_mature += 1,
+              IF t.fraud_label == 1 THEN
+                @@train_fraud += 1
+              ELSE
+                @@train_legitimate += 1
+              END
+            ELSE
+              IF t.label_known THEN
+                @@train_immature += 1
+              ELSE
+                @@train_unknown += 1
+              END
+            END
+          ELSE
+            IF t.event_ts_ms < validation_end_ts_ms THEN
+              @@validation_events += 1,
+              @@validation_min_seq += t.event_seq,
+              @@validation_max_seq += t.event_seq,
+              @@validation_min_ts += t.event_ts_ms,
+              @@validation_max_ts += t.event_ts_ms,
+              IF t.@has_card THEN @@validation_cards += 1 END,
+              IF t.@has_location THEN @@validation_locations += 1 END,
+              IF t.@has_device THEN @@validation_devices += 1 END,
+              IF t.@has_ip THEN @@validation_ips += 1 END,
+              IF t.@new_account THEN @@validation_new_accounts += 1 END,
+              IF t.@new_card THEN @@validation_new_cards += 1 END,
+              IF t.@new_merchant THEN @@validation_new_merchants += 1 END,
+              IF t.@new_location THEN @@validation_new_locations += 1 END,
+              IF t.@new_device THEN @@validation_new_devices += 1 END,
+              IF t.@new_ip THEN @@validation_new_ips += 1 END,
+              IF t.label_known
+                 AND t.label_available_seq > 0
+                 AND t.label_available_ts_ms > 0
+                 AND t.label_available_seq <= evaluation_labels_as_of_event_seq
+                 AND t.label_available_ts_ms <= evaluation_labels_as_of_ts_ms THEN
+                @@validation_mature += 1,
+                IF t.fraud_label == 1 THEN
+                  @@validation_fraud += 1
+                ELSE
+                  @@validation_legitimate += 1
+                END
+              ELSE
+                IF t.label_known THEN
+                  @@validation_immature += 1
+                ELSE
+                  @@validation_unknown += 1
+                END
+              END
+            ELSE
+              IF t.event_ts_ms < test_end_ts_ms THEN
+                @@test_events += 1,
+                @@test_min_seq += t.event_seq,
+                @@test_max_seq += t.event_seq,
+                @@test_min_ts += t.event_ts_ms,
+                @@test_max_ts += t.event_ts_ms,
+                IF t.@has_card THEN @@test_cards += 1 END,
+                IF t.@has_location THEN @@test_locations += 1 END,
+                IF t.@has_device THEN @@test_devices += 1 END,
+                IF t.@has_ip THEN @@test_ips += 1 END,
+                IF t.@new_account THEN @@test_new_accounts += 1 END,
+                IF t.@new_card THEN @@test_new_cards += 1 END,
+                IF t.@new_merchant THEN @@test_new_merchants += 1 END,
+                IF t.@new_location THEN @@test_new_locations += 1 END,
+                IF t.@new_device THEN @@test_new_devices += 1 END,
+                IF t.@new_ip THEN @@test_new_ips += 1 END,
+                IF t.label_known
+                   AND t.label_available_seq > 0
+                   AND t.label_available_ts_ms > 0
+                   AND t.label_available_seq <= evaluation_labels_as_of_event_seq
+                   AND t.label_available_ts_ms <= evaluation_labels_as_of_ts_ms THEN
+                  @@test_mature += 1,
+                  IF t.fraud_label == 1 THEN
+                    @@test_fraud += 1
+                  ELSE
+                    @@test_legitimate += 1
+                  END
+                ELSE
+                  IF t.label_known THEN
+                    @@test_immature += 1
+                  ELSE
+                    @@test_unknown += 1
+                  END
+                END
+              ELSE
+                @@shadow_events += 1
+              END
+            END
+          END
+        END;
+
+  /* This is the observed delay distribution among labels mature at the
+     supplied as-of cutoff. It is right-censored; use it together with the
+     unknown/immature counts when choosing an adjudication embargo. */
+  LabelDelay = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_ts_ms >= warmup_end_ts_ms
+        AND t.event_ts_ms < test_end_ts_ms
+        AND t.label_known == TRUE
+        AND t.label_available_seq > 0
+        AND t.label_available_ts_ms >= t.event_ts_ms
+        AND t.label_available_seq <= evaluation_labels_as_of_event_seq
+        AND t.label_available_ts_ms <= evaluation_labels_as_of_ts_ms
+      POST-ACCUM (t)
+        IF t.fraud_label == 1 THEN
+          IF t.label_available_ts_ms - t.event_ts_ms < 3600000 THEN
+            @@mature_label_delay_histogram += ("fraud|lt_1h" -> 1)
+          ELSE
+            IF t.label_available_ts_ms - t.event_ts_ms < 86400000 THEN
+              @@mature_label_delay_histogram += ("fraud|1h_to_24h" -> 1)
+            ELSE
+              IF t.label_available_ts_ms - t.event_ts_ms < 604800000 THEN
+                @@mature_label_delay_histogram += ("fraud|1d_to_7d" -> 1)
+              ELSE
+                IF t.label_available_ts_ms - t.event_ts_ms < 2592000000 THEN
+                  @@mature_label_delay_histogram += ("fraud|7d_to_30d" -> 1)
+                ELSE
+                  IF t.label_available_ts_ms - t.event_ts_ms < 5184000000 THEN
+                    @@mature_label_delay_histogram += ("fraud|30d_to_60d" -> 1)
+                  ELSE
+                    IF t.label_available_ts_ms - t.event_ts_ms < 7776000000 THEN
+                      @@mature_label_delay_histogram += ("fraud|60d_to_90d" -> 1)
+                    ELSE
+                      @@mature_label_delay_histogram += ("fraud|90d_plus" -> 1)
+                    END
+                  END
+                END
+              END
+            END
+          END
+        ELSE
+          IF t.label_available_ts_ms - t.event_ts_ms < 3600000 THEN
+            @@mature_label_delay_histogram += ("legitimate|lt_1h" -> 1)
+          ELSE
+            IF t.label_available_ts_ms - t.event_ts_ms < 86400000 THEN
+              @@mature_label_delay_histogram += ("legitimate|1h_to_24h" -> 1)
+            ELSE
+              IF t.label_available_ts_ms - t.event_ts_ms < 604800000 THEN
+                @@mature_label_delay_histogram += ("legitimate|1d_to_7d" -> 1)
+              ELSE
+                IF t.label_available_ts_ms - t.event_ts_ms < 2592000000 THEN
+                  @@mature_label_delay_histogram += ("legitimate|7d_to_30d" -> 1)
+                ELSE
+                  IF t.label_available_ts_ms - t.event_ts_ms < 5184000000 THEN
+                    @@mature_label_delay_histogram += ("legitimate|30d_to_60d" -> 1)
+                  ELSE
+                    IF t.label_available_ts_ms - t.event_ts_ms < 7776000000 THEN
+                      @@mature_label_delay_histogram += ("legitimate|60d_to_90d" -> 1)
+                    ELSE
+                      @@mature_label_delay_histogram += ("legitimate|90d_plus" -> 1)
+                    END
+                  END
+                END
+              END
+            END
+          END
+        END;
+
+  IF @@warmup_events == 0 THEN @@empty_warmup_window += 1; END;
+  IF @@train_events == 0 THEN @@empty_train_window += 1; END;
+  IF @@validation_events == 0 THEN @@empty_validation_window += 1; END;
+  IF @@test_events == 0 THEN @@empty_test_window += 1; END;
+  IF @@train_mature == 0 THEN @@train_without_mature_labels += 1; END;
+  IF @@validation_mature == 0 THEN
+    @@validation_without_mature_labels += 1;
+  END;
+  IF @@test_mature == 0 THEN @@test_without_mature_labels += 1; END;
+  IF @@train_fraud == 0 OR @@train_legitimate == 0 THEN
+    @@train_missing_class += 1;
+  END;
+  IF @@validation_fraud == 0 OR @@validation_legitimate == 0 THEN
+    @@validation_missing_class += 1;
+  END;
+  IF @@test_fraud == 0 OR @@test_legitimate == 0 THEN
+    @@test_missing_class += 1;
+  END;
+  /* Evaluation metrics must not be computed on a selectively adjudicated
+     subset. Training may mask unavailable labels, but validation and test
+     must be fully mature at the declared label as-of cutoff. */
+  IF @@validation_mature != @@validation_events THEN
+    @@validation_incomplete_supervision += 1;
+  END;
+  IF @@test_mature != @@test_events THEN
+    @@test_incomplete_supervision += 1;
+  END;
+
+  UINT warmup_min_seq = @@warmup_min_seq;
+  UINT train_min_seq = @@train_min_seq;
+  UINT validation_min_seq = @@validation_min_seq;
+  UINT test_min_seq = @@test_min_seq;
+  UINT warmup_min_ts = @@warmup_min_ts;
+  UINT train_min_ts = @@train_min_ts;
+  UINT validation_min_ts = @@validation_min_ts;
+  UINT test_min_ts = @@test_min_ts;
+  IF @@warmup_events == 0 THEN warmup_min_seq = 0; warmup_min_ts = 0; END;
+  IF @@train_events == 0 THEN train_min_seq = 0; train_min_ts = 0; END;
+  IF @@validation_events == 0 THEN
+    validation_min_seq = 0;
+    validation_min_ts = 0;
+  END;
+  IF @@test_events == 0 THEN test_min_seq = 0; test_min_ts = 0; END;
+
+  @@split_rows += SplitProfileRow(
+      "warmup", 0, warmup_end_ts_ms,
+      @@warmup_events, warmup_min_seq, @@warmup_max_seq,
+      warmup_min_ts, @@warmup_max_ts,
+      @@warmup_mature, @@warmup_fraud, @@warmup_legitimate,
+      @@warmup_unknown, @@warmup_immature,
+      @@warmup_cards, @@warmup_locations, @@warmup_devices, @@warmup_ips,
+      0, 0, 0, 0, 0, 0);
+  @@split_rows += SplitProfileRow(
+      "train", warmup_end_ts_ms, train_end_ts_ms,
+      @@train_events, train_min_seq, @@train_max_seq,
+      train_min_ts, @@train_max_ts,
+      @@train_mature, @@train_fraud, @@train_legitimate,
+      @@train_unknown, @@train_immature,
+      @@train_cards, @@train_locations, @@train_devices, @@train_ips,
+      0, 0, 0, 0, 0, 0);
+  @@split_rows += SplitProfileRow(
+      "validation", train_end_ts_ms, validation_end_ts_ms,
+      @@validation_events, validation_min_seq, @@validation_max_seq,
+      validation_min_ts, @@validation_max_ts,
+      @@validation_mature, @@validation_fraud, @@validation_legitimate,
+      @@validation_unknown, @@validation_immature,
+      @@validation_cards, @@validation_locations,
+      @@validation_devices, @@validation_ips,
+      @@validation_new_accounts, @@validation_new_cards,
+      @@validation_new_merchants, @@validation_new_locations,
+      @@validation_new_devices, @@validation_new_ips);
+  @@split_rows += SplitProfileRow(
+      "test", validation_end_ts_ms, test_end_ts_ms,
+      @@test_events, test_min_seq, @@test_max_seq,
+      test_min_ts, @@test_max_ts,
+      @@test_mature, @@test_fraud, @@test_legitimate,
+      @@test_unknown, @@test_immature,
+      @@test_cards, @@test_locations, @@test_devices, @@test_ips,
+      @@test_new_accounts, @@test_new_cards,
+      @@test_new_merchants, @@test_new_locations,
+      @@test_new_devices, @@test_new_ips);
+
+  PRINT @@split_rows AS split_rows;
+  PRINT @@mature_label_delay_histogram AS mature_label_delay_histogram,
+        @@shadow_events AS shadow_event_count,
+        training_labels_as_of_event_seq
+          AS training_labels_as_of_event_seq,
+        training_labels_as_of_ts_ms AS training_labels_as_of_ts_ms,
+        evaluation_labels_as_of_event_seq
+          AS evaluation_labels_as_of_event_seq,
+        evaluation_labels_as_of_ts_ms AS evaluation_labels_as_of_ts_ms;
+  PRINT @@invalid_boundaries AS invalid_boundaries_MUST_BE_ZERO,
+        @@empty_warmup_window AS empty_warmup_window_MUST_BE_ZERO,
+        @@empty_train_window AS empty_train_window_MUST_BE_ZERO,
+        @@empty_validation_window AS empty_validation_window_MUST_BE_ZERO,
+        @@empty_test_window AS empty_test_window_MUST_BE_ZERO,
+        @@train_without_mature_labels
+          AS train_without_mature_labels_MUST_BE_ZERO,
+        @@validation_without_mature_labels
+          AS validation_without_mature_labels_MUST_BE_ZERO,
+        @@test_without_mature_labels
+          AS test_without_mature_labels_MUST_BE_ZERO,
+        @@train_missing_class AS train_missing_class_MUST_BE_ZERO,
+        @@validation_missing_class
+          AS validation_missing_class_MUST_BE_ZERO,
+        @@test_missing_class AS test_missing_class_MUST_BE_ZERO,
+        @@validation_incomplete_supervision
+          AS validation_incomplete_supervision_MUST_BE_ZERO,
+        @@test_incomplete_supervision
+          AS test_incomplete_supervision_MUST_BE_ZERO;
+}
+
+
+/*
+ * Measure transaction-history degree, including the Device/IP event hubs that
+ * Party-association degree cannot reveal.  Cutoffs are inclusive snapshot
+ * high-water marks; lookback_ms == 0 means the complete past through the
+ * cutoff.  No endpoint identifiers are returned.
+ */
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_profile_temporal_fanout(
+    UINT cutoff_event_seq,
+    UINT cutoff_ts_ms,
+    UINT lookback_ms = 2592000000,
+    INT hub_degree = 1000
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  SumAccum<INT> @window_event_degree;
+  MapAccum<STRING, SumAccum<INT>> @@degree_histogram;
+  MapAccum<STRING, MaxAccum<INT>> @@maximum_degree;
+  MapAccum<STRING, SumAccum<INT>> @@active_node_count;
+  MapAccum<STRING, SumAccum<INT>> @@hub_node_count;
+  MapAccum<STRING, SumAccum<INT>> @@event_relation_count;
+
+  SumAccum<INT> @@eligible_transactions;
+  SumAccum<INT> @@invalid_cutoff;
+  SumAccum<INT> @@exact_cutoff_event_count;
+  SumAccum<INT> @@cutoff_not_exact_event;
+  SumAccum<INT> @@cutoff_splits_timestamp_group;
+  SumAccum<INT> @@cutoff_clock_disagreement;
+
+  INT effective_hub_degree = hub_degree;
+  UINT window_start_ts_ms = 0;
+  IF hub_degree <= 0 THEN
+    effective_hub_degree = 1;
+    @@invalid_cutoff += 1;
+  END;
+  IF cutoff_event_seq == 0 OR cutoff_ts_ms == 0 THEN
+    @@invalid_cutoff += 1;
+  END;
+  IF lookback_ms > 0 AND lookback_ms < cutoff_ts_ms THEN
+    window_start_ts_ms = cutoff_ts_ms - lookback_ms;
+  END;
+
+  ExactCutoff = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq == cutoff_event_seq
+        AND t.event_ts_ms == cutoff_ts_ms
+      POST-ACCUM (t) @@exact_cutoff_event_count += 1;
+
+  LaterAtSameTimestamp = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq > cutoff_event_seq
+        AND t.event_ts_ms == cutoff_ts_ms
+      POST-ACCUM (t) @@cutoff_splits_timestamp_group += 1;
+
+  IF @@exact_cutoff_event_count != 1 THEN
+    @@cutoff_not_exact_event += 1;
+  END;
+
+  History = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq <= cutoff_event_seq
+        AND t.event_ts_ms <= cutoff_ts_ms
+        AND (lookback_ms == 0 OR t.event_ts_ms >= window_start_ts_ms)
+      POST-ACCUM (t) @@eligible_transactions += 1;
+
+  ClockDisagreement = SELECT t FROM Payment_Transaction:t
+      WHERE (t.event_seq <= cutoff_event_seq
+             AND t.event_ts_ms > cutoff_ts_ms)
+         OR (t.event_seq > cutoff_event_seq
+             AND t.event_ts_ms <= cutoff_ts_ms)
+      POST-ACCUM (t) @@cutoff_clock_disagreement += 1;
+
+  AccountEvents = SELECT a
+      FROM History:t -(Transaction_From_Account>:rel)- Account:a
+      ACCUM
+        a.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_From_Account" -> 1);
+  CardEvents = SELECT c
+      FROM History:t -(Transaction_Used_Card>:rel)- Card:c
+      ACCUM
+        c.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_Used_Card" -> 1);
+  MerchantEvents = SELECT m
+      FROM History:t -(Transaction_At_Merchant>:rel)- Merchant:m
+      ACCUM
+        m.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_At_Merchant" -> 1);
+  LocationEvents = SELECT l
+      FROM History:t
+           -(Transaction_At_Location>:rel)- Merchant_Location:l
+      ACCUM
+        l.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_At_Location" -> 1);
+  DeviceEvents = SELECT d
+      FROM History:t -(Transaction_Used_Device>:rel)- Device:d
+      ACCUM
+        d.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_Used_Device" -> 1);
+  IPEvents = SELECT i
+      FROM History:t -(Transaction_From_IP>:rel)- IP_Address:i
+      ACCUM
+        i.@window_event_degree += 1,
+        @@event_relation_count += ("Transaction_From_IP" -> 1);
+
+  AccountProfile = SELECT a FROM Account:a
+      WHERE a.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (a)
+      IF a.@window_event_degree == 0 THEN
+        @@degree_histogram += ("Account|0" -> 1)
+      END,
+      IF a.@window_event_degree == 1 THEN
+        @@degree_histogram += ("Account|1" -> 1)
+      END,
+      IF a.@window_event_degree >= 2 AND a.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("Account|2-4" -> 1)
+      END,
+      IF a.@window_event_degree >= 5 AND a.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("Account|5-9" -> 1)
+      END,
+      IF a.@window_event_degree >= 10 AND a.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("Account|10-49" -> 1)
+      END,
+      IF a.@window_event_degree >= 50 AND a.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("Account|50-99" -> 1)
+      END,
+      IF a.@window_event_degree >= 100 AND a.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("Account|100-499" -> 1)
+      END,
+      IF a.@window_event_degree >= 500 AND a.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("Account|500-999" -> 1)
+      END,
+      IF a.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("Account|1000+" -> 1)
+      END,
+      @@maximum_degree += ("Account" -> a.@window_event_degree),
+      IF a.@window_event_degree > 0 THEN
+        @@active_node_count += ("Account" -> 1)
+      END,
+      IF a.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("Account" -> 1)
+      END;
+
+  CardProfile = SELECT c FROM Card:c
+      WHERE c.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (c)
+      IF c.@window_event_degree == 0 THEN
+        @@degree_histogram += ("Card|0" -> 1)
+      END,
+      IF c.@window_event_degree == 1 THEN
+        @@degree_histogram += ("Card|1" -> 1)
+      END,
+      IF c.@window_event_degree >= 2 AND c.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("Card|2-4" -> 1)
+      END,
+      IF c.@window_event_degree >= 5 AND c.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("Card|5-9" -> 1)
+      END,
+      IF c.@window_event_degree >= 10 AND c.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("Card|10-49" -> 1)
+      END,
+      IF c.@window_event_degree >= 50 AND c.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("Card|50-99" -> 1)
+      END,
+      IF c.@window_event_degree >= 100 AND c.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("Card|100-499" -> 1)
+      END,
+      IF c.@window_event_degree >= 500 AND c.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("Card|500-999" -> 1)
+      END,
+      IF c.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("Card|1000+" -> 1)
+      END,
+      @@maximum_degree += ("Card" -> c.@window_event_degree),
+      IF c.@window_event_degree > 0 THEN
+        @@active_node_count += ("Card" -> 1)
+      END,
+      IF c.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("Card" -> 1)
+      END;
+
+  MerchantProfile = SELECT m FROM Merchant:m
+      WHERE m.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (m)
+      IF m.@window_event_degree == 0 THEN
+        @@degree_histogram += ("Merchant|0" -> 1)
+      END,
+      IF m.@window_event_degree == 1 THEN
+        @@degree_histogram += ("Merchant|1" -> 1)
+      END,
+      IF m.@window_event_degree >= 2 AND m.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("Merchant|2-4" -> 1)
+      END,
+      IF m.@window_event_degree >= 5 AND m.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("Merchant|5-9" -> 1)
+      END,
+      IF m.@window_event_degree >= 10 AND m.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("Merchant|10-49" -> 1)
+      END,
+      IF m.@window_event_degree >= 50 AND m.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("Merchant|50-99" -> 1)
+      END,
+      IF m.@window_event_degree >= 100 AND m.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("Merchant|100-499" -> 1)
+      END,
+      IF m.@window_event_degree >= 500 AND m.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("Merchant|500-999" -> 1)
+      END,
+      IF m.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("Merchant|1000+" -> 1)
+      END,
+      @@maximum_degree += ("Merchant" -> m.@window_event_degree),
+      IF m.@window_event_degree > 0 THEN
+        @@active_node_count += ("Merchant" -> 1)
+      END,
+      IF m.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("Merchant" -> 1)
+      END;
+
+  LocationProfile = SELECT l FROM Merchant_Location:l
+      WHERE l.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (l)
+      IF l.@window_event_degree == 0 THEN
+        @@degree_histogram += ("Merchant_Location|0" -> 1)
+      END,
+      IF l.@window_event_degree == 1 THEN
+        @@degree_histogram += ("Merchant_Location|1" -> 1)
+      END,
+      IF l.@window_event_degree >= 2 AND l.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("Merchant_Location|2-4" -> 1)
+      END,
+      IF l.@window_event_degree >= 5 AND l.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("Merchant_Location|5-9" -> 1)
+      END,
+      IF l.@window_event_degree >= 10 AND l.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("Merchant_Location|10-49" -> 1)
+      END,
+      IF l.@window_event_degree >= 50 AND l.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("Merchant_Location|50-99" -> 1)
+      END,
+      IF l.@window_event_degree >= 100 AND l.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("Merchant_Location|100-499" -> 1)
+      END,
+      IF l.@window_event_degree >= 500 AND l.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("Merchant_Location|500-999" -> 1)
+      END,
+      IF l.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("Merchant_Location|1000+" -> 1)
+      END,
+      @@maximum_degree += ("Merchant_Location" -> l.@window_event_degree),
+      IF l.@window_event_degree > 0 THEN
+        @@active_node_count += ("Merchant_Location" -> 1)
+      END,
+      IF l.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("Merchant_Location" -> 1)
+      END;
+
+  DeviceProfile = SELECT d FROM Device:d
+      WHERE d.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (d)
+      IF d.@window_event_degree == 0 THEN
+        @@degree_histogram += ("Device|0" -> 1)
+      END,
+      IF d.@window_event_degree == 1 THEN
+        @@degree_histogram += ("Device|1" -> 1)
+      END,
+      IF d.@window_event_degree >= 2 AND d.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("Device|2-4" -> 1)
+      END,
+      IF d.@window_event_degree >= 5 AND d.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("Device|5-9" -> 1)
+      END,
+      IF d.@window_event_degree >= 10 AND d.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("Device|10-49" -> 1)
+      END,
+      IF d.@window_event_degree >= 50 AND d.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("Device|50-99" -> 1)
+      END,
+      IF d.@window_event_degree >= 100 AND d.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("Device|100-499" -> 1)
+      END,
+      IF d.@window_event_degree >= 500 AND d.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("Device|500-999" -> 1)
+      END,
+      IF d.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("Device|1000+" -> 1)
+      END,
+      @@maximum_degree += ("Device" -> d.@window_event_degree),
+      IF d.@window_event_degree > 0 THEN
+        @@active_node_count += ("Device" -> 1)
+      END,
+      IF d.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("Device" -> 1)
+      END;
+
+  IPProfile = SELECT i FROM IP_Address:i
+      WHERE i.first_seen_seq <= cutoff_event_seq
+      POST-ACCUM (i)
+      IF i.@window_event_degree == 0 THEN
+        @@degree_histogram += ("IP_Address|0" -> 1)
+      END,
+      IF i.@window_event_degree == 1 THEN
+        @@degree_histogram += ("IP_Address|1" -> 1)
+      END,
+      IF i.@window_event_degree >= 2 AND i.@window_event_degree <= 4 THEN
+        @@degree_histogram += ("IP_Address|2-4" -> 1)
+      END,
+      IF i.@window_event_degree >= 5 AND i.@window_event_degree <= 9 THEN
+        @@degree_histogram += ("IP_Address|5-9" -> 1)
+      END,
+      IF i.@window_event_degree >= 10 AND i.@window_event_degree <= 49 THEN
+        @@degree_histogram += ("IP_Address|10-49" -> 1)
+      END,
+      IF i.@window_event_degree >= 50 AND i.@window_event_degree <= 99 THEN
+        @@degree_histogram += ("IP_Address|50-99" -> 1)
+      END,
+      IF i.@window_event_degree >= 100 AND i.@window_event_degree <= 499 THEN
+        @@degree_histogram += ("IP_Address|100-499" -> 1)
+      END,
+      IF i.@window_event_degree >= 500 AND i.@window_event_degree <= 999 THEN
+        @@degree_histogram += ("IP_Address|500-999" -> 1)
+      END,
+      IF i.@window_event_degree >= 1000 THEN
+        @@degree_histogram += ("IP_Address|1000+" -> 1)
+      END,
+      @@maximum_degree += ("IP_Address" -> i.@window_event_degree),
+      IF i.@window_event_degree > 0 THEN
+        @@active_node_count += ("IP_Address" -> 1)
+      END,
+      IF i.@window_event_degree >= effective_hub_degree THEN
+        @@hub_node_count += ("IP_Address" -> 1)
+      END;
+
+  PRINT cutoff_event_seq AS cutoff_event_seq,
+        cutoff_ts_ms AS cutoff_ts_ms,
+        lookback_ms AS lookback_ms,
+        hub_degree AS requested_hub_degree,
+        effective_hub_degree AS effective_hub_degree,
+        @@eligible_transactions AS eligible_transaction_count;
+  PRINT @@degree_histogram AS temporal_event_degree_histogram,
+        @@maximum_degree AS maximum_temporal_event_degree,
+        @@active_node_count AS active_nodes_by_type,
+        @@hub_node_count AS hubs_by_type,
+        @@event_relation_count AS event_relations_in_window;
+  PRINT @@invalid_cutoff AS invalid_parameters_MUST_BE_ZERO,
+        @@cutoff_not_exact_event AS cutoff_not_exact_event_MUST_BE_ZERO,
+        @@cutoff_splits_timestamp_group
+          AS cutoff_splits_timestamp_group_MUST_BE_ZERO,
+        @@cutoff_clock_disagreement
+          AS cutoff_clock_disagreement_MUST_BE_ZERO;
+}

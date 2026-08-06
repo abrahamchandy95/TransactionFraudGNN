@@ -1,0 +1,586 @@
+/*
+ * Bounded canonical-relation exports for GPU graph construction.
+ *
+ * Only forward stored relations are emitted.  Every row also names its
+ * generated reverse relation so Python/cuGraph can materialize the reverse by
+ * swapping endpoints without transferring duplicate physical edges.
+ *
+ * Event relation pages are bounded by transaction event_seq.  Static relation
+ * pages are bounded by their canonical source vertex ID and the same snapshot
+ * event-sequence cutoff.  Expired historical relations remain included, but a
+ * relation first observed after the cutoff is excluded. A stored valid_to_seq
+ * after the cutoff is masked to 0 because that future end was not yet known.
+ * No label attribute is read or emitted here. ListAccum merge order is not
+ * guaranteed: clients must sort event rows by
+ * (event_seq, source_id, relation_type, target_id) and
+ * static rows by (source_id, relation_type, target_id).
+ *
+ * Keep graph writes paused while paging the complete versioned export.  A
+ * static page contains every canonical relation for its selected source page,
+ * so its payload scales with the summed degree of those Party, Account, or
+ * Merchant sources.  PII and infrastructure hubs are deliberately never page
+ * sources.  Continue static paging from next_after_* while sources_returned is
+ * nonzero; an empty static_relation_rows list alone does not mean end-of-data.
+ * Event source pages clamp to [1, 10000]; static source pages clamp to
+ * [1, 5000]. Static exporters also place relation rows in a 50,000-entry heap.
+ * If a selected source page exceeds that cap, they return no relation rows,
+ * preserve the input cursor, and report page_complete=false so the caller can
+ * retry with a smaller source page without silently losing an edge.
+ */
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_event_relations_page(
+    UINT after_event_seq,
+    STRING after_transaction_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      UINT event_seq,
+      STRING transaction_id
+  > EventCursor;
+
+  TYPEDEF TUPLE<
+      STRING source_type,
+      STRING source_id,
+      STRING relation_type,
+      STRING reverse_relation_type,
+      STRING target_type,
+      STRING target_id,
+      UINT event_ts_ms,
+      UINT event_seq
+  > EventRelationExportRow;
+
+  ListAccum<EventRelationExportRow> @@rows;
+  SumAccum<INT> @@transaction_count, @@relation_count;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  MaxAccum<EventCursor> @@next_cursor;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 10000 THEN
+    effective_page_size = 10000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_cursor += EventCursor(after_event_seq, after_transaction_id);
+
+  TransactionPage = SELECT t
+      FROM Payment_Transaction:t
+      WHERE (t.event_seq > after_event_seq
+             OR (t.event_seq == after_event_seq
+                 AND t.transaction_id > after_transaction_id))
+        AND t.event_seq <= export_through_event_seq
+      ORDER BY t.event_seq ASC, t.transaction_id ASC
+      LIMIT effective_page_size;
+
+  PageStats = SELECT t
+      FROM TransactionPage:t
+      POST-ACCUM (t)
+        @@transaction_count += 1,
+        @@next_cursor += EventCursor(t.event_seq, t.transaction_id);
+
+  FromAccount = SELECT t
+      FROM TransactionPage:t -(Transaction_From_Account>:e)- Account:a
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_From_Account", "Account_Initiated_Transaction",
+            "Account", a.account_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_From_Account" -> 1);
+
+  UsedCard = SELECT t
+      FROM TransactionPage:t -(Transaction_Used_Card>:e)- Card:c
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_Used_Card", "Card_Used_By_Transaction",
+            "Card", c.card_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Card" -> 1);
+
+  AtMerchant = SELECT t
+      FROM TransactionPage:t -(Transaction_At_Merchant>:e)- Merchant:m
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_At_Merchant", "Merchant_Received_Transaction",
+            "Merchant", m.merchant_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_At_Merchant" -> 1);
+
+  AtLocation = SELECT t
+      FROM TransactionPage:t -(Transaction_At_Location>:e)- Merchant_Location:l
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_At_Location", "Location_Observed_In_Transaction",
+            "Merchant_Location", l.location_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_At_Location" -> 1);
+
+  UsedDevice = SELECT t
+      FROM TransactionPage:t -(Transaction_Used_Device>:e)- Device:d
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_Used_Device", "Device_Used_By_Transaction",
+            "Device", d.device_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Device" -> 1);
+
+  FromIp = SELECT t
+      FROM TransactionPage:t -(Transaction_From_IP>:e)- IP_Address:i
+      ACCUM
+        @@rows += EventRelationExportRow(
+            "Payment_Transaction", t.transaction_id,
+            "Transaction_From_IP", "IP_Observed_In_Transaction",
+            "IP_Address", i.ip_id,
+            e.event_ts_ms, e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_From_IP" -> 1);
+
+  PRINT @@rows AS event_relation_rows;
+  PRINT @@transaction_count AS transactions_returned,
+        @@relation_count AS relations_returned,
+        @@relation_counts AS rows_per_relation,
+        after_event_seq AS after_event_seq,
+        after_transaction_id AS after_transaction_id,
+        @@next_cursor.event_seq AS next_after_event_seq,
+        @@next_cursor.transaction_id AS next_after_transaction_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        10000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_party_relations_page(
+    STRING after_party_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING source_type,
+      STRING source_id,
+      STRING relation_type,
+      STRING reverse_relation_type,
+      STRING target_type,
+      STRING target_id,
+      UINT valid_from_seq,
+      UINT valid_to_seq,
+      FLOAT confidence,
+      STRING source_system
+  > StaticRelationExportRow;
+
+  HeapAccum<StaticRelationExportRow>(50000,
+      source_id ASC, relation_type ASC, target_id ASC) @@row_heap;
+  ListAccum<StaticRelationExportRow> @@rows;
+  SumAccum<INT> @@source_count, @@relation_count;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  MaxAccum<STRING> @@next_party_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_party_id += after_party_id;
+
+  SourcePage = SELECT p
+      FROM Party:p
+      WHERE p.party_id > after_party_id
+        AND p.first_seen_seq <= export_through_event_seq
+      ORDER BY p.party_id ASC
+      LIMIT effective_page_size;
+
+  PageStats = SELECT p
+      FROM SourcePage:p
+      POST-ACCUM (p)
+        @@source_count += 1,
+        @@next_party_id += p.party_id;
+
+  OwnsAccount = SELECT p
+      FROM SourcePage:p -(Party_Owns_Account>:e)- Account:a
+      WHERE a.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Owns_Account", "Account_Owned_By_Party",
+            "Account", a.account_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Owns_Account" -> 1);
+
+  HasEmail = SELECT p
+      FROM SourcePage:p -(Party_Has_Email>:e)- Email:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_Email", "Email_Belongs_To_Party",
+            "Email", x.email_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_Email" -> 1);
+
+  HasPhone = SELECT p
+      FROM SourcePage:p -(Party_Has_Phone>:e)- Phone:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_Phone", "Phone_Belongs_To_Party",
+            "Phone", x.phone_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_Phone" -> 1);
+
+  HasAddress = SELECT p
+      FROM SourcePage:p -(Party_Has_Address>:e)- Address:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_Address", "Address_Belongs_To_Party",
+            "Address", x.address_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_Address" -> 1);
+
+  HasDocument = SELECT p
+      FROM SourcePage:p -(Party_Has_Identity_Document>:e)- Identity_Document:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_Identity_Document",
+            "Identity_Document_Belongs_To_Party",
+            "Identity_Document", x.document_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_Identity_Document" -> 1);
+
+  HasDevice = SELECT p
+      FROM SourcePage:p -(Party_Has_Device>:e)- Device:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_Device", "Device_Associated_With_Party",
+            "Device", x.device_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_Device" -> 1);
+
+  HasIp = SELECT p
+      FROM SourcePage:p -(Party_Has_IP>:e)- IP_Address:x
+      WHERE x.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Has_IP", "IP_Associated_With_Party",
+            "IP_Address", x.ip_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Has_IP" -> 1);
+
+  OperatesMerchant = SELECT p
+      FROM SourcePage:p -(Party_Operates_Merchant>:e)- Merchant:m
+      WHERE m.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Party", p.party_id,
+            "Party_Operates_Merchant", "Merchant_Operated_By_Party",
+            "Merchant", m.merchant_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Party_Operates_Merchant" -> 1);
+
+  BOOL page_complete = @@relation_count <= 50000;
+  INT rows_returned = 0;
+  STRING safe_next_party_id = after_party_id;
+  IF page_complete THEN
+    rows_returned = @@relation_count;
+    safe_next_party_id = @@next_party_id;
+    WHILE @@row_heap.size() > 0 DO
+      @@rows += @@row_heap.pop();
+    END;
+  END;
+
+  PRINT @@rows AS static_relation_rows;
+  PRINT @@source_count AS sources_returned,
+        rows_returned AS relations_returned,
+        @@relation_count AS relations_matched,
+        @@relation_counts AS rows_per_relation,
+        after_party_id AS after_party_id,
+        safe_next_party_id AS next_after_party_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_complete AS page_complete,
+        50000 AS maximum_relations_per_page,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_account_relations_page(
+    STRING after_account_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING source_type,
+      STRING source_id,
+      STRING relation_type,
+      STRING reverse_relation_type,
+      STRING target_type,
+      STRING target_id,
+      UINT valid_from_seq,
+      UINT valid_to_seq,
+      FLOAT confidence,
+      STRING source_system
+  > StaticRelationExportRow;
+
+  HeapAccum<StaticRelationExportRow>(50000,
+      source_id ASC, relation_type ASC, target_id ASC) @@row_heap;
+  ListAccum<StaticRelationExportRow> @@rows;
+  SumAccum<INT> @@source_count, @@relation_count;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  MaxAccum<STRING> @@next_account_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_account_id += after_account_id;
+
+  SourcePage = SELECT a
+      FROM Account:a
+      WHERE a.account_id > after_account_id
+        AND a.first_seen_seq <= export_through_event_seq
+      ORDER BY a.account_id ASC
+      LIMIT effective_page_size;
+
+  PageStats = SELECT a
+      FROM SourcePage:a
+      POST-ACCUM (a)
+        @@source_count += 1,
+        @@next_account_id += a.account_id;
+
+  HasCard = SELECT a
+      FROM SourcePage:a -(Account_Has_Card>:e)- Card:c
+      WHERE c.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Account", a.account_id,
+            "Account_Has_Card", "Card_Belongs_To_Account",
+            "Card", c.card_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Account_Has_Card" -> 1);
+
+  BOOL page_complete = @@relation_count <= 50000;
+  INT rows_returned = 0;
+  STRING safe_next_account_id = after_account_id;
+  IF page_complete THEN
+    rows_returned = @@relation_count;
+    safe_next_account_id = @@next_account_id;
+    WHILE @@row_heap.size() > 0 DO
+      @@rows += @@row_heap.pop();
+    END;
+  END;
+
+  PRINT @@rows AS static_relation_rows;
+  PRINT @@source_count AS sources_returned,
+        rows_returned AS relations_returned,
+        @@relation_count AS relations_matched,
+        @@relation_counts AS rows_per_relation,
+        after_account_id AS after_account_id,
+        safe_next_account_id AS next_after_account_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_complete AS page_complete,
+        50000 AS maximum_relations_per_page,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_merchant_relations_page(
+    STRING after_merchant_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING source_type,
+      STRING source_id,
+      STRING relation_type,
+      STRING reverse_relation_type,
+      STRING target_type,
+      STRING target_id,
+      UINT valid_from_seq,
+      UINT valid_to_seq,
+      FLOAT confidence,
+      STRING source_system
+  > StaticRelationExportRow;
+
+  HeapAccum<StaticRelationExportRow>(50000,
+      source_id ASC, relation_type ASC, target_id ASC) @@row_heap;
+  ListAccum<StaticRelationExportRow> @@rows;
+  SumAccum<INT> @@source_count, @@relation_count;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  MaxAccum<STRING> @@next_merchant_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_merchant_id += after_merchant_id;
+
+  SourcePage = SELECT m
+      FROM Merchant:m
+      WHERE m.merchant_id > after_merchant_id
+        AND m.first_seen_seq <= export_through_event_seq
+      ORDER BY m.merchant_id ASC
+      LIMIT effective_page_size;
+
+  PageStats = SELECT m
+      FROM SourcePage:m
+      POST-ACCUM (m)
+        @@source_count += 1,
+        @@next_merchant_id += m.merchant_id;
+
+  HasLocation = SELECT m
+      FROM SourcePage:m -(Merchant_Has_Location>:e)- Merchant_Location:l
+      WHERE l.first_seen_seq <= export_through_event_seq
+        AND e.valid_from_seq <= export_through_event_seq
+      ACCUM
+        @@row_heap += StaticRelationExportRow(
+            "Merchant", m.merchant_id,
+            "Merchant_Has_Location", "Location_Belongs_To_Merchant",
+            "Merchant_Location", l.location_id,
+            e.valid_from_seq,
+            CASE WHEN e.valid_to_seq > export_through_event_seq
+                 THEN 0 ELSE e.valid_to_seq END,
+            e.confidence, e.source_system
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Merchant_Has_Location" -> 1);
+
+  BOOL page_complete = @@relation_count <= 50000;
+  INT rows_returned = 0;
+  STRING safe_next_merchant_id = after_merchant_id;
+  IF page_complete THEN
+    rows_returned = @@relation_count;
+    safe_next_merchant_id = @@next_merchant_id;
+    WHILE @@row_heap.size() > 0 DO
+      @@rows += @@row_heap.pop();
+    END;
+  END;
+
+  PRINT @@rows AS static_relation_rows;
+  PRINT @@source_count AS sources_returned,
+        rows_returned AS relations_returned,
+        @@relation_count AS relations_matched,
+        @@relation_counts AS rows_per_relation,
+        after_merchant_id AS after_merchant_id,
+        safe_next_merchant_id AS next_after_merchant_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_complete AS page_complete,
+        50000 AS maximum_relations_per_page,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}

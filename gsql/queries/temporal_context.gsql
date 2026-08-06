@@ -1,0 +1,1105 @@
+/*
+===============================================================================
+Point-in-time context, causal features, temporal audit, and Party-link explanation.
+
+All four queries are read-only and single-seed. Historical event candidates must
+pass both clocks: event_seq is strictly lower than the seed sequence and
+event_ts_ms is strictly lower than the seed timestamp. Except in
+tfgnn_get_cutoff_features, a lookback of 0 means "unbounded past" and every
+other value is interpreted in milliseconds. The cutoff-feature query always
+uses at least 30 days because it returns named 30-day metrics; its
+history_window_ms_used output records the effective window.
+
+The heaps use literal capacities because that is the documented GSQL 4.2
+declaration form. Runtime limits are clamped to those capacities before rows are
+drained, so every returned ListAccum is bounded even when a caller passes a bad
+limit. No supervision metadata is projected or used by these queries.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE QUERY tfgnn_get_temporal_context(
+    VERTEX<Payment_Transaction> seed_transaction,
+    INT recent_per_relation = 32,
+    UINT lookback_ms = 2592000000
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING relation_type,
+      STRING anchor_type,
+      STRING anchor_id,
+      STRING transaction_id,
+      UINT event_seq,
+      UINT event_ts_ms,
+      DOUBLE amount,
+      BOOL amount_present,
+      STRING currency,
+      STRING transaction_type,
+      STRING channel,
+      STRING entry_mode,
+      BOOL card_present,
+      BOOL is_cross_border,
+      BOOL is_recurring,
+      STRING merchant_category_code,
+      BOOL has_event_location,
+      DOUBLE event_latitude,
+      DOUBLE event_longitude,
+      DOUBLE device_risk_score,
+      DOUBLE ip_risk_score
+  > ContextEvent;
+
+  /* DESC keeps the newest 512 candidates for each relation. */
+  HeapAccum<ContextEvent>(512, event_seq DESC, transaction_id ASC)
+      @@account_recent, @@card_recent, @@merchant_recent,
+      @@location_recent, @@device_recent, @@ip_recent;
+  ListAccum<ContextEvent> @@context_rows;
+
+  MaxAccum<UINT> @@seed_seq, @@seed_ts_ms;
+  MaxAccum<STRING> @@seed_transaction_id;
+  SumAccum<INT> @@seed_count;
+
+  MaxAccum<STRING> @@account_anchor_id, @@card_anchor_id;
+  MaxAccum<STRING> @@merchant_anchor_id, @@location_anchor_id;
+
+  SumAccum<INT> @@account_candidates, @@card_candidates;
+  SumAccum<INT> @@merchant_candidates, @@location_candidates;
+  SumAccum<INT> @@device_candidates, @@ip_candidates;
+  SumAccum<INT> @@visible_owner_count, @@visible_account_card_count;
+  SumAccum<INT> @@visible_merchant_location_count;
+  SumAccum<INT> @@visible_merchant_operator_count;
+  SumAccum<INT> @@visible_device_party_count, @@visible_ip_party_count;
+
+  Seed = {seed_transaction};
+
+  seed_info = SELECT s FROM Seed:s
+      POST-ACCUM (s)
+        @@seed_count += 1,
+        @@seed_seq += s.event_seq,
+        @@seed_ts_ms += s.event_ts_ms,
+        @@seed_transaction_id += s.transaction_id;
+
+  Accounts = SELECT a
+      FROM Seed:s -(Transaction_From_Account>:rel)- Account:a
+      POST-ACCUM (a) @@account_anchor_id += a.account_id;
+
+  Cards = SELECT c
+      FROM Seed:s -(Transaction_Used_Card>:rel)- Card:c
+      POST-ACCUM (c) @@card_anchor_id += c.card_id;
+
+  Merchants = SELECT m
+      FROM Seed:s -(Transaction_At_Merchant>:rel)- Merchant:m
+      POST-ACCUM (m) @@merchant_anchor_id += m.merchant_id;
+
+  Locations = SELECT l
+      FROM Seed:s -(Transaction_At_Location>:rel)- Merchant_Location:l
+      POST-ACCUM (l) @@location_anchor_id += l.location_id;
+
+  Devices = SELECT d
+      FROM Seed:s -(Transaction_Used_Device>:rel)- Device:d;
+
+  IPs = SELECT i
+      FROM Seed:s -(Transaction_From_IP>:rel)- IP_Address:i;
+
+  /* Every static traversal applies the point-in-time visibility predicate.
+     Static neighborhoods are returned as scalar counts so a malformed or
+     unusually large master-data hub cannot create an unbounded response. */
+  VisibleOwners = SELECT p
+      FROM Accounts:a -(Account_Owned_By_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@visible_owner_count += 1;
+
+  VisibleAccountCards = SELECT c
+      FROM Accounts:a -(Account_Has_Card>:rel)- Card:c
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      POST-ACCUM (c) @@visible_account_card_count += 1;
+
+  VisibleMerchantLocations = SELECT l
+      FROM Merchants:m -(Merchant_Has_Location>:rel)- Merchant_Location:l
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      POST-ACCUM (l) @@visible_merchant_location_count += 1;
+
+  /* Party associations complement the exact per-event Device/IP observation.
+     Only bounded scalar counts are returned; neither Party lists nor tokenized
+     infrastructure IDs can expand this query's anchor/evidence output. */
+  VisibleDeviceParties = SELECT p
+      FROM Devices:d -(Device_Associated_With_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@visible_device_party_count += 1;
+
+  VisibleIPParties = SELECT p
+      FROM IPs:i -(IP_Associated_With_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@visible_ip_party_count += 1;
+
+  VisibleMerchantOperators = SELECT p
+      FROM Merchants:m -(Merchant_Operated_By_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@visible_merchant_operator_count += 1;
+
+  account_history = SELECT h
+      FROM Accounts:a
+           -(Account_Initiated_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@account_candidates += 1,
+        @@account_recent += ContextEvent(
+            "Account_Initiated_Transaction", "Account", a.account_id,
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  card_history = SELECT h
+      FROM Cards:c
+           -(Card_Used_By_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@card_candidates += 1,
+        @@card_recent += ContextEvent(
+            "Card_Used_By_Transaction", "Card", c.card_id,
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  merchant_history = SELECT h
+      FROM Merchants:m
+           -(Merchant_Received_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@merchant_candidates += 1,
+        @@merchant_recent += ContextEvent(
+            "Merchant_Received_Transaction", "Merchant", m.merchant_id,
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  location_history = SELECT h
+      FROM Locations:l
+           -(Location_Observed_In_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@location_candidates += 1,
+        @@location_recent += ContextEvent(
+            "Location_Observed_In_Transaction", "Merchant_Location", l.location_id,
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  device_history = SELECT h
+      FROM Devices:d
+           -(Device_Used_By_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@device_candidates += 1,
+        @@device_recent += ContextEvent(
+            "Device_Used_By_Transaction", "Device", "",
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  ip_history = SELECT h
+      FROM IPs:i
+           -(IP_Observed_In_Transaction>:history_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND (lookback_ms == 0
+             OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms)
+      ACCUM
+        @@ip_candidates += 1,
+        @@ip_recent += ContextEvent(
+            "IP_Observed_In_Transaction", "IP_Address", "",
+            h.transaction_id, h.event_seq, h.event_ts_ms,
+            h.amount, h.amount_present, h.currency, h.transaction_type,
+            h.channel, h.entry_mode, h.card_present, h.is_cross_border,
+            h.is_recurring, h.merchant_category_code, h.has_event_location,
+            h.event_latitude, h.event_longitude,
+            h.device_risk_score, h.ip_risk_score);
+
+  INT row_limit = recent_per_relation;
+  IF row_limit < 0 THEN row_limit = 0; END;
+  IF row_limit > 512 THEN row_limit = 512; END;
+
+  INT taken = 0;
+  WHILE @@account_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@account_recent.pop();
+    taken = taken + 1;
+  END;
+  taken = 0;
+  WHILE @@card_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@card_recent.pop();
+    taken = taken + 1;
+  END;
+  taken = 0;
+  WHILE @@merchant_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@merchant_recent.pop();
+    taken = taken + 1;
+  END;
+  taken = 0;
+  WHILE @@location_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@location_recent.pop();
+    taken = taken + 1;
+  END;
+  taken = 0;
+  WHILE @@device_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@device_recent.pop();
+    taken = taken + 1;
+  END;
+  taken = 0;
+  WHILE @@ip_recent.size() > 0 AND taken < row_limit DO
+    @@context_rows += @@ip_recent.pop();
+    taken = taken + 1;
+  END;
+
+  PRINT @@context_rows AS temporal_context;
+
+  PRINT @@account_anchor_id AS account_anchor,
+        @@card_anchor_id AS card_anchor,
+        @@merchant_anchor_id AS merchant_anchor,
+        @@location_anchor_id AS location_anchor,
+        @@visible_owner_count AS cutoff_visible_owner_count,
+        @@visible_account_card_count AS cutoff_visible_account_card_count,
+        @@visible_merchant_location_count
+          AS cutoff_visible_merchant_location_count,
+        @@visible_device_party_count AS cutoff_visible_device_party_count,
+        @@visible_ip_party_count AS cutoff_visible_ip_party_count,
+        @@visible_merchant_operator_count
+          AS cutoff_visible_merchant_operator_count;
+
+  PRINT @@seed_count AS seed_count,
+        @@seed_transaction_id AS seed_transaction_id,
+        @@seed_seq AS seed_event_seq,
+        @@seed_ts_ms AS seed_event_ts_ms,
+        lookback_ms AS lookback_ms_used,
+        row_limit AS recent_per_relation_used,
+        @@account_candidates AS account_candidates_in_window,
+        @@card_candidates AS card_candidates_in_window,
+        @@merchant_candidates AS merchant_candidates_in_window,
+        @@location_candidates AS location_candidates_in_window,
+        @@device_candidates AS device_candidates_in_window,
+        @@ip_candidates AS ip_candidates_in_window;
+}
+
+
+CREATE OR REPLACE QUERY tfgnn_get_cutoff_features(
+    VERTEX<Payment_Transaction> seed_transaction,
+    UINT lookback_ms = 2592000000
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING transaction_id,
+      STRING account_id,
+      STRING merchant_id,
+      UINT event_seq,
+      UINT event_ts_ms,
+      UINT history_window_ms,
+      INT account_txn_count_1h,
+      INT account_txn_count_24h,
+      INT account_txn_count_7d,
+      INT account_txn_count_30d,
+      DOUBLE account_amount_sum_1h,
+      DOUBLE account_amount_sum_24h,
+      DOUBLE account_amount_sum_7d,
+      DOUBLE account_amount_sum_30d,
+      INT time_since_prior_account_event_ms,
+      INT account_distinct_devices_30d,
+      INT account_distinct_ips_30d,
+      INT distinct_accounts_on_seed_device_30d,
+      INT distinct_accounts_on_seed_ip_30d,
+      INT new_device_for_account_30d,
+      INT new_ip_for_account_30d,
+      INT merchant_txn_count_30d,
+      INT merchant_distinct_accounts_30d
+  > CutoffFeatureRow;
+
+  ListAccum<CutoffFeatureRow> @@feature_rows;
+
+  MaxAccum<UINT> @@seed_seq, @@seed_ts_ms;
+  MaxAccum<STRING> @@seed_transaction_id, @@account_id, @@merchant_id;
+  SumAccum<INT> @@seed_count, @@seed_device_count, @@seed_ip_count;
+
+  SumAccum<INT> @@account_count_1h, @@account_count_24h;
+  SumAccum<INT> @@account_count_7d, @@account_count_30d;
+  SumAccum<DOUBLE> @@account_amount_1h, @@account_amount_24h;
+  SumAccum<DOUBLE> @@account_amount_7d, @@account_amount_30d;
+  MaxAccum<UINT> @@last_account_ts_ms;
+
+  SumAccum<INT> @@account_distinct_devices, @@account_distinct_ips;
+  SumAccum<INT> @@seed_device_prior_uses, @@seed_ip_prior_uses;
+  SumAccum<INT> @@device_distinct_accounts, @@ip_distinct_accounts;
+  SumAccum<INT> @@merchant_txn_count, @@merchant_distinct_accounts;
+
+  OrAccum @is_seed_device;
+  OrAccum @is_seed_ip;
+
+  Seed = {seed_transaction};
+
+  seed_info = SELECT s FROM Seed:s
+      POST-ACCUM (s)
+        @@seed_count += 1,
+        @@seed_seq += s.event_seq,
+        @@seed_ts_ms += s.event_ts_ms,
+        @@seed_transaction_id += s.transaction_id;
+
+  Accounts = SELECT a
+      FROM Seed:s -(Transaction_From_Account>:rel)- Account:a
+      POST-ACCUM (a) @@account_id += a.account_id;
+
+  Merchants = SELECT m
+      FROM Seed:s -(Transaction_At_Merchant>:rel)- Merchant:m
+      POST-ACCUM (m) @@merchant_id += m.merchant_id;
+
+  SeedDevices = SELECT d
+      FROM Seed:s -(Transaction_Used_Device>:rel)- Device:d
+      POST-ACCUM (d)
+        d.@is_seed_device += TRUE,
+        @@seed_device_count += 1;
+
+  SeedIPs = SELECT i
+      FROM Seed:s -(Transaction_From_IP>:rel)- IP_Address:i
+      POST-ACCUM (i)
+        i.@is_seed_ip += TRUE,
+        @@seed_ip_count += 1;
+
+  /* All fixed velocity windows remain computable even if a caller passes a
+     shorter diagnostic lookback. Longer values are allowed for the prior-gap
+     search, while the named 30-day features remain exactly 30 days. */
+  UINT history_window_ms = lookback_ms;
+  IF history_window_ms < 2592000000 THEN
+    history_window_ms = 2592000000;
+  END;
+
+  account_history = SELECT h
+      FROM Accounts:a
+           -(Account_Initiated_Transaction>:account_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= history_window_ms
+      ACCUM
+        @@last_account_ts_ms += h.event_ts_ms,
+        IF @@seed_ts_ms - h.event_ts_ms <= 2592000000 THEN
+          @@account_count_30d += 1,
+          IF h.amount_present THEN @@account_amount_30d += h.amount END
+        END,
+        IF @@seed_ts_ms - h.event_ts_ms <= 604800000 THEN
+          @@account_count_7d += 1,
+          IF h.amount_present THEN @@account_amount_7d += h.amount END
+        END,
+        IF @@seed_ts_ms - h.event_ts_ms <= 86400000 THEN
+          @@account_count_24h += 1,
+          IF h.amount_present THEN @@account_amount_24h += h.amount END
+        END,
+        IF @@seed_ts_ms - h.event_ts_ms <= 3600000 THEN
+          @@account_count_1h += 1,
+          IF h.amount_present THEN @@account_amount_1h += h.amount END
+        END;
+
+  AccountDevices = SELECT d
+      FROM Accounts:a
+           -(Account_Initiated_Transaction>:account_edge)- Payment_Transaction:h
+           -(Transaction_Used_Device>:device_edge)- Device:d
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+        AND account_edge.event_seq == h.event_seq
+        AND account_edge.event_ts_ms == h.event_ts_ms
+        AND device_edge.event_seq == h.event_seq
+        AND device_edge.event_ts_ms == h.event_ts_ms
+      ACCUM
+        IF d.@is_seed_device THEN @@seed_device_prior_uses += 1 END
+      POST-ACCUM (d) @@account_distinct_devices += 1;
+
+  AccountIPs = SELECT i
+      FROM Accounts:a
+           -(Account_Initiated_Transaction>:account_edge)- Payment_Transaction:h
+           -(Transaction_From_IP>:ip_edge)- IP_Address:i
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+        AND account_edge.event_seq == h.event_seq
+        AND account_edge.event_ts_ms == h.event_ts_ms
+        AND ip_edge.event_seq == h.event_seq
+        AND ip_edge.event_ts_ms == h.event_ts_ms
+      ACCUM
+        IF i.@is_seed_ip THEN @@seed_ip_prior_uses += 1 END
+      POST-ACCUM (i) @@account_distinct_ips += 1;
+
+  AccountsOnSeedDevice = SELECT a
+      FROM SeedDevices:d
+           -(Device_Used_By_Transaction>:device_edge)- Payment_Transaction:h
+           -(Transaction_From_Account>:account_edge)- Account:a
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+        AND device_edge.event_seq == h.event_seq
+        AND device_edge.event_ts_ms == h.event_ts_ms
+        AND account_edge.event_seq == h.event_seq
+        AND account_edge.event_ts_ms == h.event_ts_ms
+      POST-ACCUM (a) @@device_distinct_accounts += 1;
+
+  AccountsOnSeedIP = SELECT a
+      FROM SeedIPs:i
+           -(IP_Observed_In_Transaction>:ip_edge)- Payment_Transaction:h
+           -(Transaction_From_Account>:account_edge)- Account:a
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+        AND ip_edge.event_seq == h.event_seq
+        AND ip_edge.event_ts_ms == h.event_ts_ms
+        AND account_edge.event_seq == h.event_seq
+        AND account_edge.event_ts_ms == h.event_ts_ms
+      POST-ACCUM (a) @@ip_distinct_accounts += 1;
+
+  merchant_history = SELECT h
+      FROM Merchants:m
+           -(Merchant_Received_Transaction>:merchant_edge)- Payment_Transaction:h
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+      ACCUM @@merchant_txn_count += 1;
+
+  MerchantAccounts = SELECT a
+      FROM Merchants:m
+           -(Merchant_Received_Transaction>:merchant_edge)- Payment_Transaction:h
+           -(Transaction_From_Account>:account_edge)- Account:a
+      WHERE h.event_seq < @@seed_seq
+        AND h.event_ts_ms < @@seed_ts_ms
+        AND @@seed_ts_ms - h.event_ts_ms <= 2592000000
+        AND merchant_edge.event_seq == h.event_seq
+        AND merchant_edge.event_ts_ms == h.event_ts_ms
+        AND account_edge.event_seq == h.event_seq
+        AND account_edge.event_ts_ms == h.event_ts_ms
+      POST-ACCUM (a) @@merchant_distinct_accounts += 1;
+
+  INT prior_gap_ms = -1;
+  IF @@last_account_ts_ms > 0 THEN
+    prior_gap_ms = @@seed_ts_ms - @@last_account_ts_ms;
+  END;
+
+  INT new_device = -1;
+  IF @@seed_device_count > 0 THEN
+    IF @@seed_device_prior_uses == 0 THEN new_device = 1;
+    ELSE new_device = 0;
+    END;
+  END;
+
+  INT new_ip = -1;
+  IF @@seed_ip_count > 0 THEN
+    IF @@seed_ip_prior_uses == 0 THEN new_ip = 1;
+    ELSE new_ip = 0;
+    END;
+  END;
+
+  @@feature_rows += CutoffFeatureRow(
+      @@seed_transaction_id, @@account_id, @@merchant_id,
+      @@seed_seq, @@seed_ts_ms, history_window_ms,
+      @@account_count_1h, @@account_count_24h,
+      @@account_count_7d, @@account_count_30d,
+      @@account_amount_1h, @@account_amount_24h,
+      @@account_amount_7d, @@account_amount_30d,
+      prior_gap_ms,
+      @@account_distinct_devices, @@account_distinct_ips,
+      @@device_distinct_accounts, @@ip_distinct_accounts,
+      new_device, new_ip,
+      @@merchant_txn_count, @@merchant_distinct_accounts);
+
+  PRINT @@feature_rows AS cutoff_features;
+  PRINT @@seed_count AS seed_count,
+        @@seed_device_count AS seed_device_count,
+        @@seed_ip_count AS seed_ip_count,
+        lookback_ms AS requested_lookback_ms,
+        history_window_ms AS history_window_ms_used;
+}
+
+
+CREATE OR REPLACE QUERY tfgnn_audit_temporal_context(
+    VERTEX<Payment_Transaction> seed_transaction,
+    UINT lookback_ms = 2592000000
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  MaxAccum<UINT> @@seed_seq, @@seed_ts_ms;
+  SumAccum<INT> @@seed_count;
+
+  SumAccum<INT> @@candidate_seq_not_historical;
+  SumAccum<INT> @@candidate_time_not_historical;
+  SumAccum<INT> @@edge_seq_mismatch, @@edge_time_mismatch;
+  SumAccum<INT> @@invalid_static_window;
+  SumAccum<INT> @@selected_static_visibility_violation;
+
+  Seed = {seed_transaction};
+
+  seed_info = SELECT s FROM Seed:s
+      POST-ACCUM (s)
+        @@seed_count += 1,
+        @@seed_seq += s.event_seq,
+        @@seed_ts_ms += s.event_ts_ms;
+
+  Accounts = SELECT a
+      FROM Seed:s -(Transaction_From_Account>:rel)- Account:a
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  Cards = SELECT c
+      FROM Seed:s -(Transaction_Used_Card>:rel)- Card:c
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  Merchants = SELECT m
+      FROM Seed:s -(Transaction_At_Merchant>:rel)- Merchant:m
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  Locations = SELECT l
+      FROM Seed:s -(Transaction_At_Location>:rel)- Merchant_Location:l
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  Devices = SELECT d
+      FROM Seed:s -(Transaction_Used_Device>:rel)- Device:d
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  IPs = SELECT i
+      FROM Seed:s -(Transaction_From_IP>:rel)- IP_Address:i
+      ACCUM
+        IF rel.event_seq != s.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != s.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  account_candidates = SELECT h
+      FROM Accounts:a
+           -(Account_Initiated_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  card_candidates = SELECT h
+      FROM Cards:c
+           -(Card_Used_By_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  merchant_candidates = SELECT h
+      FROM Merchants:m
+           -(Merchant_Received_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  location_candidates = SELECT h
+      FROM Locations:l
+           -(Location_Observed_In_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  device_candidates = SELECT h
+      FROM Devices:d
+           -(Device_Used_By_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  ip_candidates = SELECT h
+      FROM IPs:i
+           -(IP_Observed_In_Transaction>:rel)- Payment_Transaction:h
+      WHERE (h.event_ts_ms < @@seed_ts_ms
+             AND (lookback_ms == 0
+                  OR @@seed_ts_ms - h.event_ts_ms <= lookback_ms))
+         OR (h.event_seq < @@seed_seq AND h.event_ts_ms >= @@seed_ts_ms)
+      ACCUM
+        IF h.event_seq >= @@seed_seq THEN
+          @@candidate_seq_not_historical += 1
+        END,
+        IF h.event_ts_ms >= @@seed_ts_ms THEN
+          @@candidate_time_not_historical += 1
+        END,
+        IF rel.event_seq != h.event_seq THEN @@edge_seq_mismatch += 1 END,
+        IF rel.event_ts_ms != h.event_ts_ms THEN @@edge_time_mismatch += 1 END;
+
+  /* Malformed windows are invalid data. Future or expired associations are
+     legal, but they are not selected into the visible sets below. */
+  owner_windows = SELECT p
+      FROM Accounts:a -(Account_Owned_By_Party>:rel)- Party:p
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_owners = SELECT p
+      FROM Accounts:a -(Account_Owned_By_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  card_windows = SELECT c
+      FROM Accounts:a -(Account_Has_Card>:rel)- Card:c
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_cards = SELECT c
+      FROM Accounts:a -(Account_Has_Card>:rel)- Card:c
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  location_windows = SELECT l
+      FROM Merchants:m -(Merchant_Has_Location>:rel)- Merchant_Location:l
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_locations = SELECT l
+      FROM Merchants:m -(Merchant_Has_Location>:rel)- Merchant_Location:l
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  email_windows = SELECT e
+      FROM visible_owners:p -(Party_Has_Email>:rel)- Email:e
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  phone_windows = SELECT ph
+      FROM visible_owners:p -(Party_Has_Phone>:rel)- Phone:ph
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  address_windows = SELECT ad
+      FROM visible_owners:p -(Party_Has_Address>:rel)- Address:ad
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  document_windows = SELECT doc
+      FROM visible_owners:p
+           -(Party_Has_Identity_Document>:rel)- Identity_Document:doc
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  device_party_windows = SELECT p
+      FROM Devices:d -(Device_Associated_With_Party>:rel)- Party:p
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_device_parties = SELECT p
+      FROM Devices:d -(Device_Associated_With_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  ip_party_windows = SELECT p
+      FROM IPs:i -(IP_Associated_With_Party>:rel)- Party:p
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_ip_parties = SELECT p
+      FROM IPs:i -(IP_Associated_With_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  operator_windows = SELECT p
+      FROM Merchants:m -(Merchant_Operated_By_Party>:rel)- Party:p
+      ACCUM
+        IF rel.valid_from_seq == 0
+           OR (rel.valid_to_seq > 0
+               AND rel.valid_to_seq <= rel.valid_from_seq) THEN
+          @@invalid_static_window += 1
+        END;
+
+  visible_operators = SELECT p
+      FROM Merchants:m -(Merchant_Operated_By_Party>:rel)- Party:p
+      WHERE rel.valid_from_seq <= @@seed_seq
+        AND (rel.valid_to_seq == 0 OR @@seed_seq < rel.valid_to_seq)
+      ACCUM
+        IF rel.valid_from_seq > @@seed_seq
+           OR (rel.valid_to_seq > 0
+               AND @@seed_seq >= rel.valid_to_seq) THEN
+          @@selected_static_visibility_violation += 1
+        END;
+
+  PRINT @@seed_count AS seed_count,
+        @@seed_seq AS seed_event_seq,
+        @@seed_ts_ms AS seed_event_ts_ms,
+        lookback_ms AS lookback_ms_used;
+
+  PRINT @@candidate_seq_not_historical
+          AS candidate_event_seq_not_before_seed_MUST_BE_ZERO,
+        @@candidate_time_not_historical
+          AS candidate_event_time_not_before_seed_MUST_BE_ZERO,
+        @@edge_seq_mismatch
+          AS participation_edge_seq_mismatch_MUST_BE_ZERO,
+        @@edge_time_mismatch
+          AS participation_edge_time_mismatch_MUST_BE_ZERO,
+        @@invalid_static_window
+          AS invalid_static_visibility_window_MUST_BE_ZERO,
+        @@selected_static_visibility_violation
+          AS selected_static_visibility_violation_MUST_BE_ZERO;
+}
+
+
+CREATE OR REPLACE QUERY tfgnn_party_link_explanation(
+    VERTEX<Payment_Transaction> seed_transaction,
+    INT max_paths = 100
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* Explanations expose only when visible links began. A relationship's
+     currently stored valid_to_seq and confidence may have been learned or
+     revised after this seed, so neither is historical explanation evidence. */
+
+  TYPEDEF TUPLE<
+      STRING account_id,
+      STRING owner_party_id,
+      STRING peer_party_id,
+      STRING relation_kind,
+      UINT ownership_valid_from_seq,
+      UINT owner_valid_from_seq,
+      UINT peer_valid_from_seq
+  > ExplanationPath;
+
+  HeapAccum<ExplanationPath>(1000,
+      relation_kind ASC, owner_party_id ASC,
+      peer_party_id ASC) @@path_heap;
+  ListAccum<ExplanationPath> @@paths;
+
+  MaxAccum<UINT> @@seed_seq;
+  MaxAccum<STRING> @@seed_transaction_id;
+  SumAccum<INT> @@seed_count, @@candidate_paths;
+  MaxAccum<STRING> @@account_id;
+  SumAccum<INT> @@owner_party_count, @@merchant_operator_party_count;
+  SumAccum<INT> @@seed_device_party_count, @@seed_ip_party_count;
+
+  MaxAccum<STRING> @seed_account_id;
+  MaxAccum<UINT> @ownership_valid_from_seq;
+
+  Seed = {seed_transaction};
+
+  seed_info = SELECT s FROM Seed:s
+      POST-ACCUM (s)
+        @@seed_count += 1,
+        @@seed_seq += s.event_seq,
+        @@seed_transaction_id += s.transaction_id;
+
+  Accounts = SELECT a
+      FROM Seed:s -(Transaction_From_Account>:rel)- Account:a
+      POST-ACCUM (a) @@account_id += a.account_id;
+
+  Owners = SELECT p
+      FROM Accounts:a -(Account_Owned_By_Party>:ownership)- Party:p
+      WHERE ownership.valid_from_seq <= @@seed_seq
+        AND (ownership.valid_to_seq == 0
+             OR @@seed_seq < ownership.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      ACCUM
+        p.@seed_account_id += a.account_id,
+        p.@ownership_valid_from_seq += ownership.valid_from_seq
+      POST-ACCUM (p) @@owner_party_count += 1;
+
+  /* Association evidence exposes only cutoff-visible Party counts, never the
+     Party list or tokenized Device/IP identifier used to join the path. */
+  SeedDeviceParties = SELECT p
+      FROM Seed:s
+           -(Transaction_Used_Device>:event_edge)- Device:d
+           -(Device_Associated_With_Party>:association)- Party:p
+      WHERE event_edge.event_seq == s.event_seq
+        AND event_edge.event_ts_ms == s.event_ts_ms
+        AND association.valid_from_seq <= @@seed_seq
+        AND (association.valid_to_seq == 0
+             OR @@seed_seq < association.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@seed_device_party_count += 1;
+
+  SeedIPParties = SELECT p
+      FROM Seed:s
+           -(Transaction_From_IP>:event_edge)- IP_Address:i
+           -(IP_Associated_With_Party>:association)- Party:p
+      WHERE event_edge.event_seq == s.event_seq
+        AND event_edge.event_ts_ms == s.event_ts_ms
+        AND association.valid_from_seq <= @@seed_seq
+        AND (association.valid_to_seq == 0
+             OR @@seed_seq < association.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@seed_ip_party_count += 1;
+
+  MerchantOperators = SELECT p
+      FROM Seed:s
+           -(Transaction_At_Merchant>:event_edge)- Merchant:m
+           -(Merchant_Operated_By_Party>:operation)- Party:p
+      WHERE event_edge.event_seq == s.event_seq
+        AND event_edge.event_ts_ms == s.event_ts_ms
+        AND operation.valid_from_seq <= @@seed_seq
+        AND (operation.valid_to_seq == 0
+             OR @@seed_seq < operation.valid_to_seq)
+        AND p.first_seen_seq <= @@seed_seq
+      POST-ACCUM (p) @@merchant_operator_party_count += 1;
+
+  shared_email = SELECT peer
+      FROM Owners:owner
+           -(Party_Has_Email>:owner_edge)- Email:pii
+           -(Email_Belongs_To_Party>:peer_edge)- Party:peer
+      WHERE getvid(owner) != getvid(peer)
+        AND owner_edge.valid_from_seq <= @@seed_seq
+        AND (owner_edge.valid_to_seq == 0
+             OR @@seed_seq < owner_edge.valid_to_seq)
+        AND peer_edge.valid_from_seq <= @@seed_seq
+        AND (peer_edge.valid_to_seq == 0
+             OR @@seed_seq < peer_edge.valid_to_seq)
+        AND pii.first_seen_seq <= @@seed_seq
+        AND peer.first_seen_seq <= @@seed_seq
+      ACCUM
+        @@candidate_paths += 1,
+        @@path_heap += ExplanationPath(
+            owner.@seed_account_id, owner.party_id, peer.party_id,
+            "email",
+            owner.@ownership_valid_from_seq,
+            owner_edge.valid_from_seq,
+            peer_edge.valid_from_seq);
+
+  shared_phone = SELECT peer
+      FROM Owners:owner
+           -(Party_Has_Phone>:owner_edge)- Phone:pii
+           -(Phone_Belongs_To_Party>:peer_edge)- Party:peer
+      WHERE getvid(owner) != getvid(peer)
+        AND owner_edge.valid_from_seq <= @@seed_seq
+        AND (owner_edge.valid_to_seq == 0
+             OR @@seed_seq < owner_edge.valid_to_seq)
+        AND peer_edge.valid_from_seq <= @@seed_seq
+        AND (peer_edge.valid_to_seq == 0
+             OR @@seed_seq < peer_edge.valid_to_seq)
+        AND pii.first_seen_seq <= @@seed_seq
+        AND peer.first_seen_seq <= @@seed_seq
+      ACCUM
+        @@candidate_paths += 1,
+        @@path_heap += ExplanationPath(
+            owner.@seed_account_id, owner.party_id, peer.party_id,
+            "phone",
+            owner.@ownership_valid_from_seq,
+            owner_edge.valid_from_seq,
+            peer_edge.valid_from_seq);
+
+  shared_address = SELECT peer
+      FROM Owners:owner
+           -(Party_Has_Address>:owner_edge)- Address:pii
+           -(Address_Belongs_To_Party>:peer_edge)- Party:peer
+      WHERE getvid(owner) != getvid(peer)
+        AND owner_edge.valid_from_seq <= @@seed_seq
+        AND (owner_edge.valid_to_seq == 0
+             OR @@seed_seq < owner_edge.valid_to_seq)
+        AND peer_edge.valid_from_seq <= @@seed_seq
+        AND (peer_edge.valid_to_seq == 0
+             OR @@seed_seq < peer_edge.valid_to_seq)
+        AND pii.first_seen_seq <= @@seed_seq
+        AND peer.first_seen_seq <= @@seed_seq
+      ACCUM
+        @@candidate_paths += 1,
+        @@path_heap += ExplanationPath(
+            owner.@seed_account_id, owner.party_id, peer.party_id,
+            "address",
+            owner.@ownership_valid_from_seq,
+            owner_edge.valid_from_seq,
+            peer_edge.valid_from_seq);
+
+  shared_document = SELECT peer
+      FROM Owners:owner
+           -(Party_Has_Identity_Document>:owner_edge)- Identity_Document:pii
+           -(Identity_Document_Belongs_To_Party>:peer_edge)- Party:peer
+      WHERE getvid(owner) != getvid(peer)
+        AND owner_edge.valid_from_seq <= @@seed_seq
+        AND (owner_edge.valid_to_seq == 0
+             OR @@seed_seq < owner_edge.valid_to_seq)
+        AND peer_edge.valid_from_seq <= @@seed_seq
+        AND (peer_edge.valid_to_seq == 0
+             OR @@seed_seq < peer_edge.valid_to_seq)
+        AND pii.first_seen_seq <= @@seed_seq
+        AND peer.first_seen_seq <= @@seed_seq
+      ACCUM
+        @@candidate_paths += 1,
+        @@path_heap += ExplanationPath(
+            owner.@seed_account_id, owner.party_id, peer.party_id,
+            "identity_document",
+            owner.@ownership_valid_from_seq,
+            owner_edge.valid_from_seq,
+            peer_edge.valid_from_seq);
+
+  INT path_limit = max_paths;
+  IF path_limit < 0 THEN path_limit = 0; END;
+  IF path_limit > 1000 THEN path_limit = 1000; END;
+
+  INT returned_paths = 0;
+  WHILE @@path_heap.size() > 0 AND returned_paths < path_limit DO
+    @@paths += @@path_heap.pop();
+    returned_paths = returned_paths + 1;
+  END;
+
+  INT dropped_paths = @@candidate_paths - returned_paths;
+  IF dropped_paths < 0 THEN dropped_paths = 0; END;
+
+  PRINT @@paths AS party_link_explanation_paths;
+  PRINT @@seed_count AS seed_count,
+        @@seed_transaction_id AS seed_transaction_id,
+        @@seed_seq AS seed_event_seq,
+        @@account_id AS account_anchor,
+        @@owner_party_count AS cutoff_visible_owner_count,
+        @@seed_device_party_count AS cutoff_visible_seed_device_party_count,
+        @@seed_ip_party_count AS cutoff_visible_seed_ip_party_count,
+        @@merchant_operator_party_count
+          AS cutoff_visible_merchant_operator_count,
+        @@candidate_paths AS candidate_path_count,
+        returned_paths AS paths_returned,
+        dropped_paths AS paths_not_returned,
+        path_limit AS max_paths_used,
+        1000 AS hard_heap_capacity;
+}

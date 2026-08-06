@@ -1,0 +1,216 @@
+/*
+ * Bounded, keyset-paged event and supervision exports.
+ *
+ * Page membership is selected before any ListAccum is populated.  This is
+ * important in GSQL: ACCUM/POST-ACCUM run before ORDER BY/LIMIT in a SELECT
+ * block, so collecting rows in the paging SELECT would collect the entire
+ * remaining tail instead of one page.
+ *
+ * The transaction endpoint is structurally label-free.  Supervision is
+ * available only from tfgnn_export_labels_page.  ListAccum merge order is not
+ * guaranteed, so clients must sort both transaction_rows and label_rows by
+ * (event_seq, transaction_id) before replaying or joining events.
+ *
+ * A cursor is scoped to one immutable export view.  Keep TigerGraph writes
+ * paused for the full export, and pass the same export_through_event_seq to
+ * every transaction page.  In particular, callers must restart labels paging
+ * from (0, "") when either label snapshot cutoff changes. Label eligibility
+ * is conservative: both its sequence and millisecond availability clocks must
+ * be mature at their corresponding as-of cutoffs.
+ * Requested page sizes are clamped to [1, 10000] and both requested and
+ * effective values are returned.
+ */
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_transactions_page(
+    UINT after_event_seq,
+    STRING after_transaction_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      UINT event_seq,
+      STRING transaction_id
+  > EventCursor;
+
+  TYPEDEF TUPLE<
+      STRING transaction_id,
+      DATETIME event_time,
+      UINT event_ts_ms,
+      UINT event_seq,
+      DOUBLE amount,
+      BOOL amount_present,
+      STRING currency,
+      STRING transaction_type,
+      STRING channel,
+      STRING entry_mode,
+      BOOL card_present,
+      BOOL is_cross_border,
+      BOOL is_recurring,
+      STRING merchant_category_code,
+      BOOL has_event_location,
+      DOUBLE event_latitude,
+      DOUBLE event_longitude,
+      DOUBLE device_risk_score,
+      DOUBLE ip_risk_score
+  > TransactionExportRow;
+
+  ListAccum<TransactionExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<EventCursor> @@next_cursor;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 10000 THEN
+    effective_page_size = 10000;
+    page_size_valid = FALSE;
+  END;
+
+  /* Preserve the input cursor on an empty page. */
+  @@next_cursor += EventCursor(after_event_seq, after_transaction_id);
+
+  TransactionPage = SELECT t
+      FROM Payment_Transaction:t
+      WHERE (t.event_seq > after_event_seq
+             OR (t.event_seq == after_event_seq
+                 AND t.transaction_id > after_transaction_id))
+        AND t.event_seq <= export_through_event_seq
+      ORDER BY t.event_seq ASC, t.transaction_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT t
+      FROM TransactionPage:t
+      POST-ACCUM (t)
+        @@rows += TransactionExportRow(
+            t.transaction_id,
+            t.event_time,
+            t.event_ts_ms,
+            t.event_seq,
+            t.amount,
+            t.amount_present,
+            t.currency,
+            t.transaction_type,
+            t.channel,
+            t.entry_mode,
+            t.card_present,
+            t.is_cross_border,
+            t.is_recurring,
+            t.merchant_category_code,
+            t.has_event_location,
+            t.event_latitude,
+            t.event_longitude,
+            t.device_risk_score,
+            t.ip_risk_score
+        ),
+        @@row_count += 1,
+        @@next_cursor += EventCursor(t.event_seq, t.transaction_id);
+
+  PRINT @@rows AS transaction_rows;
+  PRINT @@row_count AS rows_returned,
+        after_event_seq AS after_event_seq,
+        after_transaction_id AS after_transaction_id,
+        @@next_cursor.event_seq AS next_after_event_seq,
+        @@next_cursor.transaction_id AS next_after_transaction_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        10000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_labels_page(
+    UINT after_event_seq,
+    STRING after_transaction_id,
+    UINT export_through_event_seq,
+    UINT labels_as_of_event_seq,
+    UINT labels_as_of_ts_ms,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      UINT event_seq,
+      STRING transaction_id
+  > EventCursor;
+
+  TYPEDEF TUPLE<
+      STRING transaction_id,
+      UINT event_seq,
+      INT fraud_label,
+      UINT label_available_seq,
+      UINT label_available_ts_ms,
+      STRING label_source
+  > LabelExportRow;
+
+  ListAccum<LabelExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<EventCursor> @@next_cursor;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 10000 THEN
+    effective_page_size = 10000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_cursor += EventCursor(after_event_seq, after_transaction_id);
+
+  /*
+   * Both the event and its adjudication must exist at the requested as-of
+   * point.  label_known alone is insufficient because it reflects current
+   * database state, not what was knowable at the adjudication cutoff.  Event
+   * inclusion and label maturity are deliberately separate cutoffs.
+   */
+  LabelPage = SELECT t
+      FROM Payment_Transaction:t
+      WHERE (t.event_seq > after_event_seq
+             OR (t.event_seq == after_event_seq
+                 AND t.transaction_id > after_transaction_id))
+        AND t.event_seq <= export_through_event_seq
+        AND t.label_known == TRUE
+        AND t.label_available_seq > 0
+        AND t.label_available_ts_ms > 0
+        AND t.label_available_seq <= labels_as_of_event_seq
+        AND t.label_available_ts_ms <= labels_as_of_ts_ms
+      ORDER BY t.event_seq ASC, t.transaction_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT t
+      FROM LabelPage:t
+      POST-ACCUM (t)
+        @@rows += LabelExportRow(
+            t.transaction_id,
+            t.event_seq,
+            t.fraud_label,
+            t.label_available_seq,
+            t.label_available_ts_ms,
+            t.label_source
+        ),
+        @@row_count += 1,
+        @@next_cursor += EventCursor(t.event_seq, t.transaction_id);
+
+  PRINT @@rows AS label_rows;
+  PRINT @@row_count AS rows_returned,
+        after_event_seq AS after_event_seq,
+        after_transaction_id AS after_transaction_id,
+        @@next_cursor.event_seq AS next_after_event_seq,
+        @@next_cursor.transaction_id AS next_after_transaction_id,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        10000 AS maximum_page_size,
+        export_through_event_seq AS export_through_event_seq,
+        labels_as_of_event_seq AS labels_as_of_event_seq,
+        labels_as_of_ts_ms AS labels_as_of_ts_ms;
+}

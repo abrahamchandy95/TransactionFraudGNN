@@ -1,45 +1,50 @@
-# Every dependency, both halves of the pipeline, one file.
+# Every dependency, one file.
 #
-# requirements-stage2.txt is merged in here and deleted. It only ever held TWO
-# installable lines -- torch and torch-geometric -- and its header's claim that
-# "nothing here is installable on macOS" was wrong about both: they resolve to
-# CPU wheels on macOS and CUDA wheels on Linux, and pip picks. The RAPIDS names
-# it also listed were commented out, so the file was never the platform hazard
-# it described itself as.
+# There is no XGBoost, no LightGBM and no tabular baseline in this project --
+# that is a deliberate decision, not an omission. The comparison the fused model
+# has to win is against the null baselines in src/tfgnn/train/baselines.py, which
+# are pure NumPy and need nothing installed.
 
-pyTigerGraph>=1.8
-PyYAML==6.0.3
+# -- TigerGraph boundary -------------------------------------------------
+pyTigerGraph>=2.0
 pydantic>=2
 pydantic-settings>=2
+PyYAML>=6
+
+# -- data ----------------------------------------------------------------
+numpy>=2
 pandas>=2
 pyarrow>=15
-numpy>=1.26
-xgboost>=2
+
+# -- model ---------------------------------------------------------------
+# CPU wheels on macOS, CUDA wheels on the GPU box; pip resolves per platform.
+torch>=2.9
+torch-geometric>=2.8
+
+# scikit-learn is used ONLY to verify the fast AUC-PR against a reference
+# implementation (train/metrics.verify_against_sklearn) and for roc_auc_score.
+# No model is fitted with it.
 scikit-learn>=1.4
+
+# -- plots ---------------------------------------------------------------
 matplotlib>=3.8
 
-# The R-GCN half. CPU wheels on macOS, CUDA wheels on the GPU box.
-torch>=2.9
-torch-geometric>=2.7
-
-# type stubs
-pandas-stubs==3.0.3.260530
-types-PyYAML==6.0.12.20260518
-scikit-learn-stubs==0.0.3
+# -- type stubs ----------------------------------------------------------
+pandas-stubs
+types-PyYAML
 
 # ----------------------------------------------------------------------
-# NOT INSTALLED, AND NOT CURRENTLY REACHABLE: RAPIDS / cuGraph
+# OPTIONAL, and worth installing on the CUDA box
 # ----------------------------------------------------------------------
-# `--backend cugraph` is refused by tfgnn.stage2.run: that backend is not wired
-# to the training loop and would leak (see stage2/cugraph_backend.py for the
-# three specifics). The torch sampler is the supported path and its temporal
-# guarantee is STRONGER -- per-seed exact rather than per-fold.
+# pyg_lib is ABSENT from this environment, which is why PyG reports
+# WITH_PYG_LIB=False and why NeighborLoader cannot do temporal sampling here at
+# all. We do not depend on it -- data/build.TimedCSR does temporal sampling with
+# a strict `<` cutoff, which NeighborLoader does NOT offer (its cutoff is `<=`,
+# inclusive, and would admit the seed's own authorization into its own
+# neighbourhood). Installing pyg_lib would still speed up scatter ops:
 #
-# If it is ever finished, install from NVIDIA's index pinned to the box's CUDA
-# version -- NOT from PyPI proper, where these names resolve to nothing:
+#   pip install pyg_lib -f https://data.pyg.org/whl/torch-2.13.0+cpu.html
 #
-#     pip install --extra-index-url=https://pypi.nvidia.com \
-#         cugraph-cu12 cugraph-pyg-cu12 cudf-cu12
-#
-# Left commented deliberately. An uncommented `cugraph` line would make this
-# file look installable when it is not.
+# RAPIDS / cuGraph is NOT used. The earlier design assumed cuGraph-PyG; nothing
+# in this pipeline needs it, and it would be a large dependency for uncertain
+# gain at 43.8M events with a 275,774-entity memory table.

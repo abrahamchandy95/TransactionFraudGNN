@@ -1,0 +1,293 @@
+"""Turn a streamed `EventPage` into model `Batch`es, with no global materialisation.
+
+This replaces `data.build.BatchBuilder`. The difference is not cosmetic:
+`BatchBuilder` indexes a `TimedCSR` holding every edge in the window, so it
+cannot start until the whole window is resident. `StreamBatcher` holds only the
+bounded ring buffers, so it starts on the first page and its footprint never
+grows.
+
+ONE STORE PER UNDIRECTED RELATION
+----------------------------------
+`TemporalNeighborStore.insert` writes both orientations, and it is indexed in the
+FLAT global memory space, so a single store serves both directions of a relation:
+
+    ("Card", "transacted_at", "Merchant")      seeds = merchants, neighbours = cards
+    ("Merchant", "rev_transacted_at", "Card")  seeds = cards,     neighbours = merchants
+
+are the same buffer read from opposite ends. Two stores cover all four relation
+keys: ~150 MB at 16 slots, constant in the length of the stream.
+
+TWO-HOP SAMPLING, AND THE CUTOFF RULE THAT KEEPS IT LEAK-FREE
+--------------------------------------------------------------
+With `hops=2`, each hop-1 neighbour (say a merchant sampled for a card seed) is
+itself expanded, giving paths like `seed card <- merchant <- other cards` --
+the explicit breach-cohort path, as message-passing structure rather than only
+as memory content. `ModelConfig.layers` must be >= 2 for the model to use it.
+
+The subtlety is WHICH cutoff bounds the second hop. A merchant can be sampled
+for several seeds in one batch, at different times t1 < t2. If its hop-2 edges
+were cut at t2, an edge in (t1, t2) would enter the merchant's layer-1
+representation and reach the t1 seed through layer 2 -- **a future leak**, one
+conv hop removed from the obvious one. The rule here is:
+
+    hop-2 cutoff for an intermediate node = MIN seed time over its hop-1
+    occurrences in this batch.
+
+Strictly conservative: it can under-sample by the width of one batch (~minutes),
+never admit the future. The alternative -- per-seed disjoint subgraph copies --
+is exact but multiplies node count by fanout, and the audit's E1 finding showed
+this codebase cannot afford casual per-seed duplication.
+
+THE ORDER, AGAIN, BECAUSE IT IS THE WHOLE CORRECTNESS ARGUMENT
+---------------------------------------------------------------
+`build()` samples strictly earlier than each seed. `commit()` inserts this
+batch's edges, in the same hook that writes memory, so an event cannot enter the
+neighbourhood that scores it any more than it can enter the memory that scores it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import numpy as np
+import numpy.typing as npt
+import torch
+from torch import Tensor
+
+from tfgnn.data.splits import batch_boundaries
+from tfgnn.model.fused import Batch
+from tfgnn.model.memory import MemoryLayout
+from tfgnn.stream.neighbors import TemporalNeighborStore
+from tfgnn.stream.source import EventPage
+
+IntArray = npt.NDArray[np.int64]
+RelationKey = tuple[str, str, str]
+
+#: relation key -> (store name, the node type whose rows seed the sample)
+RELATION_ROUTING: dict[RelationKey, tuple[str, str]] = {
+    ("Card", "transacted_at", "Merchant"): ("card_merchant", "Merchant"),
+    ("Merchant", "rev_transacted_at", "Card"): ("card_merchant", "Card"),
+    ("Card", "used_device", "Device"): ("card_device", "Device"),
+    ("Device", "rev_used_device", "Card"): ("card_device", "Card"),
+}
+
+#: store name -> the (a, b) endpoint types whose events populate it
+STORE_EDGES: dict[str, tuple[str, str]] = {
+    "card_merchant": ("Card", "Merchant"),
+    "card_device": ("Card", "Device"),
+}
+
+
+@dataclass(slots=True)
+class StreamBatcher:
+    layout: MemoryLayout
+    fanout: int = 16
+    slots: int = 16
+    #: 1 = neighbours of seeds only. 2 = also expand each hop-1 neighbour,
+    #: under the min-cutoff rule in the module docstring. Pair with
+    #: ModelConfig.layers >= 2 or the extra edges feed a conv that never runs.
+    hops: int = 1
+    fanout2: int = 8
+    device: torch.device = field(default_factory=lambda: torch.device("cpu"))
+    stores: dict[str, TemporalNeighborStore] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.hops not in (1, 2):
+            raise ValueError(f"hops must be 1 or 2, got {self.hops}")
+        if not self.stores:
+            total = self.layout.total
+            self.stores = {
+                name: TemporalNeighborStore.build(total, self.slots)
+                for name in STORE_EDGES
+            }
+
+    def reset(self) -> None:
+        """Clear every buffer. Called at epoch start, with the memory reset."""
+        for store in self.stores.values():
+            store.reset()
+
+    def bytes_held(self) -> int:
+        return sum(s.bytes_held() for s in self.stores.values())
+
+    # -- batching ----------------------------------------------------------
+
+    def batches(self, page: EventPage, batch_size: int) -> Iterator[Batch]:
+        """Split one page into batches that never cut an equal-millisecond group."""
+        if len(page) == 0:
+            return
+        ends = batch_boundaries(page.ts_ms, batch_size)
+        start = 0
+        for end in ends:
+            yield self.build(page, start, int(end))
+            start = int(end)
+
+    def _globals(
+        self, page: EventPage, node_type: str, lo: int, hi: int
+    ) -> tuple[IntArray, npt.NDArray[np.bool_]]:
+        local = page.endpoints[node_type][lo:hi]
+        present = local >= 0
+        # -1 (absent) would index another type's block; park it at this type's
+        # own offset and let the presence mask zero the contribution.
+        return (
+            np.where(present, local + self.layout.offsets[node_type],
+                     self.layout.offsets[node_type]),
+            present,
+        )
+
+    def build(self, page: EventPage, lo: int, hi: int) -> Batch:
+        t_ms = page.ts_ms[lo:hi]
+        dev = self.device
+
+        endpoints_np: dict[str, IntArray] = {}
+        present_np: dict[str, npt.NDArray[np.bool_]] = {}
+        for node_type in self.layout.counts:
+            g, p = self._globals(page, node_type, lo, hi)
+            endpoints_np[node_type], present_np[node_type] = g, p
+
+        # ---- hop 1: neighbours of the seeds --------------------------------
+        # Per key: (src_globals, seed_positions, edge_ts). Destinations are
+        # SEED POSITIONS, which equal seed locals because seeds come first.
+        hop1: dict[RelationKey, tuple[IntArray, IntArray, IntArray]] = {}
+        # Intermediate nodes per type, with the MIN seed time that sampled them
+        # (the leak-safe hop-2 cutoff -- see module docstring).
+        mid_cutoff: dict[str, dict[int, int]] = {t: {} for t in self.layout.counts}
+
+        for key, (store_name, seed_type) in RELATION_ROUTING.items():
+            src_type = key[0]
+            seeds = endpoints_np[seed_type]
+            pos, nb, ets = self.stores[store_name].sample(seeds, t_ms, self.fanout)
+            if pos.size:
+                keep = present_np[seed_type][pos]
+                pos, nb, ets = pos[keep], nb[keep], ets[keep]
+            hop1[key] = (nb, pos, ets)
+            if self.hops >= 2 and nb.size:
+                cut = mid_cutoff[src_type]
+                seed_times = t_ms[pos]
+                for g, st in zip(nb.tolist(), seed_times.tolist()):
+                    prev = cut.get(g)
+                    if prev is None or st < prev:
+                        cut[g] = st
+
+        # ---- hop 2: neighbours of the intermediates ------------------------
+        # Per key: (src_globals, dst_globals, edge_ts). Destinations are GLOBAL
+        # ids of intermediate nodes, resolved to locals after numbering.
+        hop2: dict[RelationKey, tuple[IntArray, IntArray, IntArray]] = {}
+        if self.hops >= 2:
+            for key, (store_name, seed_type) in RELATION_ROUTING.items():
+                mids = mid_cutoff[seed_type]
+                if not mids:
+                    continue
+                mid_nodes = np.fromiter(mids.keys(), dtype=np.int64, count=len(mids))
+                mid_times = np.fromiter(mids.values(), dtype=np.int64, count=len(mids))
+                pos2, nb2, ets2 = self.stores[store_name].sample(
+                    mid_nodes, mid_times, self.fanout2
+                )
+                if pos2.size == 0:
+                    continue
+                hop2[key] = (nb2, mid_nodes[pos2], ets2)
+
+        # ---- one contiguous local space per type, SEEDS FIRST --------------
+        n_id: dict[str, Tensor] = {}
+        local_of: dict[str, dict[int, int]] = {}
+        extras: dict[str, set[int]] = {t: set() for t in self.layout.counts}
+        for key, (nb, _, _) in hop1.items():
+            extras[key[0]].update(nb.tolist())
+        for key, (nb2, mids, _) in hop2.items():
+            extras[key[0]].update(nb2.tolist())
+            extras[key[2]].update(mids.tolist())
+
+        n_ref: dict[str, Tensor] = {}
+        batch_end = int(t_ms[-1]) if t_ms.size else 0
+        for node_type in self.layout.counts:
+            seed_ids = endpoints_np[node_type]
+            new = np.array(
+                sorted(extras[node_type] - set(seed_ids.tolist())), dtype=np.int64
+            )
+            full = np.concatenate([seed_ids, new]) if new.size else seed_ids
+            local_of[node_type] = {int(v): i for i, v in enumerate(full)}
+            n_id[node_type] = torch.as_tensor(full, device=dev)
+
+            # Per-node reference time for edge ages: seeds use their own event
+            # time; intermediates use their hop-2 cutoff; pure sources are never
+            # an edge destination, so their entry (batch end) is inert.
+            ref = np.full(full.size, batch_end, dtype=np.int64)
+            ref[: seed_ids.size] = t_ms
+            cut = mid_cutoff[node_type]
+            if cut:
+                for i in range(seed_ids.size, full.size):
+                    c = cut.get(int(full[i]))
+                    if c is not None:
+                        ref[i] = c
+            n_ref[node_type] = torch.as_tensor(ref, device=dev)
+
+        # ---- materialise edge_index ---------------------------------------
+        edge_index: dict[RelationKey, Tensor] = {}
+        edge_attr: dict[RelationKey, Tensor] = {}
+        for key in RELATION_ROUTING:
+            src_type, _, dst_type = key
+            src_parts: list[IntArray] = []
+            dst_parts: list[IntArray] = []
+            ts_parts: list[IntArray] = []
+
+            nb, pos, ets = hop1[key]
+            if nb.size:
+                table = local_of[src_type]
+                src_parts.append(np.fromiter(
+                    (table[int(v)] for v in nb), dtype=np.int64, count=nb.size))
+                dst_parts.append(pos)  # seed position == seed local
+                ts_parts.append(ets)
+
+            if key in hop2:
+                nb2, mids, ets2 = hop2[key]
+                stab = local_of[src_type]
+                dtab = local_of[dst_type]
+                src_parts.append(np.fromiter(
+                    (stab[int(v)] for v in nb2), dtype=np.int64, count=nb2.size))
+                dst_parts.append(np.fromiter(
+                    (dtab[int(v)] for v in mids), dtype=np.int64, count=mids.size))
+                ts_parts.append(ets2)
+
+            if not src_parts:
+                edge_index[key] = torch.zeros((2, 0), dtype=torch.int64, device=dev)
+                edge_attr[key] = torch.zeros(0, dtype=torch.int64, device=dev)
+                continue
+            src = np.concatenate(src_parts)
+            dst = np.concatenate(dst_parts)
+            edge_index[key] = torch.as_tensor(np.stack([src, dst]), device=dev)
+            edge_attr[key] = torch.as_tensor(np.concatenate(ts_parts), device=dev)
+
+        return Batch(
+            endpoints={k: torch.as_tensor(v, device=dev) for k, v in endpoints_np.items()},
+            endpoint_present={k: torch.as_tensor(v, device=dev) for k, v in present_np.items()},
+            t_ms=torch.as_tensor(t_ms, device=dev),
+            event_seq=torch.as_tensor(page.event_seq[lo:hi], device=dev),
+            raw=torch.as_tensor(page.raw[lo:hi], device=dev),
+            y=torch.as_tensor(page.label[lo:hi].astype(np.float32), device=dev),
+            y_known=torch.as_tensor(page.label_available_ts_ms[lo:hi] > 0, device=dev),
+            label_available_ts_ms=torch.as_tensor(
+                page.label_available_ts_ms[lo:hi], device=dev),
+            n_id=n_id,
+            edge_index=edge_index,
+            edge_attr_ms=edge_attr,
+            n_ref_ms=n_ref,
+        )
+
+    # -- write, strictly after scoring -------------------------------------
+
+    def commit(self, batch: Batch) -> None:
+        """Insert this batch's edges. Called by the trainer AFTER `model.commit`."""
+        for store_name, (a_type, b_type) in STORE_EDGES.items():
+            if a_type not in batch.endpoints or b_type not in batch.endpoints:
+                continue
+            mask = batch.endpoint_present[a_type] & batch.endpoint_present[b_type]
+            if not bool(mask.any()):
+                continue
+            self.stores[store_name].insert(
+                src=batch.endpoints[a_type][mask].cpu().numpy(),
+                dst=batch.endpoints[b_type][mask].cpu().numpy(),
+                ts_ms=batch.t_ms[mask].cpu().numpy(),
+            )
+
+    def coverage(self) -> dict[str, float]:
+        return {name: s.coverage() for name, s in self.stores.items()}

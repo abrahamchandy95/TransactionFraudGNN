@@ -1,0 +1,740 @@
+/*
+ * Bounded, keyset-paged non-transaction vertex exports.
+ *
+ * Each query first selects at most page_size vertices, then materializes flat
+ * tuple rows from that bounded vertex set.  Primary IDs are the cursors; their
+ * schema declarations must use primary_id_as_attribute="true".
+ *
+ * These are feature/topology exports.  No fraud label or label-derived field
+ * is projected from any node type.  ListAccum merge order is not guaranteed;
+ * clients must sort each row list by its primary-ID field before persisting it.
+ * Every page is restricted to the same export_through_event_seq used for the
+ * transaction manifest. Keep graph writes paused while paging the complete
+ * versioned export.
+ * Requested page sizes are clamped to [1, 5000].
+ */
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_parties_page(
+    STRING after_party_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING party_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      UINT customer_since_ts_ms,
+      STRING party_type,
+      STRING home_country
+  > PartyExportRow;
+
+  ListAccum<PartyExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_party_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_party_id += after_party_id;
+
+  VertexPage = SELECT v
+      FROM Party:v
+      WHERE v.party_id > after_party_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.party_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += PartyExportRow(
+            v.party_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.customer_since_ts_ms,
+            v.party_type,
+            v.home_country
+        ),
+        @@row_count += 1,
+        @@next_party_id += v.party_id;
+
+  PRINT @@rows AS party_rows;
+  PRINT @@row_count AS rows_returned,
+        after_party_id AS after_party_id,
+        @@next_party_id AS next_after_party_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_accounts_page(
+    STRING after_account_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING account_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      UINT opened_ts_ms,
+      STRING account_type,
+      STRING base_currency,
+      STRING country_code
+  > AccountExportRow;
+
+  ListAccum<AccountExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_account_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_account_id += after_account_id;
+
+  VertexPage = SELECT v
+      FROM Account:v
+      WHERE v.account_id > after_account_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.account_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += AccountExportRow(
+            v.account_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.opened_ts_ms,
+            v.account_type,
+            v.base_currency,
+            v.country_code
+        ),
+        @@row_count += 1,
+        @@next_account_id += v.account_id;
+
+  PRINT @@rows AS account_rows;
+  PRINT @@row_count AS rows_returned,
+        after_account_id AS after_account_id,
+        @@next_account_id AS next_after_account_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_cards_page(
+    STRING after_card_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING card_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      UINT issued_ts_ms,
+      STRING card_type,
+      STRING card_network,
+      STRING card_product,
+      BOOL is_virtual
+  > CardExportRow;
+
+  ListAccum<CardExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_card_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_card_id += after_card_id;
+
+  VertexPage = SELECT v
+      FROM Card:v
+      WHERE v.card_id > after_card_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.card_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += CardExportRow(
+            v.card_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.issued_ts_ms,
+            v.card_type,
+            v.card_network,
+            v.card_product,
+            v.is_virtual
+        ),
+        @@row_count += 1,
+        @@next_card_id += v.card_id;
+
+  PRINT @@rows AS card_rows;
+  PRINT @@row_count AS rows_returned,
+        after_card_id AS after_card_id,
+        @@next_card_id AS next_after_card_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_merchants_page(
+    STRING after_merchant_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING merchant_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      UINT onboarded_ts_ms,
+      STRING merchant_category_code,
+      STRING merchant_country,
+      STRING merchant_type,
+      BOOL is_online
+  > MerchantExportRow;
+
+  ListAccum<MerchantExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_merchant_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_merchant_id += after_merchant_id;
+
+  VertexPage = SELECT v
+      FROM Merchant:v
+      WHERE v.merchant_id > after_merchant_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.merchant_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += MerchantExportRow(
+            v.merchant_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.onboarded_ts_ms,
+            v.merchant_category_code,
+            v.merchant_country,
+            v.merchant_type,
+            v.is_online
+        ),
+        @@row_count += 1,
+        @@next_merchant_id += v.merchant_id;
+
+  PRINT @@rows AS merchant_rows;
+  PRINT @@row_count AS rows_returned,
+        after_merchant_id AS after_merchant_id,
+        @@next_merchant_id AS next_after_merchant_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_merchant_locations_page(
+    STRING after_location_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING location_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING country_code,
+      STRING region_code,
+      STRING postal_code_prefix,
+      DOUBLE latitude,
+      DOUBLE longitude,
+      BOOL has_coordinates
+  > MerchantLocationExportRow;
+
+  ListAccum<MerchantLocationExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_location_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_location_id += after_location_id;
+
+  VertexPage = SELECT v
+      FROM Merchant_Location:v
+      WHERE v.location_id > after_location_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.location_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += MerchantLocationExportRow(
+            v.location_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.country_code,
+            v.region_code,
+            v.postal_code_prefix,
+            v.latitude,
+            v.longitude,
+            v.has_coordinates
+        ),
+        @@row_count += 1,
+        @@next_location_id += v.location_id;
+
+  PRINT @@rows AS merchant_location_rows;
+  PRINT @@row_count AS rows_returned,
+        after_location_id AS after_location_id,
+        @@next_location_id AS next_after_location_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_devices_page(
+    STRING after_device_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING device_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING device_type,
+      STRING os_family,
+      STRING browser_family
+  > DeviceExportRow;
+
+  ListAccum<DeviceExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_device_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_device_id += after_device_id;
+
+  VertexPage = SELECT v
+      FROM Device:v
+      WHERE v.device_id > after_device_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.device_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += DeviceExportRow(
+            v.device_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.device_type,
+            v.os_family,
+            v.browser_family
+        ),
+        @@row_count += 1,
+        @@next_device_id += v.device_id;
+
+  PRINT @@rows AS device_rows;
+  PRINT @@row_count AS rows_returned,
+        after_device_id AS after_device_id,
+        @@next_device_id AS next_after_device_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_ip_addresses_page(
+    STRING after_ip_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING ip_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING country_code,
+      INT asn,
+      STRING network_type
+  > IpAddressExportRow;
+
+  ListAccum<IpAddressExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_ip_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_ip_id += after_ip_id;
+
+  VertexPage = SELECT v
+      FROM IP_Address:v
+      WHERE v.ip_id > after_ip_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.ip_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += IpAddressExportRow(
+            v.ip_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.country_code,
+            v.asn,
+            v.network_type
+        ),
+        @@row_count += 1,
+        @@next_ip_id += v.ip_id;
+
+  PRINT @@rows AS ip_address_rows;
+  PRINT @@row_count AS rows_returned,
+        after_ip_id AS after_ip_id,
+        @@next_ip_id AS next_after_ip_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_emails_page(
+    STRING after_email_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING email_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING domain
+  > EmailExportRow;
+
+  ListAccum<EmailExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_email_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_email_id += after_email_id;
+
+  VertexPage = SELECT v
+      FROM Email:v
+      WHERE v.email_id > after_email_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.email_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += EmailExportRow(
+            v.email_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.domain
+        ),
+        @@row_count += 1,
+        @@next_email_id += v.email_id;
+
+  PRINT @@rows AS email_rows;
+  PRINT @@row_count AS rows_returned,
+        after_email_id AS after_email_id,
+        @@next_email_id AS next_after_email_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_phones_page(
+    STRING after_phone_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING phone_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING country_code,
+      STRING line_type
+  > PhoneExportRow;
+
+  ListAccum<PhoneExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_phone_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_phone_id += after_phone_id;
+
+  VertexPage = SELECT v
+      FROM Phone:v
+      WHERE v.phone_id > after_phone_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.phone_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += PhoneExportRow(
+            v.phone_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.country_code,
+            v.line_type
+        ),
+        @@row_count += 1,
+        @@next_phone_id += v.phone_id;
+
+  PRINT @@rows AS phone_rows;
+  PRINT @@row_count AS rows_returned,
+        after_phone_id AS after_phone_id,
+        @@next_phone_id AS next_after_phone_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_addresses_page(
+    STRING after_address_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING address_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING country_code,
+      STRING region_code,
+      STRING postal_code_prefix
+  > AddressExportRow;
+
+  ListAccum<AddressExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_address_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_address_id += after_address_id;
+
+  VertexPage = SELECT v
+      FROM Address:v
+      WHERE v.address_id > after_address_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.address_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += AddressExportRow(
+            v.address_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.country_code,
+            v.region_code,
+            v.postal_code_prefix
+        ),
+        @@row_count += 1,
+        @@next_address_id += v.address_id;
+
+  PRINT @@rows AS address_rows;
+  PRINT @@row_count AS rows_returned,
+        after_address_id AS after_address_id,
+        @@next_address_id AS next_after_address_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_identity_documents_page(
+    STRING after_document_id,
+    UINT export_through_event_seq,
+    INT page_size
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  TYPEDEF TUPLE<
+      STRING document_id,
+      UINT first_seen_seq,
+      UINT first_seen_ts_ms,
+      STRING document_type,
+      STRING issuing_country
+  > IdentityDocumentExportRow;
+
+  ListAccum<IdentityDocumentExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MaxAccum<STRING> @@next_document_id;
+  INT effective_page_size = page_size;
+  BOOL page_size_valid = TRUE;
+
+  IF page_size <= 0 THEN
+    effective_page_size = 1;
+    page_size_valid = FALSE;
+  END;
+  IF page_size > 5000 THEN
+    effective_page_size = 5000;
+    page_size_valid = FALSE;
+  END;
+
+  @@next_document_id += after_document_id;
+
+  VertexPage = SELECT v
+      FROM Identity_Document:v
+      WHERE v.document_id > after_document_id
+        AND v.first_seen_seq <= export_through_event_seq
+      ORDER BY v.document_id ASC
+      LIMIT effective_page_size;
+
+  PageRows = SELECT v
+      FROM VertexPage:v
+      POST-ACCUM (v)
+        @@rows += IdentityDocumentExportRow(
+            v.document_id,
+            v.first_seen_seq,
+            v.first_seen_ts_ms,
+            v.document_type,
+            v.issuing_country
+        ),
+        @@row_count += 1,
+        @@next_document_id += v.document_id;
+
+  PRINT @@rows AS identity_document_rows;
+  PRINT @@row_count AS rows_returned,
+        after_document_id AS after_document_id,
+        @@next_document_id AS next_after_document_id,
+        export_through_event_seq AS export_through_event_seq,
+        page_size AS requested_page_size,
+        effective_page_size AS effective_page_size,
+        page_size_valid AS page_size_valid,
+        5000 AS maximum_page_size;
+}

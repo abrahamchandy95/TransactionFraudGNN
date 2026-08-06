@@ -1,0 +1,49 @@
+/*
+Compile and expose the complete TransactionFraud_GNN installed-query surface.
+
+Run only after creating the query bodies in this order:
+  operations.gsql
+  dataset_management.gsql
+  exports_transactions.gsql
+  exports_nodes.gsql
+  exports_relations.gsql
+  temporal_context.gsql
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+INSTALL QUERY -force
+  tfgnn_graph_stats,
+  tfgnn_validate_graph,
+  tfgnn_profile_shared_identifiers,
+
+  tfgnn_validate_point_in_time_topology,
+  tfgnn_snapshot_manifest,
+  tfgnn_supervision_manifest,
+  tfgnn_profile_temporal_splits,
+  tfgnn_profile_temporal_fanout,
+
+  tfgnn_export_transactions_page,
+  tfgnn_export_labels_page,
+
+  tfgnn_export_parties_page,
+  tfgnn_export_accounts_page,
+  tfgnn_export_cards_page,
+  tfgnn_export_merchants_page,
+  tfgnn_export_merchant_locations_page,
+  tfgnn_export_devices_page,
+  tfgnn_export_ip_addresses_page,
+  tfgnn_export_emails_page,
+  tfgnn_export_phones_page,
+  tfgnn_export_addresses_page,
+  tfgnn_export_identity_documents_page,
+
+  tfgnn_export_event_relations_page,
+  tfgnn_export_party_relations_page,
+  tfgnn_export_account_relations_page,
+  tfgnn_export_merchant_relations_page,
+
+  tfgnn_get_temporal_context,
+  tfgnn_get_cutoff_features,
+  tfgnn_audit_temporal_context,
+  tfgnn_party_link_explanation
