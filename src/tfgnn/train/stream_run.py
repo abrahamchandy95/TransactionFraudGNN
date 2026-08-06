@@ -416,6 +416,7 @@ def _train_one_seed(
     epochs_run = 0
 
     history: list[dict] = []
+    stopped_early = False
 
     for epoch in range(
         1,
@@ -478,7 +479,26 @@ def _train_one_seed(
 
         elif best_epoch > 0 and epoch - best_epoch >= args.patience:
             print(f"  early stop: no validation improvement in {args.patience} epochs")
+            stopped_early = True
             break
+
+    # --max-epochs is a CEILING, not the stopping rule -- `--patience` is. But a
+    # run that hits the ceiling was still improving when it was cut off, and
+    # that is invisible unless it is said. artifacts/tuned ran 17 of 20 with
+    # best at 13, i.e. three epochs short of binding, so this is not
+    # hypothetical on this data.
+    if not stopped_early:
+        print(
+            f"  NOTE: stopped at the --max-epochs ceiling ({args.max_epochs}), "
+            f"not by early stopping. Best epoch was {best_epoch}"
+            + (
+                "; validation was still improving, so raise --max-epochs and "
+                "rerun before treating this as converged."
+                if best_epoch == epochs_run
+                else f", {epochs_run - best_epoch} epoch(s) before the ceiling, "
+                "so more budget would probably not have helped."
+            )
+        )
 
     if best_epoch == 0 or not checkpoint.is_file():
         raise RuntimeError(
