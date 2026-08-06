@@ -13,8 +13,6 @@ is not interpretable at 0.135% prevalence, and the baselines are cheap enough
 that there is no reason to ever print one without the other.
 """
 
-from __future__ import annotations
-
 import argparse
 from collections.abc import Iterator
 from dataclasses import asdict

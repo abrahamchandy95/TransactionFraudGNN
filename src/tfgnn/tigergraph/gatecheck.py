@@ -12,8 +12,6 @@ side silently not checking it. A convention the database already follows cannot
 drift out of step with a reader that only knows the convention.
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import Any
 

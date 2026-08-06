@@ -29,8 +29,6 @@ later is not knowable at the next transaction. `fanout_score` needs no such gate
 because it never reads a label at all.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import numpy as np

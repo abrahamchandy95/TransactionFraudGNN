@@ -5,8 +5,6 @@ pipeline targets, so a `.env` left over from an earlier schema cannot silently
 point the exporter at a graph that no longer exists.
 """
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from pydantic import (

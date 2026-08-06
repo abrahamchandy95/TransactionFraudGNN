@@ -9,8 +9,6 @@ access boundary requires three least-privilege credentials, and `SUPERVISION`
 marks exactly the queries the topology-export role must not be able to run.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final

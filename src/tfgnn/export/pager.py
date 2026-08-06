@@ -19,8 +19,6 @@ Three properties the caller gets for free:
   fewer rows than requested and still have more to give.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 import json

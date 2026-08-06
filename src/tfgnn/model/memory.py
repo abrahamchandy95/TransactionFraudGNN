@@ -58,8 +58,6 @@ batch that does not split such a group. `data.splits.batch_boundaries`
 guarantees the group is never split.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import torch

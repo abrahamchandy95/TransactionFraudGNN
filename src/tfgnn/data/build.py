@@ -25,8 +25,6 @@ someone can forget. `temporal_strategy="last"` is the only strategy offered,
 because recency dominates in fraud and taking the tail of a sorted run is free.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from pathlib import Path
 

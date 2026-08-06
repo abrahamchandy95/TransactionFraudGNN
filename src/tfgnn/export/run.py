@@ -20,8 +20,6 @@ Usage::
     python -m tfgnn.export.run --cutoff-seq 38779423 --out data/snapshot --skip-gates
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path

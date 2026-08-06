@@ -26,8 +26,6 @@ raised: a missing optional dependency is a fact about the machine, not an error
 in the run.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 import importlib
 

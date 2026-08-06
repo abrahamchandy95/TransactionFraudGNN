@@ -5,8 +5,6 @@ status vocabulary, and nothing about `TransactionFraud_GNN`. Everything that
 names a query lives in `tfgnn.tigergraph.queries`.
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from functools import partial
 import time

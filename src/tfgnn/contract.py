@@ -17,8 +17,6 @@ Three kinds of fact are encoded, and the distinction matters:
   tensor-building path calls; a refusal with no enforcing reader is decoration.
 """
 
-from __future__ import annotations
-
 from typing import Final
 
 # --------------------------------------------------------------------------

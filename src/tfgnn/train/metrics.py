@@ -32,8 +32,6 @@ multinomial counts. `verify_against_sklearn` checks the point estimate so the
 speed-up cannot quietly change the reported number.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TypedDict
 

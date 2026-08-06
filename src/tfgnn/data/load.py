@@ -19,8 +19,6 @@ being dropped — "this merchant category has never been seen before" is real
 signal for a blocking model, and silently zeroing it would throw it away.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from pathlib import Path
 

@@ -25,8 +25,6 @@ memory carries no label information at all: `contract.FORBIDDEN` is what
 protects that, and `assert_no_forbidden` is its enforcing reader.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 import time

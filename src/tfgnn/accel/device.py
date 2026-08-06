@@ -17,8 +17,6 @@ The rules below are not preferences; each carries the measurement that set it.
   of fighting it.
 """
 
-from __future__ import annotations
-
 import torch
 
 

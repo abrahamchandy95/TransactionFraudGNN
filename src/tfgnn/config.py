@@ -5,8 +5,6 @@ configuration resolve against the root; absolute paths are honored untouched, so
 pointing an output directory at scratch space on another machine works.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar
 

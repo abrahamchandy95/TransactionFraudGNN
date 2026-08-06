@@ -26,8 +26,6 @@ and pinned for the whole run, duplicating an index the memory table already
 provides, which is why `reset()` drops tensors rather than clearing dicts.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 
 import torch

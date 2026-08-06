@@ -45,8 +45,6 @@ batch's edges, in the same hook that writes memory, so an event cannot enter the
 neighborhood that scores it any more than it can enter the memory that scores it.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 

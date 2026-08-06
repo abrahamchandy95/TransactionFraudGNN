@@ -31,8 +31,6 @@ fire. The self-transform is applied once, outside, by `FusedFraudModel`.
 messages themselves.
 """
 
-from __future__ import annotations
-
 import torch
 from torch import Tensor, nn
 from torch_geometric.nn import HeteroConv, TransformerConv

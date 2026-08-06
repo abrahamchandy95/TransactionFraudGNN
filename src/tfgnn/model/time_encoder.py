@@ -31,8 +31,6 @@ The fix is to encode `[log1p(clamp(dt, 0, MAX_AGE_MS)) * seen, seen]`:
   in a calendar-split stream, so the model would learn the split.
 """
 
-from __future__ import annotations
-
 import torch
 from torch import Tensor, nn
 

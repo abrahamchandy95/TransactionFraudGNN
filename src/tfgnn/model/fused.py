@@ -22,8 +22,6 @@ bursty that a recency counter is a serious competitor, and an architecture that
 cannot be ablated cannot answer it.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 
 import torch
