@@ -15,9 +15,12 @@ client, the dataset build, the model, and the training loop.
 
 ## Read this first
 
-**[`docs/STREAMING.md`](docs/STREAMING.md)** — how the pipeline scales: batched
-API paging, bounded state, and why the neighborhood needs no per-batch sampling
-call. **[`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md)** — the live
+**[`docs/SCALING.md`](docs/SCALING.md)** — what happens at 1e8–1e9 entities:
+the sharding design, the merchant-contention options costed out, the transport
+wall, and what is beyond published work. Read it before any conversation about
+scale. **[`docs/STREAMING.md`](docs/STREAMING.md)** — how the pipeline scales
+today: batched API paging, bounded state, node identity, and why the
+neighborhood needs no per-batch sampling call. **[`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md)** — the live
 install and the measured cost of the instance.
 
 **[`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md)** — every number measured off
