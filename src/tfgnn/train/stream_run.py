@@ -58,6 +58,7 @@ from tfgnn.stream.batching import StreamBatcher
 from tfgnn.stream.source import (
     CachedStreamSource,
     RemoteStreamSource,
+    ReplayStreamSource,
     StreamSource,
     bootstrap_remote,
 )
@@ -748,11 +749,22 @@ def run(args: argparse.Namespace) -> dict:
             f"+ 1 eval each) -> ~{passes * pass_seconds / 3600:.1f} hours worst case\n"
             f"  early stopping (--patience {args.patience}) usually cuts this."
         )
+        if args.max_replay_rows >= bootstrap.rows:
+            print(
+                "  ...but --max-replay-rows covers this window, so only the "
+                "FIRST pass hits the API; the rest replay from RAM."
+            )
+
+        remote_source = None
 
         def make_source() -> StreamSource:
             # cache_dir is deliberately absent. No Parquet cache or snapshot is
             # created by remote training.
-            return RemoteStreamSource(
+            nonlocal remote_source
+            if remote_source is not None:
+                return remote_source
+
+            live = RemoteStreamSource(
                 client=client,
                 encoder=encoder,
                 index=index,
@@ -764,6 +776,14 @@ def run(args: argparse.Namespace) -> dict:
                 page_size=args.page_size,
                 cache_dir=None,
             )
+            if args.max_replay_rows < 1:
+                # Explicitly opted out: re-page every epoch, hold nothing.
+                return live
+            remote_source = ReplayStreamSource(
+                inner=live,
+                max_rows=args.max_replay_rows,
+            )
+            return remote_source
 
     print("\nWINDOWED split plan:\n" + plan.describe())
 
@@ -997,6 +1017,17 @@ def main(
         help=(
             "bounded number of training rows retained in memory "
             "for the amount quantile encoding"
+        ),
+    )
+
+    parser.add_argument(
+        "--max-replay-rows",
+        type=int,
+        default=4_000_000,
+        help=(
+            "hold this many encoded events in RAM after the first pass so "
+            "later epochs make no REST calls; nothing is written to disk. "
+            "0 disables it and re-pages the window every epoch."
         ),
     )
 

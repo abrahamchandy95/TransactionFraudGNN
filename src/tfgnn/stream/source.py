@@ -829,3 +829,93 @@ class CachedStreamSource(StreamSource):
             label_available_ts_ms=available,
             endpoints=endpoints,
         )
+
+
+@dataclass(slots=True)
+class ReplayStreamSource(StreamSource):
+    """Page once from the API, then replay the ENCODED pages from RAM.
+
+    WHY THIS EXISTS, AND WHY IT IS NOT A CACHE
+    -------------------------------------------
+    A TGN's memory at event *n* depends on event *n-1*, so an epoch is one
+    ordered pass over the stream -- and it needs several epochs. With no reuse
+    at all, every epoch re-pages the whole window over REST: measured, ~50 min
+    per pass for a 2M-event window, so 20 epochs plus the evaluation pass is
+    ~18 hours of pure transport for one seed.
+
+    This holds the pages after the first pass and yields them again. It writes
+    NOTHING to disk -- that is the entire point, and it is why this is not
+    `CachedStreamSource`, which persists Parquet. Resident cost is bounded and
+    reported, and when the window does not fit the retained copy is dropped and
+    the inner source is re-paged, loudly, rather than silently exhausting RAM.
+
+    What is retained is the ENCODED page -- float32 features and int64 ids, not
+    JSON. `transaction_id` is dropped because nothing downstream of assembly
+    reads it (the label join already happened) and a list of 2M Python strings
+    would cost more than every tensor combined.
+    """
+
+    inner: StreamSource
+    #: Refuse to retain more than this many events. 4M events of encoded
+    #: features is roughly 1 GB at the current width; past that, re-paging is
+    #: the lesser evil and the user is told which one they got.
+    max_rows: int = 4_000_000
+    _pages: list[EventPage] = field(default_factory=list, init=False)
+    _complete: bool = field(default=False, init=False)
+    _rows: int = field(default=0, init=False)
+
+    def reset(self) -> None:
+        self.inner.reset()
+
+    def _bytes(self) -> int:
+        total = 0
+        for page in self._pages:
+            total += page.raw.nbytes + page.event_seq.nbytes + page.ts_ms.nbytes
+            total += page.label.nbytes + page.label_available_ts_ms.nbytes
+            total += sum(v.nbytes for v in page.endpoints.values())
+        return total
+
+    def pages(self) -> Iterator[EventPage]:
+        if self._complete:
+            yield from self._pages
+            return
+
+        # First pass: stream from the inner source and retain as we go.
+        self._pages = []
+        self._rows = 0
+        retaining = True
+
+        for page in self.inner.pages():
+            if retaining:
+                self._rows += len(page)
+                if self._rows > self.max_rows:
+                    print(
+                        f"  replay: window exceeds --max-replay-rows "
+                        f"({self.max_rows:,}); dropping the retained copy and "
+                        "re-paging every epoch instead"
+                    )
+                    self._pages = []
+                    retaining = False
+                else:
+                    # transaction_id is assembly-local; dropping it is what
+                    # keeps this tensors-only.
+                    self._pages.append(
+                        EventPage(
+                            transaction_id=[],
+                            event_seq=page.event_seq,
+                            ts_ms=page.ts_ms,
+                            raw=page.raw,
+                            label=page.label,
+                            label_available_ts_ms=page.label_available_ts_ms,
+                            endpoints=page.endpoints,
+                        )
+                    )
+            yield page
+
+        self._complete = retaining
+        if self._complete:
+            print(
+                f"  replay: holding {self._rows:,} encoded events in RAM "
+                f"({self._bytes() / 2**20:.0f} MB); later epochs make no REST "
+                "calls and write nothing to disk"
+            )
