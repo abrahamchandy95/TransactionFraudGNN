@@ -175,8 +175,30 @@ results are real and are **not** results for the model described here.
 
 ## Running it
 
-Nothing pip-installs this project; entry points need `PYTHONPATH=src`.
-Connection settings come from `.env` at the repository root.
+Training is one command. It reads the exported Parquet snapshot only — no
+TigerGraph connection, no `.env`, no network — and picks CUDA automatically on
+a machine that has it:
+
+```bash
+make
+```
+
+That is `--source cached --snapshot data/snapshot --arm fused --seeds 0,1`,
+which is exactly the run behind the published 0.8532 ± 0.0054. The rest:
+
+```bash
+make help
+```
+
+`make smoke` is a 30,001-row wiring check on `data/pilot` that finishes in
+seconds; `make check` is an offline preflight; `make control` re-runs with
+`amount` dropped, which must collapse the score; `make results` summarises the
+metrics JSON. Anything else goes through variables rather than new targets —
+`make ARM=raw_relational SEEDS=0,1,2`, `make ARGS="--hops 2 --layers 2"`.
+
+The steps below are the ones `make` does *not* do, because they need `.env` and
+a reachable instance. Nothing pip-installs this project; entry points need
+`PYTHONPATH=src`.
 
 **`.env` currently names the deleted graph `TF_GNN` and must be changed to
 `TransactionFraud_GNN`.** `Settings` refuses to start otherwise, with that

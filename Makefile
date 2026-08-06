@@ -1,128 +1,212 @@
-# TF_GNN — transaction fraud detection over TigerGraph.
+# TF_GNN -- streaming TGN + R-GCN fraud detection over TigerGraph.
 #
 # ======================================================================
-# THREE TARGETS. THAT IS THE WHOLE INTERFACE.
+# THE ONE COMMAND
 # ======================================================================
 #
-#     make            everything, end to end
-#     make check      validate and print the plan. Writes NO data.
-#     make report     redraw the charts from artifacts already on disk.
+#     make                trains the fused model on data/snapshot and prints
+#                         test AUC-PR against the null baselines
 #
-# `make` assumes the schema exists and the data is loaded. Neither this file
-# nor run_all.sh creates the schema or loads rows -- the REST++ secret is
-# minted per graph in Savanna, so a graph that does not exist cannot be reached
-# with these credentials, and there is no loading job here. Both live in
-# tf_gnn_loader_v2.
+# That is the whole interface for training. It reads the exported Parquet
+# snapshot only -- no TigerGraph connection, no .env, no network. On a machine
+# with a GPU it picks CUDA automatically (`--device auto`).
 #
-# ======================================================================
-# WHAT `make` ACTUALLY RUNS
-# ======================================================================
-# One pipeline in two halves, and the second one is measured against the first:
+# Everything else is either a shortcut (`make smoke`) or a step you only need
+# once per machine (`make env`, `make export`).
 #
-#   GRAPH FEATURES + BOOSTING
-#     entity resolution -> communities -> centrality -> aggregates, once per
-#     forward-chaining snapshot; export the fact table; assemble the matrix;
-#     then three XGBoost arms (raw, + aggregates, + graph).
-#
-#   GNN EMBEDDINGS + BOOSTING
-#     materialise the link-prediction target, export the graph, train the
-#     R-GCN, then a FOURTH XGBoost arm on its embeddings.
-#
-# So both halves end in XGBoost. That is the point: the R-GCN's value is a
-# PAIRED BOOTSTRAP of the fourth arm against the third, not a number the GNN
-# reports about itself.
-#
-# Installing every query is step 4 of the run and is unconditional on purpose:
-# TigerGraph silently ignores unknown query parameters, so a query whose
-# signature changed would otherwise keep serving its old compiled body and
-# quietly return the old answer. There is no separate install command.
+#     make help           list every target with its one-line purpose
+#     make check          offline preflight: interpreter, deps, snapshot
+#     make smoke          30k-row run on data/pilot, ~1 min, proves the wiring
+#     make train          the real run (this is the default target)
+#     make control        the leak control: same run with `amount` removed
+#     make results        print the metrics JSON a run just wrote
 #
 # ======================================================================
-# NARROWER RUNS: ARGS=, NOT MORE TARGETS
+# CHANGING THE RUN: VARIABLES, NOT MORE TARGETS
 # ======================================================================
-#     make ARGS=--no-gnn        stop after the XGBoost arms
-#     make ARGS=--gnn-only      reuse the feature build, skip to the R-GCN
-#     make ARGS=--lift-only     four arms + charts, read from disk only
-#     make ARGS=--from-export   reuse the feature build AND the fact export
-#     make ARGS=--pair-graph    small-graph export smoke; CANNOT train
 #
-# --pair-graph excludes Card_Merchant_Transaction, and the training seeds ARE
-# that relation's edges, so it proves the export path and stops there.
+#     make ARM=raw_relational        one ablation arm
+#     make SEEDS=0,1,2               three seeds instead of two
+#     make DEVICE=cuda               force CUDA (auto already finds it)
+#     make SNAPSHOT=data/pilot       a different export
+#     make OUT=artifacts/mine        write somewhere else
+#     make EPOCHS=50 PATIENCE=5      a longer budget
+#     make ARGS="--hops 2 --layers 2 --fanout2 8"   anything else
 #
-# ======================================================================
-# TWO MACHINES: features where there is no GPU, the R-GCN where there is
-# ======================================================================
-# The Stage 2 graph is GPU-resident -- the sampler walks CSRs already in device
-# memory -- while the feature build needs only TigerGraph, pandas and XGBoost.
-# Splitting them is the intended topology, not a workaround. Three steps,
-# because the lift needs the matrix AND the embeddings in one place:
+# ARGS is appended last, so it overrides any flag this file sets. Every flag
+# lives in src/tfgnn/train/stream_run.py -- `make train ARGS=--help` lists them.
 #
-#   1. CPU box   make ARGS=--no-gnn
-#   2.           copy data/stage1/export/dimensions/  -> GPU box   (small)
-#      GPU box   make ARGS=--gnn-only
-#   3.           copy artifacts/stage2/embeddings/    -> CPU box   (~4 MB)
-#      CPU box   make ARGS=--lift-only
-#
-# Move the megabytes, not the gigabytes: embeddings are ~15k x 64 float32; the
-# matrix is 22M rows. Both machines talk to the SAME TigerGraph, so the GPU box
-# needs .env and network reach.
-#
-# The sampler backend is `torch`, NOT cuGraph. It is GPU-resident too and its
-# temporal guarantee is STRONGER -- per-seed exact rather than per-fold.
-# `--backend cugraph` is refused with an explanation; see
-# src/tfgnn/stage2/cugraph_backend.py for the three things left to finish.
+# The published result -- test AUC-PR 0.8532 +/- 0.0054 over 2 seeds, and the
+# `amount`-removed control at 0.3686 that shows the score is a real signature
+# and not a leak -- is exactly `make` and `make control` at these defaults.
 #
 # ======================================================================
-# RERUNNING ONE STEP
+# ON A FRESH MACHINE (the NVIDIA box)
 # ======================================================================
-# These were once a dozen Make targets in a separate include. They are one-line
-# module invocations, so they did not earn targets -- and the include's
-# whole-pipeline target was a WEAKER duplicate of `make`, with a non-blocking
-# preflight and an install set that omitted the graph exporters.
+# data/ and artifacts/ are gitignored, so a clone has code but no snapshot:
 #
-# PYTHONPATH=src IS REQUIRED AND WAS MISSING HERE UNTIL 2026-08-02. Nothing
-# pip-installs this project -- run_all.sh:52 exports PYTHONPATH and that is the
-# only reason the pipeline can import `tfgnn` at all. Every line below used to
-# omit it, so all eight failed with ModuleNotFoundError when run as documented.
+#     make env                       venv + requirements  (see docs/CUDA.md
+#                                    for the CUDA torch/PyG pins first)
+#     make install-queries           CREATE + INSTALL the GSQL set   (needs .env)
+#     make export                    page the snapshot out to Parquet (needs .env)
+#     make                           train
 #
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.preflight
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.pipeline
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.pipeline --list
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.export
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.temporal
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.assemble
-#     PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.target_edges
-#     PYTHONPATH=src .venv/bin/python -m baseline.train_xgboost --variant all
-#
-# Installing queries has a wrapper that already sets it, so prefer:
-#
-#     bash scripts/install_all_gsql.sh          CREATE + INSTALL, core set
-#     bash scripts/install_all_gsql.sh --list   show what would run
-#
-# The feature build is resumable: `pipeline --from-index N` picks up where a
-# failed run stopped, which matters because it is the expensive step.
+# `make export` is the only long, stateful step: it walks the stream in pages
+# and reconciles a pre/post manifest, so writes to the graph must be paused for
+# its duration. Its window is pinned by the *_SEQ variables below; those are the
+# exact values behind the published 2M-event snapshot.
 
-PYTHON ?= .venv/bin/python
-ARGS ?=
+PYTHON   ?= .venv/bin/python
+SNAPSHOT ?= data/snapshot
+ARM      ?= fused
+SEEDS    ?= 0,1
+DEVICE   ?= auto
+EPOCHS   ?= 20
+PATIENCE ?= 4
+OUT      ?= artifacts/train
+ARGS     ?=
 
-.DEFAULT_GOAL := all
-.PHONY: all check report
+# The export window behind the published snapshot (docs/INSTALL_AND_EXPORT.md).
+CUTOFF_SEQ         ?= 38779423
+START_AFTER_SEQ    ?= 36779423
+STOP_AFTER_SEQ     ?= 38779423
+LABELS_AS_OF_SEQ   ?= 43798919
+LABELS_AS_OF_TS_MS ?= 1735689593000
+PAGE_SIZE          ?= 10000
 
-# Everything. The only command needed once the loader has finished.
-all:
-	bash scripts/run_all.sh $(ARGS)
+# Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
+RUN := PYTHONPATH=src $(PYTHON) -m
 
-# Offline checks, then a CONNECTED plan: it resolves the real cutoffs off
-# derive_build_plan and prints the whole call list, so the fold expansion and
-# any fold_source disagreement surface here rather than 40 minutes into a
-# build. It INSTALLS query definitions -- which is not data -- because the plan
-# is resolved by calling a query, and an uninstalled query has no endpoint.
+TRAIN_FLAGS = --source cached --snapshot $(SNAPSHOT) --arm $(ARM) --seeds $(SEEDS) \
+              --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
+              --out $(OUT)
+
+.DEFAULT_GOAL := train
+.PHONY: train smoke control check results env install-queries probe export help
+
+# ----------------------------------------------------------------------
+# TRAINING
+# ----------------------------------------------------------------------
+
+# The default. Writes $(OUT)/metrics_$(ARM)_h1l1.json and one checkpoint per
+# seed. The printed line to read is the test AUC-PR and its delta against the
+# strongest non-degenerate null -- an AUC-PR alone is not interpretable at
+# 0.135% prevalence.
+train:
+	@test -d "$(SNAPSHOT)" || { \
+	  echo "no snapshot at $(SNAPSHOT)/"; \
+	  echo "run 'make export' (needs .env and a reachable instance),"; \
+	  echo "or point at another one: make SNAPSHOT=data/pilot"; exit 1; }
+	$(RUN) tfgnn.train.stream_run $(TRAIN_FLAGS) $(ARGS)
+
+# 30,001 rows, one seed, two epochs. Proves the encoder, the sampler, the
+# memory pass and the metrics all run end to end before committing an hour to
+# the real snapshot. The number it prints is not a result.
+smoke:
+	$(MAKE) train SNAPSHOT=data/pilot SEEDS=0 EPOCHS=2 PATIENCE=2 \
+	  OUT=artifacts/smoke ARGS="$(ARGS)"
+
+# The validity control, and the reason the headline number is believable: drop
+# the `amount` column and the score must COLLAPSE. It does -- 0.8532 -> 0.3686.
+# A control that stays high means something else is carrying the signal and it
+# has to be found before the headline means anything.
+control:
+	$(MAKE) train SEEDS=0 OUT=artifacts/control-amount \
+	  ARGS="--drop-columns amount $(ARGS)"
+
+# ----------------------------------------------------------------------
+# INSPECTION
+# ----------------------------------------------------------------------
+
+# Offline preflight. Never touches the network; safe before a long run.
 check:
-	bash scripts/run_all.sh --dry-run $(ARGS)
+	@test -x "$(PYTHON)" || { echo "no interpreter at $(PYTHON) -- run 'make env'"; exit 1; }
+	@$(PYTHON) -c "import sys; print('python     ', sys.version.split()[0])"
+	@$(PYTHON) -c "import torch; print('torch      ', torch.__version__, '| cuda', torch.cuda.is_available())" \
+	  || { echo "torch missing -- run 'make env'"; exit 1; }
+	@$(PYTHON) -c "import torch_geometric as g; print('pyg        ', g.__version__)"
+	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.accel.device import describe_device, pick_device; print('device     ', describe_device(pick_device('$(DEVICE)')))"
+	@test -d "$(SNAPSHOT)" \
+	  && $(PYTHON) -c "import glob,pyarrow.parquet as pq; f=sorted(glob.glob('$(SNAPSHOT)/transactions/*.parquet')); print('snapshot    $(SNAPSHOT):', sum(pq.ParquetFile(x).metadata.num_rows for x in f), 'rows in', len(f), 'file(s)')" \
+	  || echo "snapshot    $(SNAPSHOT): MISSING -- run 'make export'"
 
-# Test AUC-PR per arm with bootstrap intervals, every lift on an axis centred
-# on zero, F1 at the operating threshold, and the R-GCN loss curve. Reads
-# artifacts only, never TigerGraph, so it is safe to re-run any time. Writes
-# artifacts/report.png via matplotlib on the Agg backend, so it works headless.
-report:
-	$(PYTHON) -m tfgnn.report
+# Summarise whatever metrics JSON the last run left in $(OUT).
+results:
+	@PYTHONPATH=src $(PYTHON) -c "$$RESULTS_PY" "$(OUT)"
+
+define RESULTS_PY
+import glob, json, sys
+paths = sorted(glob.glob(sys.argv[1] + "/metrics_*.json"))
+if not paths:
+    raise SystemExit("no metrics_*.json under " + sys.argv[1] + " -- nothing has run yet")
+for p in paths:
+    d = json.load(open(p))
+    mean, sd = d.get("test_aucpr_mean"), d.get("test_aucpr_sd")
+    spread = " +/- %.4f" % sd if sd else "   (single seed, no variance estimate)"
+    print("\n%s\n  arm %s   seeds %s" % (p, d.get("arm"), d.get("seeds")))
+    print("  TEST AUC-PR %.4f%s" % (mean, spread))
+    for r in d.get("runs", []):
+        t, cfg = r.get("test", {}), r.get("config", {})
+        rec = t.get("recall_at_fpr", {}).get("0.1%")
+        print("    seed %s  aucpr %.4f  rec@0.1%%FPR %s  best epoch %s of %s"
+              % (r.get("seed"), t.get("aucpr", float("nan")),
+                 "%.3f" % rec if isinstance(rec, float) else "?",
+                 cfg.get("best_epoch"), cfg.get("epochs_run")))
+        degenerate = set(r.get("degenerate_baselines", []))
+        for name, b in sorted(r.get("baselines", {}).items()):
+            if isinstance(b, dict) and isinstance(b.get("aucpr"), float):
+                mark = "  (degenerate, not a competitor)" if name in degenerate else ""
+                print("      null  %-20s %.4f%s" % (name, b["aucpr"], mark))
+        delta = r.get("delta_vs_best_nondegenerate_null") or {}
+        if "lower" in delta:
+            print("      paired delta vs %s: [%.4f, %.4f] at %s"
+                  % (delta.get("baseline"), delta["lower"], delta["upper"],
+                     delta.get("level")))
+        if "WARNING" in delta:
+            print("      WARNING: " + delta["WARNING"])
+endef
+export RESULTS_PY
+
+# ----------------------------------------------------------------------
+# ONE-TIME SETUP (needs the network; export and install also need .env)
+# ----------------------------------------------------------------------
+
+# CPU/macOS wheels. On the CUDA box install torch, PyG and pyg_lib from the
+# pinned index FIRST (docs/CUDA.md §1), then run this -- pip will keep them.
+env:
+	python3 -m venv .venv
+	$(PYTHON) -m pip install --upgrade pip
+	$(PYTHON) -m pip install -r requirements.txt
+
+install-queries:
+	bash scripts/install_all_gsql.sh
+
+probe:
+	$(RUN) tfgnn.tigergraph.probe
+
+# Pages the snapshot out to Parquet under $(SNAPSHOT). Pause writes to the graph
+# for the duration -- the pre/post manifest reconciliation is the only evidence
+# the graph did not move underneath the page walk.
+export:
+	$(RUN) tfgnn.export.run \
+	  --cutoff-seq $(CUTOFF_SEQ) \
+	  --start-after-seq $(START_AFTER_SEQ) \
+	  --stop-after-seq $(STOP_AFTER_SEQ) \
+	  --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
+	  --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) \
+	  --page-size $(PAGE_SIZE) \
+	  --out $(SNAPSHOT) $(ARGS)
+
+help:
+	@echo "make            train the fused model on $(SNAPSHOT)   (default)"
+	@echo "make smoke      30k-row wiring check on data/pilot, ~1 min"
+	@echo "make control    same run with 'amount' dropped -- must collapse"
+	@echo "make check      offline preflight: interpreter, deps, snapshot"
+	@echo "make results    summarise the metrics JSON in $(OUT)"
+	@echo "make env        create .venv and install requirements"
+	@echo "make export     page a snapshot out of TigerGraph (needs .env)"
+	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"
+	@echo "make probe      re-measure the live corpus (needs .env)"
+	@echo
+	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE SNAPSHOT OUT ARGS"
+	@echo "e.g. make ARM=raw_relational SEEDS=0,1,2 DEVICE=cuda"
