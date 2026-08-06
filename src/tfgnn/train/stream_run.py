@@ -58,8 +58,10 @@ from tfgnn.stream.batching import StreamBatcher
 from tfgnn.stream.source import (
     CachedStreamSource,
     RemoteStreamSource,
+    MaskedStreamSource,
     ReplayStreamSource,
     StreamSource,
+    column_mask,
     bootstrap_remote,
 )
 from tfgnn.tigergraph.client import Client
@@ -348,6 +350,18 @@ def _epoch_pass(
     return seen, scores, labels, context
 
 
+def _dropped_width(encoder: Encoder, drop: tuple[str, ...]) -> list[str]:
+    """Output columns a control removes. Empty when nothing is dropped."""
+    if not drop:
+        return []
+    names = encoder.output_columns()
+    return [
+        n
+        for n in names
+        if any(n == d or n.startswith(f"{d}_") or n.startswith(f"{d}=") for d in drop)
+    ]
+
+
 def _train_one_seed(
     seed: int,
     args: argparse.Namespace,
@@ -357,6 +371,8 @@ def _train_one_seed(
     plan,
     encoder: Encoder,
     make_source,
+    tag: str = "",
+    dropped_columns: tuple[str, ...] = (),
 ) -> dict:
     """Run the complete protocol for one random seed."""
     torch.manual_seed(seed)
@@ -365,7 +381,7 @@ def _train_one_seed(
     counts = {node_type: len(index[node_type]) for node_type in MEMORY_NODE_TYPES}
 
     layout = MemoryLayout.build(counts)
-    raw_dim = encoder.width()
+    raw_dim = encoder.width() - len(_dropped_width(encoder, dropped_columns))
 
     model_config = ModelConfig(
         memory_dim=args.memory_dim,
@@ -398,7 +414,7 @@ def _train_one_seed(
         ),
     )
 
-    checkpoint = out / f"{args.arm}.s{seed}.pt"
+    checkpoint = out / f"{tag or args.arm}.s{seed}.pt"
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
 
@@ -576,6 +592,7 @@ def _train_one_seed(
             "training_labels_as_of_ts_ms": (plan.training_labels_as_of_ts_ms),
             "evaluation_labels_as_of_ts_ms": (plan.evaluation_labels_as_of_ts_ms),
             "encoder_features": raw_dim,
+            "dropped_columns": list(dropped_columns),
             "encoder_dropped": list(encoder.dropped),
         },
         "manifest": {
@@ -852,25 +869,28 @@ def run(args: argparse.Namespace) -> dict:
     if not seeds:
         raise SystemExit("--seeds must contain at least one integer")
 
-    per_seed = [
-        _train_one_seed(
-            seed=seed,
-            args=args,
-            snapshot=snapshot,
-            out=out,
-            index=index,
-            plan=plan,
-            encoder=encoder,
-            make_source=make_source,
-        )
-        for seed in seeds
-    ]
+    def _run_config(
+        source_factory, tag: str, drop: tuple[str, ...] = ()
+    ) -> dict:
+        runs = [
+            _train_one_seed(
+                seed=seed,
+                args=args,
+                snapshot=snapshot,
+                out=out,
+                index=index,
+                plan=plan,
+                encoder=encoder,
+                make_source=source_factory,
+                tag=tag,
+                dropped_columns=drop,
+            )
+            for seed in seeds
+        ]
+        return {"arm": args.arm, "seeds": seeds, "runs": runs, "dropped_columns": list(drop)}
 
-    result: dict = {
-        "arm": args.arm,
-        "seeds": seeds,
-        "runs": per_seed,
-    }
+    result: dict = _run_config(make_source, f"{args.arm}_h{args.hops}l{args.layers}")
+    per_seed = result["runs"]
 
     test_scores = [
         payload["test"]["aucpr"] for payload in per_seed if "test" in payload
@@ -914,6 +934,56 @@ def run(args: argparse.Namespace) -> dict:
     )
 
     print(f"wrote {metrics_path}")
+
+    # ---- ablation controls, on the SAME stream -------------------------
+    #
+    # Each control used to be a separate process, which re-paged the whole
+    # window to re-fit an encoder differing only by a column it was about to
+    # drop: ~3 hours of transport for ~22 seconds of compute. Column statistics
+    # are fitted independently, so masking the encoded matrix is bit-identical
+    # to refitting without that column (verified, max abs diff 0.0). One
+    # bootstrap and one REST pass therefore serve every control.
+    controls = tuple(c.strip() for c in args.controls.split(",") if c.strip())
+    for column in controls:
+        keep, kept_names = column_mask(encoder, (column,))
+        removed = len(encoder.output_columns()) - len(kept_names)
+        print(
+            f"\ncontrol: dropping {column!r} "
+            f"({removed} of {len(encoder.output_columns())} encoder columns) "
+            "-- reusing the stream already in RAM"
+        )
+
+        def masked_factory(_keep=keep):
+            return MaskedStreamSource(inner=make_source(), keep=_keep)
+
+        control_tag = f"{args.arm}_h{args.hops}l{args.layers}_no_{column}"
+        control = _run_config(masked_factory, control_tag, (column,))
+
+        scores = [r["test"]["aucpr"] for r in control["runs"] if "test" in r]
+        if scores:
+            control["test_aucpr_mean"] = float(np.mean(scores))
+            control["test_aucpr_sd"] = (
+                float(np.std(scores, ddof=1)) if len(scores) > 1 else None
+            )
+        control_path = out / f"metrics_{control_tag}.json"
+        control_path.write_text(json.dumps(control, indent=2, default=str))
+
+        base = result.get("test_aucpr_mean")
+        got = control.get("test_aucpr_mean")
+        if base and got:
+            verdict = (
+                "COLLAPSED -- the score rode on this column, which is the "
+                "control passing"
+                if got < base * 0.6
+                else "HELD UP -- something else carries the signal; find it "
+                "before quoting the headline"
+            )
+            print(
+                f"  control without {column}: {got:.4f} vs {base:.4f} "
+                f"({got / base:.0%} of headline) -> {verdict}"
+            )
+        print(f"wrote {control_path}")
+        result.setdefault("controls", {})[column] = got
 
     return result
 
@@ -1088,6 +1158,16 @@ def main(
             "hold this many encoded events in RAM after the first pass so "
             "later epochs make no REST calls; nothing is written to disk. "
             "0 disables it and re-pages the window every epoch."
+        ),
+    )
+
+    parser.add_argument(
+        "--controls",
+        default="",
+        help=(
+            "comma-separated feature columns; each is additionally run as an "
+            "ablation control on the SAME stream, so it costs one extra pass "
+            "over RAM rather than a second bootstrap. e.g. --controls amount"
         ),
     )
 

@@ -18,7 +18,7 @@
 #     make check          interpreter, deps, credentials, live connection
 #     make smoke          30k-row live-stream run that proves the wiring
 #     make train          the real run (this is the default target)
-#     make control        the leak control: same run with `amount` removed
+#     make control        a different ablation control (CONTROLS=...)
 #     make results        print the metrics JSON a run just wrote
 #
 # ======================================================================
@@ -60,6 +60,9 @@ DEVICE   ?= auto
 EPOCHS   ?= 20
 PATIENCE ?= 4
 OUT      ?= artifacts/train
+# Ablation controls, run on the SAME stream -- they cost one extra pass over
+# RAM, not another bootstrap, so the headline never ships without its control.
+CONTROLS ?= amount
 ARGS     ?=
 
 # The export window behind the published snapshot (docs/INSTALL_AND_EXPORT.md).
@@ -78,7 +81,8 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --page-size $(PAGE_SIZE) --cutoff-seq $(CUTOFF_SEQ) \
               --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
-              --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT)
+              --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
+              --controls $(CONTROLS)
 
 .DEFAULT_GOAL := train
 .PHONY: train smoke control check results report ping env install-queries probe export help
@@ -100,15 +104,15 @@ smoke:
 	$(MAKE) train START_AFTER_SEQ=38749422 STOP_AFTER_SEQ=38779423 \
 	  SEEDS=0 EPOCHS=2 PATIENCE=2 OUT=artifacts/smoke ARGS="$(ARGS)"
 
-# The validity control, and the reason the headline number is believable: drop
-# the `amount` column and the score must COLLAPSE. It does -- 0.8532 -> 0.3686
-# on the unaudited fused arm. See docs/RESULTS.md before quoting either
-# number: 0.4279 is the audited result and the one to cite.
-# A control that stays high means something else is carrying the signal and it
-# has to be found before the headline means anything.
+# The validity control is now part of `make` -- CONTROLS defaults to `amount`,
+# and it runs on the stream already in RAM. This target only exists for running
+# a DIFFERENT control, e.g. `make control CONTROLS=entry_mode`.
+#
+# Why it matters: drop the column and the score must COLLAPSE. If it holds up,
+# something else is carrying the signal and has to be found before the headline
+# means anything. See docs/RESULTS.md before quoting any number.
 control:
-	$(MAKE) train SEEDS=0 OUT=artifacts/control-amount \
-	  ARGS="--drop-columns amount $(ARGS)"
+	$(MAKE) train CONTROLS=$(CONTROLS)
 
 # ----------------------------------------------------------------------
 # INSPECTION

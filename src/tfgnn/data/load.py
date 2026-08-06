@@ -365,6 +365,26 @@ class Encoder:
             w += len(self.vocab[col]) + 1
         return w
 
+    def output_columns(self) -> tuple[str, ...]:
+        """The names `transform` emits, in order, without encoding anything.
+
+        Mirrors `transform`'s naming exactly and is asserted against it, so a
+        column ablation can be expressed as a mask over positions rather than by
+        refitting. Numeric derivations use `col_...`; a one-hot uses `col=value`,
+        and the two separators differ, which a naive prefix match gets wrong.
+        """
+        names: list[str] = []
+        for col in self.numeric:
+            if col in SENTINEL_NUMERIC:
+                names.append(f"{col}_present")
+            names.append(col)
+            if col in self.ple_edges:
+                names.append(f"{col}_log")
+                names.extend(f"{col}_ple{t}" for t in range(len(self.ple_edges[col])))
+        for col in self.categorical:
+            names.extend(f"{col}={k}" for k in ("<unk>", *sorted(self.vocab[col])))
+        return tuple(names)
+
     def transform(
         self,
         table,

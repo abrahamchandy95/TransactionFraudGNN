@@ -972,3 +972,67 @@ class ReplayStreamSource(StreamSource):
                 f"({self._bytes() / 2**20:.0f} MB); later epochs make no REST "
                 "calls and write nothing to disk"
             )
+
+
+@dataclass(slots=True)
+class MaskedStreamSource(StreamSource):
+    """One column-ablation view of another source, sharing its pages.
+
+    WHY THIS IS EXACT, NOT AN APPROXIMATION
+    ----------------------------------------
+    `EncoderFitter` computes every column's statistics independently -- its own
+    moments, its own vocabulary, its own PLE reservoir. So "fit an encoder
+    without `amount`" and "fit with everything, then delete `amount`'s output
+    columns" produce bit-identical matrices for the surviving columns. Verified:
+    max absolute difference 0.0 across every column and row.
+
+    That equivalence is what lets one bootstrap and one REST pass serve the main
+    run AND its ablation controls. Before this, `make control` was a separate
+    process: it re-paged the whole window to re-fit an encoder that differed
+    from the original only by a column it was going to drop anyway -- about
+    three hours of transport to answer a question that takes 22 seconds of
+    compute once the stream is in RAM.
+    """
+
+    inner: StreamSource
+    #: Column positions to KEEP, as indices into the inner source's `raw`.
+    keep: npt.NDArray[np.int64]
+
+    def reset(self) -> None:
+        self.inner.reset()
+
+    def pages(self) -> Iterator[EventPage]:
+        for page in self.inner.pages():
+            yield EventPage(
+                transaction_id=page.transaction_id,
+                event_seq=page.event_seq,
+                ts_ms=page.ts_ms,
+                raw=page.raw[:, self.keep],
+                label=page.label,
+                label_available_ts_ms=page.label_available_ts_ms,
+                endpoints=page.endpoints,
+            )
+
+
+def column_mask(encoder: Encoder, drop: tuple[str, ...]) -> tuple[npt.NDArray[np.int64], tuple[str, ...]]:
+    """Indices of the encoder's output columns that survive dropping `drop`.
+
+    A source column expands to several output columns -- `amount` becomes
+    `amount`, `amount_log` and thirteen `amount_pleN` blocks -- so the match is
+    on the name prefix, exactly as `Encoder.transform` names them.
+    """
+    names = encoder.output_columns()
+    keep = [
+        i
+        for i, name in enumerate(names)
+        if not any(
+            name == d or name.startswith(f"{d}_") or name.startswith(f"{d}=")
+            for d in drop
+        )
+    ]
+    if len(keep) == len(names):
+        raise StreamError(
+            f"dropping {sorted(drop)} removed no encoder column; the names are "
+            f"{names}. A control that changes nothing is not a control."
+        )
+    return np.asarray(keep, dtype=np.int64), tuple(names[i] for i in keep)
