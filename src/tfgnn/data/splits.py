@@ -32,8 +32,6 @@ same millisecond, so there is no causal ordering between them to justify it.
 `batch_boundaries` extends each batch to the end of its group.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Final
 
@@ -78,6 +76,22 @@ class SplitPlan:
     training_labels_as_of_ts_ms: int
     #: Labels usable when scoring val/test. Later, and never used for training.
     evaluation_labels_as_of_ts_ms: int
+    #: True when the EXPORT already applied both as-of clocks server-side, so
+    #: `training_labels_as_of_ts_ms` is not a usable filter and must not be
+    #: applied a second time.
+    #:
+    #: This is the difference between the two plan shapes, and getting it wrong
+    #: silently destroys training. `default_plan` spans three years, so a label
+    #: maturing 120 days after its event is genuinely available before the fit
+    #: cutoff and the comparison selects rows. A WINDOWED plan spans ~52 days
+    #: and every cut lies inside it, while `label_available_ts_ms` is always
+    #: `event_ts_ms + 30..120 days` -- i.e. always past the end of the window.
+    #: Comparing the two selects NOTHING: measured, 0 of 4,464 training rows,
+    #: every gradient exactly 0.0, and `_bce`'s empty-mask guard turns that into
+    #: a silent no-op rather than an error. For a windowed export the maturity
+    #: filter is `tfgnn_export_labels_page` itself, which emits a row only when
+    #: both clocks have passed; `label_available_ts_ms == 0` marks the rest.
+    labels_pre_filtered: bool = False
 
     def windows(self) -> tuple[Window, ...]:
         return (self.warmup, self.train, self.validation, self.test)
@@ -235,6 +249,10 @@ def windowed_plan_from_cuts(
         test=Window("test", normalized[3], normalized[4]),
         training_labels_as_of_ts_ms=normalized[2],
         evaluation_labels_as_of_ts_ms=normalized[4] + MATURITY_MS,
+        # The labels QUERY already applied both as-of clocks server-side, so
+        # the in-window fit cutoff above must not be applied a second time.
+        # See SplitPlan.labels_pre_filtered.
+        labels_pre_filtered=True,
     )
     plan.validate()
     return plan

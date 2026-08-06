@@ -188,7 +188,7 @@ empty, rather than missing.
 Stream straight from the instance, caching as it goes:
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m tfgnn.train.stream_run --source remote --cutoff-seq 38779423 --start-after-seq 36779423 --stop-after-seq 38779423 --labels-as-of-seq 43798919 --labels-as-of-ts-ms 1735689593000 --cache data/cache --epochs 3
+PYTHONPATH=src .venv/bin/python -m tfgnn.train.stream_run --source remote --cutoff-seq 38779423 --start-after-seq 36779423 --stop-after-seq 38779423 --labels-as-of-seq 43798919 --labels-as-of-ts-ms 1735689593000 --epochs 3
 ```
 
 Replay a cache (epochs 2..N, and for iterating offline):

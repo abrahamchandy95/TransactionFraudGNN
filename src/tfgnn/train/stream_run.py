@@ -29,8 +29,6 @@ Runtime is still linear in the number of events. Without a persistent cache,
 each epoch and each seed must stream the selected window again from TigerGraph.
 """
 
-from __future__ import annotations
-
 import argparse
 from dataclasses import asdict
 import json
@@ -158,6 +156,7 @@ def _step(
     eval_only: bool,
     collect: bool,
     training_labels_as_of_ts_ms: int,
+    labels_pre_filtered: bool,
 ):
     """Process one batch while preserving read-before-write ordering."""
     training = split in {"warmup", "train"} and not eval_only
@@ -173,12 +172,17 @@ def _step(
         logits = model(batch)
 
         # A label returned under the later evaluation clock must not enter
-        # training merely because the label exists by evaluation time.
-        training_label_known = (
-            batch.y_known
-            & (batch.label_available_ts_ms > 0)
-            & (batch.label_available_ts_ms <= training_labels_as_of_ts_ms)
-        )
+        # training merely because the label exists by evaluation time -- BUT
+        # only when the fit clock is a real instant outside the window. On a
+        # windowed export it is an in-window row quantile and every
+        # `label_available_ts_ms` is 30-120 days past the window's end, so the
+        # comparison admits nothing and training becomes a silent no-op. See
+        # SplitPlan.labels_pre_filtered for the measurement.
+        training_label_known = batch.y_known & (batch.label_available_ts_ms > 0)
+        if not labels_pre_filtered:
+            training_label_known &= (
+                batch.label_available_ts_ms <= training_labels_as_of_ts_ms
+            )
 
         if split == "warmup" or eval_only:
             loss = logits.sum() * 0.0
@@ -207,13 +211,15 @@ def _step(
     batcher.commit(batch)
     model.detach_memory()
 
+    supervised = int(training_label_known.sum()) if training and split != "warmup" else 0
+
     if not collect:
-        return None
+        return None, supervised
 
     return (
         torch.sigmoid(logits.detach()).cpu().numpy(),
         batch.y.detach().cpu().numpy(),
-    )
+    ), supervised
 
 
 def _epoch_pass(
@@ -241,6 +247,8 @@ def _epoch_pass(
 
     seen = {name: 0 for name in split_names}
 
+    supervised_rows = 0
+
     scores: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
 
     labels: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
@@ -266,7 +274,7 @@ def _epoch_pass(
                 plan,
             )
 
-            output = _step(
+            output, supervised = _step(
                 trainer=trainer,
                 model=model,
                 batcher=batcher,
@@ -275,7 +283,10 @@ def _epoch_pass(
                 eval_only=eval_only,
                 collect=split in collect_splits,
                 training_labels_as_of_ts_ms=(plan.training_labels_as_of_ts_ms),
+                labels_pre_filtered=plan.labels_pre_filtered,
             )
+
+            supervised_rows += supervised
 
             seen[split] += batch.size()
 
@@ -298,6 +309,17 @@ def _epoch_pass(
                         dtype=bool,
                     )
                 )
+
+    if not eval_only and seen["train"] and supervised_rows == 0:
+        raise RuntimeError(
+            f"the training window held {seen['train']:,} rows and NONE carried a "
+            "usable label, so every gradient was exactly zero and the pass "
+            "trained nothing. _bce returns a zero-gradient constant on an empty "
+            "mask, so this fails silently rather than raising -- which is why it "
+            "is checked here. Usual cause: a label as-of clock that no row can "
+            "satisfy (see SplitPlan.labels_pre_filtered), or a labels page that "
+            "returned nothing for this window."
+        )
 
     return seen, scores, labels, context
 
@@ -689,6 +711,7 @@ def run(args: argparse.Namespace) -> dict:
 
         client = Client()
 
+        bootstrap_started = time.monotonic()
         bootstrap = bootstrap_remote(
             client,
             cutoff_seq=args.cutoff_seq,
@@ -698,10 +721,33 @@ def run(args: argparse.Namespace) -> dict:
             drop_columns=dropped_columns,
             quantile_sample_size=(args.quantile_sample_size),
         )
+        bootstrap_seconds = time.monotonic() - bootstrap_started
 
         index = bootstrap.index
         plan = bootstrap.plan
         encoder = bootstrap.encoder
+
+        # WITHOUT A CACHE, EVERY EPOCH RE-PAGES THE WHOLE WINDOW.
+        #
+        # That is the price of writing nothing locally, and it is large enough
+        # that it must be stated before the first epoch rather than discovered
+        # eight hours in. The bootstrap pass just measured the real rate on this
+        # instance, so the estimate below is measured rather than assumed.
+        seed_count = len([v for v in args.seeds.split(",") if v.strip()])
+        pages_per_pass = -(-bootstrap.rows // args.page_size)
+        passes = seed_count * (args.max_epochs + 1)
+        # The bootstrap walks 2 queries per page; a training pass walks 3.
+        pass_seconds = bootstrap_seconds * 1.5
+        print(
+            f"\nremote budget (no cache -- every pass re-reads the window):\n"
+            f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
+            f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages\n"
+            f"  per training pass ~{pass_seconds / 60:.1f} min, "
+            f"{pages_per_pass * 3:,} REST calls\n"
+            f"  {passes} passes ({seed_count} seed(s) x {args.max_epochs} epochs "
+            f"+ 1 eval each) -> ~{passes * pass_seconds / 3600:.1f} hours worst case\n"
+            f"  early stopping (--patience {args.patience}) usually cuts this."
+        )
 
         def make_source() -> StreamSource:
             # cache_dir is deliberately absent. No Parquet cache or snapshot is

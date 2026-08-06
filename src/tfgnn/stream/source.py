@@ -34,8 +34,6 @@ sufficient, and at serving time there is no cache at all -- one authorization is
 one `tfgnn_get_temporal_context` call.
 """
 
-from __future__ import annotations
-
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -175,29 +173,59 @@ def bootstrap_remote(
         cutoff_seq,
         stop_after_seq,
     )
-    expected_rows = effective_stop - start_after_seq
-    if expected_rows < 4:
-        raise StreamError(
-            f"remote window has only {expected_rows} expected row(s); "
-            "need at least four"
-        )
 
+    # THE WINDOW IS INCLUSIVE OF ITS FIRST ROW, AND THAT ROW IS NOT
+    # `start_after_seq + 1`.
+    #
+    # The keyset predicate is composite (`gsql/export/exports_transactions.gsql`):
+    #     event_seq > after_event_seq
+    #     OR (event_seq == after_event_seq AND transaction_id > after_transaction_id)
+    # and `initial_cursor` starts `after_transaction_id` at "", which every real
+    # id sorts after. So the whole `event_seq == start_after_seq` group comes
+    # back and the window is [start_after_seq, effective_stop] -- one row more
+    # than the subtraction suggests. Measured: the 2M export run with
+    # start 36,779,423 / stop 38,779,423 holds 2,000,001 rows, min seq exactly
+    # 36,779,423.
+    #
+    # The first sequence is therefore LEARNED from the first row rather than
+    # derived. At `start_after_seq = 0` no row 0 exists and the stream simply
+    # begins at the lowest sequence the graph holds, so arithmetic on the
+    # parameter is wrong in that direction too.
     fractions = (0.15, 0.55, 0.15, 0.15)
-    positions = [0]
-    acc = 0.0
-    for fraction in fractions[:-1]:
-        acc += fraction
-        positions.append(
-            min(
-                int(expected_rows * acc),
-                expected_rows - 1,
-            )
-        )
-    positions.append(expected_rows - 1)
+    expected_rows = 0
+    positions: list[int] = []
+    wanted: set[int] = set()
+    train_cut_position = 0
+    first_seq: int | None = None
 
-    wanted = set(positions)
+    def plan_positions(first: int) -> None:
+        """Fix the row-quantile cut positions once the window's start is known."""
+        nonlocal expected_rows, positions, wanted, train_cut_position
+
+        expected_rows = effective_stop - first + 1
+        if expected_rows < 4:
+            raise StreamError(
+                f"remote window holds only {expected_rows} row(s) "
+                f"(first event_seq {first:,}, stop {effective_stop:,}); "
+                "need at least four to cut four windows"
+            )
+
+        positions = [0]
+        acc = 0.0
+        for fraction in fractions[:-1]:
+            acc += fraction
+            positions.append(
+                min(
+                    int(expected_rows * acc),
+                    expected_rows - 1,
+                )
+            )
+        positions.append(expected_rows - 1)
+
+        wanted = set(positions)
+        train_cut_position = positions[2]
+
     cut_ts: dict[int, int] = {}
-    train_cut_position = positions[2]
 
     keep = [c for c in contract.model_feature_columns() if c not in drop_columns]
     if drop_columns:
@@ -269,10 +297,14 @@ def bootstrap_remote(
 
         for row in rows:
             seq = int(row["event_seq"])
+            if first_seq is None:
+                first_seq = seq
+                plan_positions(seq)
+                previous_seq = seq - 1
             if seq != previous_seq + 1:
                 raise StreamError(
-                    f"event_seq is not dense at {seq}; "
-                    f"expected {previous_seq + 1}. "
+                    f"event_seq is not dense at {seq:,}; "
+                    f"expected {previous_seq + 1:,}. "
                     "The remote bootstrap relies on the measured "
                     "gap-free sequence."
                 )
@@ -296,11 +328,18 @@ def bootstrap_remote(
     finish_group(count)
     flush_fit_buffer()
 
+    if first_seq is None:
+        raise StreamError(
+            f"remote window ({start_after_seq:,}, {effective_stop:,}] returned "
+            "no rows at all; check the sequence bounds against the graph"
+        )
+
     if count != expected_rows:
         raise StreamError(
-            f"remote bootstrap read {count:,} rows but sequence bounds imply "
-            f"{expected_rows:,}; graph writes may have occurred or the "
-            "sequence is not dense"
+            f"remote bootstrap read {count:,} rows but the window "
+            f"[{first_seq:,}, {effective_stop:,}] implies {expected_rows:,}. "
+            "Either the stop sequence is past the end of the graph, or writes "
+            "occurred during the pass, or the sequence is not dense."
         )
 
     missing = [position for position in positions if position not in cut_ts]
@@ -473,15 +512,14 @@ class RemoteStreamSource(StreamSource):
                 rel,
                 rel_q.cursor,
             )
-            lab_cur = lab_cur.advance(
-                lab,
-                lab_q.cursor,
-            )
-
-            # The labels page filters to mature rows, so its cursor lags the
-            # transaction cursor. Realigning it every page is what keeps the
-            # three walks over the same window instead of drifting apart.
-            lab_cur.values = dict(tx_cur.values)
+            # The labels page filters to mature rows server-side, so it may
+            # return fewer rows than the transactions page and its OWN next
+            # cursor would run ahead into transactions this page never covered.
+            # Realigning it to the transaction cursor every page is what keeps
+            # the three walks over one window; advancing it by its own cursor
+            # first would be dead work whose only possible effect is to raise
+            # from _control() when a control field is absent.
+            lab_cur = Cursor(dict(tx_cur.values))
 
             if (
                 self.stop_after_seq is not None
