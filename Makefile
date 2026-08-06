@@ -81,7 +81,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT)
 
 .DEFAULT_GOAL := train
-.PHONY: train smoke control check results report env install-queries probe export help
+.PHONY: train smoke control check results report ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -130,6 +130,14 @@ check:
 # renders headless (Agg), so it is safe over SSH and safe to re-run.
 report:
 	$(RUN) tfgnn.report $(OUT)
+
+# Is the instance alive? Issues NO installed query -- echo and getVer are REST
+# endpoints that never touch the graph -- so this is safe to run in a second
+# shell while a training job is paging, which is exactly when you want it.
+#   make ping              one probe
+#   make ping ARGS=--watch=15   every 15 s until interrupted
+ping:
+	$(RUN) tfgnn.tigergraph.ping $(ARGS)
 
 # Summarize whatever metrics JSON the last run left in $(OUT).
 results:

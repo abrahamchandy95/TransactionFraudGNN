@@ -38,6 +38,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+import time
 
 import numpy as np
 import numpy.typing as npt
@@ -66,6 +67,52 @@ ENDPOINT_RELATIONS: dict[str, str] = {
     "Transaction_At_Merchant": "Merchant",
     "Transaction_Used_Device": "Device",
 }
+
+
+class _Progress:
+    """Rate-limited page counter, so a long pass is never silent.
+
+    A 2M-row window is 201 pages at ~15-25 s each: 45-120 minutes during which
+    the previous code printed nothing between its header and its summary. That
+    is indistinguishable from a hang, and the natural reaction -- kill it and
+    check the server -- costs the whole pass. Printing every `every_s` seconds
+    is enough to show liveness without turning a log into a scroll.
+    """
+
+    def __init__(self, label: str, every_s: float = 30.0) -> None:
+        self.label = label
+        self.every_s = every_s
+        self.started = time.monotonic()
+        self.last = self.started
+        self.pages = 0
+        self.rows = 0
+
+    def tick(self, rows: int, expected_rows: int | None = None) -> None:
+        self.pages += 1
+        self.rows += rows
+        now = time.monotonic()
+        if now - self.last < self.every_s:
+            return
+        self.last = now
+        elapsed = now - self.started
+        rate = self.rows / elapsed if elapsed > 0 else 0.0
+        eta = ""
+        if expected_rows and rate > 0 and expected_rows > self.rows:
+            eta = f", ~{(expected_rows - self.rows) / rate / 60:.0f} min left"
+        print(
+            f"    {self.label}: {self.pages} pages, {self.rows:,} rows, "
+            f"{rate:,.0f} rows/s, {elapsed / 60:.1f} min elapsed{eta}",
+            flush=True,
+        )
+
+    def done(self) -> None:
+        elapsed = time.monotonic() - self.started
+        rate = self.rows / elapsed if elapsed > 0 else 0.0
+        print(
+            f"    {self.label}: done -- {self.pages} pages, {self.rows:,} rows "
+            f"in {elapsed / 60:.1f} min ({rate:,.0f} rows/s)",
+            flush=True,
+        )
 
 
 class StreamError(RuntimeError):
@@ -282,7 +329,8 @@ def bootstrap_remote(
 
         pending_group = []
 
-    print("remote bootstrap (no local snapshot):")
+    print("remote bootstrap (no local snapshot):", flush=True)
+    progress = _Progress("bootstrap")
     for rows, rel_rows in _topology_pages(
         client,
         cutoff_seq=cutoff_seq,
@@ -325,6 +373,9 @@ def bootstrap_remote(
 
             count += 1
 
+        progress.tick(len(rows), expected_rows or None)
+
+    progress.done()
     finish_group(count)
     flush_fit_buffer()
 
@@ -444,6 +495,7 @@ class RemoteStreamSource(StreamSource):
         tx_cur.values["after_event_seq"] = self.start_after_seq
         rel_cur = Cursor(dict(tx_cur.values))
         lab_cur = Cursor(dict(tx_cur.values))
+        progress = _Progress("stream")
 
         while True:
             tx = self.client.run(
@@ -494,6 +546,7 @@ class RemoteStreamSource(StreamSource):
                 rel_rows,
                 lab_rows,
             )
+            progress.tick(len(rows))
 
             if self.cache_dir is not None:
                 self._write_cache(
