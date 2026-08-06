@@ -152,7 +152,7 @@ head:     h_c, which now carries M, which now carries c2's memory
 ```
 
 A third hop (`c → M → c2 → M''`) tells you where the cohort went next, which is
-diffuse, and re-opens the neighbourhood explosion Stage 2 had to cap. The ring
+diffuse, and re-opens the neighborhood explosion Stage 2 had to cap. The ring
 path is shorter still: `c --(shares_pii | same_entity | same_holder)--> c2` is
 **one hop** to a sibling card's real memory and two to that sibling's merchants.
 
@@ -216,7 +216,7 @@ Three further reasons, each independently sufficient:
   per-edge `build_id` cannot detect a stale row — it is silently overwritten.
 - Each new edge type would need its own reset path in a lifecycle layer r4
   deletes (`D-R2`).
-- At r4 scale the materialised card-to-card projection is arithmetically
+- At r4 scale the materialized card-to-card projection is arithmetically
   impossible. The top merchant alone reaches ~25,000 cards, so one merchant
   contributes `C(25009, 2) ≈ 3.1e8` pairs.
 
@@ -424,7 +424,7 @@ correlates with lateness in a calendar-split stream. Two mandatory pieces:
 
 - **A `memory_seen` bool buffer** per node, set on first `update_state`. It does
   not exist today — `grep` over `src/` finds no such thing, despite `D3d`'s
-  defence appealing to it as though it does. `last_update == 0` is ambiguous with
+  defense appealing to it as though it does. `last_update == 0` is ambiguous with
   a legitimate stamp and indistinguishable from a genuinely quiet card. This is
   the cheapest item in the design.
 - **`MAX_AGE_SECONDS = 2_592_000` (30 days), provisionally.** Settled by the
@@ -434,16 +434,16 @@ correlates with lateness in a calendar-split stream. Two mandatory pieces:
   it, the cap is erasing the long-dormant-relationship signal the contagion
   mechanism depends on** and must be raised or made per-relation.
 
-### D-T5. Do NOT initialise `last_update` from `Card.first_seen_unix_time`
+### D-T5. Do NOT initialize `last_update` from `Card.first_seen_unix_time`
 
 It looks safe — for a node's own first event `first_seen == t`, so the age reads
 0 — and it breaks the moment the static Card↔Card relations enter the
-neighbourhood. A ring-mate card that has never transacted becomes a sampled
-neighbour, its `last_update` holds a **future** `first_seen`, `now - last_update`
+neighborhood. A ring-mate card that has never transacted becomes a sampled
+neighbor, its `last_update` holds a **future** `first_seen`, `now - last_update`
 goes negative, and the existing `.clamp(min=0)` converts a future read into "just
-active": the freshest possible value, on the neighbour that has never acted.
+active": the freshest possible value, on the neighbor that has never acted.
 
-Clamp-at-`MAX_AGE` is the right answer. A never-active neighbour reads maximally
+Clamp-at-`MAX_AGE` is the right answer. A never-active neighbor reads maximally
 stale, which is true.
 
 ### D-T6. Memory resets at EPOCH start only, never at a split boundary
@@ -486,7 +486,7 @@ parameter and every realized figure a gate compares against.
 
 ### D-C1. 200,000 parties, ~260,000 cards, 25,000 merchants
 
-1.33 cards per party (75/19/5/1% at 1/2/3/4–6 cards) is a **modelling choice**
+1.33 cards per party (75/19/5/1% at 1/2/3/4–6 cards) is a **modeling choice**
 representing one issuer's share of a wallet, not a population figure — real US
 adults hold ~3.8 credit cards. Two-state Markov dormancy; 18% of cards closed
 mid-window (14 points routine, 4 points fraud-driven, so a recently-opened card
@@ -519,7 +519,7 @@ first-visit share rather than a nominal 27.
 Reach is the constraint; volume follows. The degeneracy being fixed is one
 merchant at 51% of cards.
 
-Implement as a **finite rank-Zipf normalised by the generalised harmonic
+Implement as a **finite rank-Zipf normalized by the generalized harmonic
 `H(s, 25000)`, never by `zeta(s)`.** This is not a detail.
 `numpy.random.zipf(a)` samples `P(k) ∝ k^-a / zeta(a)`, and
 `1/zeta(2.0) = 60.8%`, `1/zeta(2.5) = 74.5%` — so implementing the brief's
@@ -545,7 +545,7 @@ per-card merchant repertoire of 27 the top merchant reaches
 **Say in the report** that real top-merchant household reach is far higher (US
 panel data puts the largest grocer near 90% of households annually), so 8–12% is
 a **deliberate understatement** chosen to keep the graph non-degenerate. That is
-a modelling choice, not a measured fact about payments.
+a modeling choice, not a measured fact about payments.
 
 Physical merchants are restricted to the card's home city plus a ~5% out-of-area
 tail, which is what makes `pair_home_distance_km` informative.
@@ -568,7 +568,7 @@ Each mechanism is stamped on the fraudulent transaction in
 the most attractive and most destructive column in the corpus; the three
 enforcement layers that keep it out of the model are `D-N5`.
 
-Two of these are gated rather than maximised, and both gates point the same way —
+Two of these are gated rather than maximized, and both gates point the same way —
 a generator strong enough to make the task easy measures the generator:
 
 - **Contagion.** Oracle check: score 1 if this card transacted at a merchant
@@ -647,14 +647,14 @@ k-fold:
 Row counts are **not** proportional to days, because the holiday multiplier puts
 Nov–Dec in both train (Y1) and test (Y2). `assert_cardinality`'s per-split
 histogram is compared to the manifest for **exact** equality: the dangerous
-direction is real training rows mislabelled 3, which silently shrinks the
-training set and reads as a modelling result.
+direction is real training rows mislabeled 3, which silently shrinks the
+training set and reads as a modeling result.
 
 Seasonality is two-peak intra-day (peak:trough ≈ 15:1), intra-week with Fri/Sat
 highest, and an annual Nov–Dec ramp peaking ~1.55 with a Dec 25 dip. **Fraud
 prevalence is held FLAT** at 0.10–0.17% every month, with all 18 monthly values
 in the manifest: the holiday multiplier raises volume, not rate, so `split_id`
-cannot become a partial label proxy. **The split geometry is favourable and must
+cannot become a partial label proxy. **The split geometry is favorable and must
 not be lost** — train contains the Nov–Dec Y1 peak and test the Nov–Dec Y2 peak,
 while warm-up and val contain none, so both the fitted and the scored window see
 one holiday season. Record the boundaries and the multiplier curve so a future
@@ -783,7 +783,7 @@ entity fingerprinting. The measured price of fingerprinting in this repo:
 `entity_scale.py` measured `avg_txn_amount` alone acting as a primary key for
 14,363 cards, with train ROC-AUC rising 0.904 → 0.983 while test **fell** 0.896 →
 0.829. The eight-arm era also measured the model routing around a missing feature
-by memorising merchant identity, so this is a known attractor, not a
+by memorizing merchant identity, so this is a known attractor, not a
 hypothetical. The sanctioned substitute is the **category one-hot**, on the
 merchant **node** (never on the card↔merchant edge, where it is constant per
 merchant and hands attention a low-cardinality merchant-identity proxy).
@@ -801,7 +801,7 @@ there are none.
 
 **Its cost measurement moves here, because deleting a file records nothing.**
 Costed 2026-08-03: the obvious design — pass a batch of seeds, get their
-neighbourhoods — is **~28.4M edge visits per batch**, i.e. 1.05 full passes of
+neighborhoods — is **~28.4M edge visits per batch**, i.e. 1.05 full passes of
 the relation to emit ~50k rows; at 4,784 batches per epoch that is **21–72 days
 per epoch**. Dead. That is this repo's **only** measurement of per-batch GSQL
 sampling, and it remains the standing justification for exporting the three
@@ -817,7 +817,7 @@ strictly earlier than everything the stream then inserted, last-N of the merge
 **Removed, not merely unused.** `src/tfgnn/stage4/model.py:297`, `:373`, `:390`
 and `src/tfgnn/stage4/train.py:301`, `:354`.
 
-Leaving `objective="link"` as a live switch means the model can silently optimise
+Leaving `objective="link"` as a live switch means the model can silently optimize
 something other than the task. And the export path must not exist at all, per
 `D5-R1`: a supervised TGN's memory for an entity **is** a learned per-entity risk
 score persisted across the stream — `Merchant.fraud_proximity`, learned. It is
@@ -989,7 +989,7 @@ and the paper's TGN uses identity, so the swap is an **architecture change** and
 must be reported as one rather than absorbed.
 
 - *Evidence*: a paired run at fixed seed with only the message module swapped.
-- *Who pays*: one paired run. `raw_msg`'s normalisation is not optional either
+- *Who pays*: one paired run. `raw_msg`'s normalization is not optional either
   way — no `Linear` repairs a 4.7e7-magnitude input.
 
 ### D-O9. `LastAggregator` versus `MeanAggregator`
@@ -1015,7 +1015,7 @@ scrambles attribution.
 
 - *Evidence*: ablate them with the exact gaps present.
 - *Who pays*: one paired run. They stay in the **attention** module regardless —
-  there, per-neighbour `last_update` is the only recency available.
+  there, per-neighbor `last_update` is the only recency available.
 
 ### D-O11. Whether the 36M events need to be in TigerGraph at all
 

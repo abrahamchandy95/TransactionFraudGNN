@@ -1,4 +1,4 @@
-"""Train from the stream, page by page, without materialising the graph.
+"""Train from the stream, page by page, without materializing the graph.
 
     python -m tfgnn.train.stream_run --source cached --snapshot data/snapshot \
         --arm fused --seeds 0,1,2 --max-epochs 20 --patience 4
@@ -24,7 +24,7 @@ Three findings from the result audit are structural here, not options:
 
 WHAT IS BOUNDED, AND WHAT IS NOT
 ---------------------------------
-Resident cost is one page + the memory table + the neighbour buffers, none of
+Resident cost is one page + the memory table + the neighbor buffers, none of
 which grows with the stream. What is not bounded is time: a TGN visits every
 event in order, so an epoch is linear in stream length. That is a property of
 the model, not the transport.
@@ -103,10 +103,10 @@ def _split_of(ts_ms: int, plan) -> str:
 
 def _step(trainer: Trainer, model, batcher, batch, split: str,
           eval_only: bool, collect: bool):
-    """One batch through the loop, honouring read-before-write.
+    """One batch through the loop, honoring read-before-write.
 
     `eval_only` disables every parameter update while keeping the memory and
-    neighbour writes -- the replay that rebuilds state for the frozen model.
+    neighbor writes -- the replay that rebuilds state for the frozen model.
     """
     training = (split in {"warmup", "train"}) and not eval_only
     model.train(training)

@@ -37,7 +37,7 @@ reasons at once:
   earlier batch, and its output feeds the loss. That is the ONLY differentiable
   path into the memory parameters. Applying the GRU only inside a `no_grad`
   write -- the obvious first implementation -- produces a model that trains its
-  head perfectly well while the memory GRU stays at its random initialisation,
+  head perfectly well while the memory GRU stays at its random initialization,
   and nothing in the loss curve reveals it.
 
 THE TWO ORDERINGS THAT ARE THE CORRECTNESS ARGUMENT
@@ -124,7 +124,7 @@ class EventMemory(nn.Module):
 
         n = layout.total
         # State. Buffers, not parameters: memory must reset at epoch start and
-        # travel with state_dict for serving without the optimiser touching it.
+        # travel with state_dict for serving without the optimizer touching it.
         self.register_buffer("memory", torch.zeros(n, memory_dim))
         self.register_buffer("last_update", torch.zeros(n, dtype=torch.int64))
         # `last_update == 0` is ambiguous with a legitimate epoch stamp, so

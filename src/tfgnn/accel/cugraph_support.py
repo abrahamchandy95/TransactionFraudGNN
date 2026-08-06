@@ -3,18 +3,18 @@
 WHAT cuGRAPH IS FOR IN THIS PIPELINE, STATED HONESTLY
 ------------------------------------------------------
 The user runs training on an NVIDIA box and asked for cuGraph. The honest
-division of labour, given what this architecture actually spends time on:
+division of labor, given what this architecture actually spends time on:
 
 * **The conv forward and the head** are plain PyTorch and move to CUDA with
   `--device cuda`. This is where the FLOPs are and where CUDA pays immediately.
   No cuGraph involvement.
-* **The sequential memory pass does not parallelise on any backend.** Memory at
+* **The sequential memory pass does not parallelize on any backend.** Memory at
   event *n* depends on event *n-1*. cuGraph does not change that; TGL-style
-  chunking trades staleness for parallelism and is a modelling decision, not an
+  chunking trades staleness for parallelism and is a modeling decision, not an
   install.
 * **cuGraph-PyG's samplers earn their place at full scale (38.8M events) for
-  BULK, NON-temporal neighbourhood work** -- the static PII relations, whole-
-  graph algorithms, and any future multi-hop sampling over a materialised
+  BULK, NON-temporal neighborhood work** -- the static PII relations, whole-
+  graph algorithms, and any future multi-hop sampling over a materialized
   window. Our per-event temporal sampling stays in `TemporalNeighborStore`:
   it is O(1) per event, bounded, and enforces the strict `t < t_seed` cutoff
   that (verified) PyG's own loader gets wrong, and that a bulk sampler does not

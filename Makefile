@@ -130,7 +130,7 @@ check:
 	  && $(PYTHON) -c "import glob,pyarrow.parquet as pq; f=sorted(glob.glob('$(SNAPSHOT)/transactions/*.parquet')); print('snapshot    $(SNAPSHOT):', sum(pq.ParquetFile(x).metadata.num_rows for x in f), 'rows in', len(f), 'file(s)')" \
 	  || echo "snapshot    $(SNAPSHOT): MISSING -- run 'make export'"
 
-# Summarise whatever metrics JSON the last run left in $(OUT).
+# Summarize whatever metrics JSON the last run left in $(OUT).
 results:
 	@PYTHONPATH=src $(PYTHON) -c "$$RESULTS_PY" "$(OUT)"
 
@@ -205,7 +205,7 @@ help:
 	@echo "make smoke      30k-row wiring check on data/pilot, ~1 min"
 	@echo "make control    same run with 'amount' dropped -- must collapse"
 	@echo "make check      offline preflight: interpreter, deps, snapshot"
-	@echo "make results    summarise the metrics JSON in $(OUT)"
+	@echo "make results    summarize the metrics JSON in $(OUT)"
 	@echo "make env        create .venv and install requirements"
 	@echo "make export     page a snapshot out of TigerGraph (needs .env)"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"

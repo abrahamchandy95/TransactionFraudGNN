@@ -200,7 +200,7 @@ are shared by 2+ parties (max 20); of 536,996 IPs only 1,797 (max 17, and just 2
 exceed 10 parties); 1,627 of 58,311 documents (max 3); 17 emails and 23 phones.
 
 **Design consequence.** The r4 architecture put three static Card↔Card PII relations
-(`same_holder`, `same_entity`, `shares_pii`) at the centre of the model. On this data
+(`same_holder`, `same_entity`, `shares_pii`) at the center of the model. On this data
 those relations would carry ~1.0× lift. They must be built as **ablatable, off by
 default**, not as the load-bearing structure. The relations that carry signal are the
 **event participation** edges — card↔merchant, card↔device, card↔IP.
@@ -242,7 +242,7 @@ be checked before either is used.
 
 | defect | measured | consequence |
 |---|---|---|
-| **2,174 of 3,692 merchants have no `Party_Operates_Merchant` edge** (58.9%) | 1,518 operator edges, 0 merchants with >1 | `tfgnn_validate_graph`'s "exactly one cutoff-visible operating Party per Merchant" gate **fails as loaded**. Either the gate is wrong or the load is incomplete. Must be resolved before the gate can be honoured. |
+| **2,174 of 3,692 merchants have no `Party_Operates_Merchant` edge** (58.9%) | 1,518 operator edges, 0 merchants with >1 | `tfgnn_validate_graph`'s "exactly one cutoff-visible operating Party per Merchant" gate **fails as loaded**. Either the gate is wrong or the load is incomplete. Must be resolved before the gate can be honored. |
 | `fraud_label` written on immature rows | 5,014,402 rows | §2.1 — `label_known` is mandatory |
 | Label latency separates classes perfectly | §2.2 | `label_available_*` is a leak channel |
 | `Transaction_At_Location` on POS rows only | 24,608,172 / 43,798,919 | The location relation is not missing data; it is deterministic from `channel`. Treating its absence as a feature re-encodes `channel`. |

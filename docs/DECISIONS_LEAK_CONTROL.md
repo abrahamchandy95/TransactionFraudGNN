@@ -52,7 +52,7 @@ Unchanged, and it acquired a new job: **it is the answer to the chargeback-lag
 claim** (see D-L1).
 
 Training information flowing into later scoring is what production does. A test
-transaction whose card carries memory built from that card's earlier, labelled
+transaction whose card carries memory built from that card's earlier, labeled
 events is reading its own past. Forbidding it leaves test rows with no state and
 the project with nothing to measure.
 
@@ -89,7 +89,7 @@ surviving fitted quantities are exactly three:
 
 | Fitted quantity | Fitted on | Applied from |
 |---|---|---|
-| the stream feature scaler (centre/scale) | the train window | the train window's first event |
+| the stream feature scaler (center/scale) | the train window | the train window's first event |
 | `pos_weight` | every train batch's labels (`src/tfgnn/stage4/train.py:471-472`) | the whole train window |
 | the ER run over `Same_As` | the whole corpus, once | per seed, by `resolved_at_event_seq` |
 
@@ -109,7 +109,7 @@ scoped.
 
 ### D3a. Untimestamped relations — SURVIVES with an INVERTED membership set
 
-The mechanism is unchanged and it is a documented framework behaviour, not a
+The mechanism is unchanged and it is a documented framework behavior, not a
 bug: node and edge types that lack a *declared* timestamp are sampled without
 temporal constraints applied. A relation exported without a declared time
 attribute is a time-blind bridge.
@@ -133,17 +133,17 @@ it on the three that do.
 
 ### D3b. Read before write — SURVIVES, satisfied structurally
 
-Memory and the neighbourhood are read **before** `update_state` and `insert`.
+Memory and the neighborhood are read **before** `update_state` and `insert`.
 `src/tfgnn/stage4/model.py:382/385` has the sequence in the right order today:
 the head is scored from `card_memory`/`merchant_memory`, and only then does
-`self.memory.update_state(...)` followed by `self.neighbours.insert(...)` run.
+`self.memory.update_state(...)` followed by `self.neighbors.insert(...)` run.
 The r4 change on those two lines is D5-R2's `raw`/`raw_msg` split, not the
 ordering.
 
 ### D3d. Inductive by construction — SURVIVES, and gains an assertion
 
 **No learnable per-node ID embeddings.** Every node's representation must be a
-function of its event history and neighbourhood, so an unseen card is scored by
+function of its event history and neighborhood, so an unseen card is scored by
 the same function as a long-lived one.
 
 **New assertion, because the r4 model contains something that looks exactly like
@@ -210,7 +210,7 @@ Three readings that change in r4 without changing the text:
 - **Memory is updated from prior events only.** Updating memory with an
   interaction before predicting that interaction is leakage. Satisfied by D3b's
   read-then-write ordering plus the raw message store.
-- **Reset memory and the neighbour loader at epoch start.** In r4 this is
+- **Reset memory and the neighbor loader at epoch start.** In r4 this is
   sharpened: memory resets at **epoch start only, never at a split boundary**.
   Resetting at the val boundary would score val from cold memory, which
   *depresses* the metric — a train/serve mismatch, not leakage — and resetting
@@ -373,7 +373,7 @@ Bullet by bullet:
 
 **Bullet 2 does not die, it changes shape.** The r4 "target" is the transaction
 being scored, and its equivalents are the stream side-effects
-`memory.update_state` and `neighbours.insert`. So the `(type, reverse_type)`
+`memory.update_state` and `neighbors.insert`. So the `(type, reverse_type)`
 machinery is replaced by the score-then-update sequencing (D3b) plus
 `stream_seam_violations` (below). There is no edge to exclude; there is an order
 to enforce.
@@ -389,7 +389,7 @@ row.**
 
 **Mechanism:** `LinkHead`, `objective == "link"`, `entity_embeddings()` and
 `replay_with_snapshots` are **removed, not merely unused.** Leaving
-`objective="link"` as a live switch means the model can silently optimise
+`objective="link"` as a live switch means the model can silently optimize
 something else; `src/tfgnn/stage4/train.py` branches on it in six places
 (`:145`, `:163`, `:234`, `:410`, `:467`, `:523`) and the branch at `:467` skips
 `pos_weight` entirely.
@@ -433,7 +433,7 @@ file, for the reason below.
 
 **Reason:** adding `is_fraud` to `raw_msg` is the fastest way to destroy this
 project and it would look like a triumph. `raw_msg` is written into `msg_store`
-and replayed into memory, so one labelled event contaminates that card's and
+and replayed into memory, so one labeled event contaminates that card's and
 that merchant's state for **every** subsequent event — a permanent leak, not a
 per-event one, with an excellent loss curve.
 
@@ -982,7 +982,7 @@ So `random.shuffle(batches)`, a `DataLoader` with `shuffle=True` over the batch
 list, or concatenating val before train **passes every existing check** and
 destroys the entire temporal guarantee silently. `model.py`'s own header says
 there is no per-seed filter to fall back on, unlike the Stage 2 sampler — so
-there is no second line of defence. And a per-epoch shuffle is the reflex on
+there is no second line of defense. And a per-epoch shuffle is the reflex on
 every other trainer in this repo, which `assert_ordered`'s docstring names as
 the exact thing it exists to trip.
 
@@ -1062,14 +1062,14 @@ a future edge. Citing one defect as evidence for another is the
 wrong-artifact-attribution error this repo names as its cardinal sin.
 
 Keep the assert anyway, for a different and current reason: it is one
-comparison, and with the static Card↔Card relations in the neighbourhood the
-negative case is genuinely reachable. **Do NOT initialise `last_update` from
+comparison, and with the static Card↔Card relations in the neighborhood the
+negative case is genuinely reachable. **Do NOT initialize `last_update` from
 `Card.first_seen_unix_time`.** It looks safe — for a node's own first event
 `first_seen == t`, so age reads 0 — and it breaks the moment a ring-mate card
-that has never transacted becomes a sampled neighbour: its `last_update` holds a
+that has never transacted becomes a sampled neighbor: its `last_update` holds a
 **future** `first_seen`, `now - last_update` goes negative, and the existing
 `.clamp(min=0)` converts a future read into "just active", the freshest possible
-value. Clamp-at-`MAX_AGE` is the right answer — a never-active neighbour reads
+value. Clamp-at-`MAX_AGE` is the right answer — a never-active neighbor reads
 maximally stale, which is true.
 
 ### 4.6 `ChunkedTGNMemory` must override `_compute_msg` — STILL MISSING

@@ -1,4 +1,4 @@
-"""Turn a streamed `EventPage` into model `Batch`es, with no global materialisation.
+"""Turn a streamed `EventPage` into model `Batch`es, with no global materialization.
 
 This replaces `data.build.BatchBuilder`. The difference is not cosmetic:
 `BatchBuilder` indexes a `TimedCSR` holding every edge in the window, so it
@@ -11,15 +11,15 @@ ONE STORE PER UNDIRECTED RELATION
 `TemporalNeighborStore.insert` writes both orientations, and it is indexed in the
 FLAT global memory space, so a single store serves both directions of a relation:
 
-    ("Card", "transacted_at", "Merchant")      seeds = merchants, neighbours = cards
-    ("Merchant", "rev_transacted_at", "Card")  seeds = cards,     neighbours = merchants
+    ("Card", "transacted_at", "Merchant")      seeds = merchants, neighbors = cards
+    ("Merchant", "rev_transacted_at", "Card")  seeds = cards,     neighbors = merchants
 
 are the same buffer read from opposite ends. Two stores cover all four relation
 keys: ~150 MB at 16 slots, constant in the length of the stream.
 
 TWO-HOP SAMPLING, AND THE CUTOFF RULE THAT KEEPS IT LEAK-FREE
 --------------------------------------------------------------
-With `hops=2`, each hop-1 neighbour (say a merchant sampled for a card seed) is
+With `hops=2`, each hop-1 neighbor (say a merchant sampled for a card seed) is
 itself expanded, giving paths like `seed card <- merchant <- other cards` --
 the explicit breach-cohort path, as message-passing structure rather than only
 as memory content. `ModelConfig.layers` must be >= 2 for the model to use it.
@@ -42,7 +42,7 @@ THE ORDER, AGAIN, BECAUSE IT IS THE WHOLE CORRECTNESS ARGUMENT
 ---------------------------------------------------------------
 `build()` samples strictly earlier than each seed. `commit()` inserts this
 batch's edges, in the same hook that writes memory, so an event cannot enter the
-neighbourhood that scores it any more than it can enter the memory that scores it.
+neighborhood that scores it any more than it can enter the memory that scores it.
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ class StreamBatcher:
     layout: MemoryLayout
     fanout: int = 16
     slots: int = 16
-    #: 1 = neighbours of seeds only. 2 = also expand each hop-1 neighbour,
+    #: 1 = neighbors of seeds only. 2 = also expand each hop-1 neighbor,
     #: under the min-cutoff rule in the module docstring. Pair with
     #: ModelConfig.layers >= 2 or the extra edges feed a conv that never runs.
     hops: int = 1
@@ -145,7 +145,7 @@ class StreamBatcher:
             g, p = self._globals(page, node_type, lo, hi)
             endpoints_np[node_type], present_np[node_type] = g, p
 
-        # ---- hop 1: neighbours of the seeds --------------------------------
+        # ---- hop 1: neighbors of the seeds --------------------------------
         # Per key: (src_globals, seed_positions, edge_ts). Destinations are
         # SEED POSITIONS, which equal seed locals because seeds come first.
         hop1: dict[RelationKey, tuple[IntArray, IntArray, IntArray]] = {}
@@ -169,7 +169,7 @@ class StreamBatcher:
                     if prev is None or st < prev:
                         cut[g] = st
 
-        # ---- hop 2: neighbours of the intermediates ------------------------
+        # ---- hop 2: neighbors of the intermediates ------------------------
         # Per key: (src_globals, dst_globals, edge_ts). Destinations are GLOBAL
         # ids of intermediate nodes, resolved to locals after numbering.
         hop2: dict[RelationKey, tuple[IntArray, IntArray, IntArray]] = {}
@@ -221,7 +221,7 @@ class StreamBatcher:
                         ref[i] = c
             n_ref[node_type] = torch.as_tensor(ref, device=dev)
 
-        # ---- materialise edge_index ---------------------------------------
+        # ---- materialize edge_index ---------------------------------------
         edge_index: dict[RelationKey, Tensor] = {}
         edge_attr: dict[RelationKey, Tensor] = {}
         for key in RELATION_ROUTING:

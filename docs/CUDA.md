@@ -67,8 +67,8 @@ If 38.8M events × the measured ~145 s / 2M-events rate (~47 min/epoch, CPU) is
 still the wall on CUDA, the literature's answers are **TGL** (VLDB '22: mailbox
 + bounded intra-batch staleness + random chunk scheduling; >1B temporal edges at
 1–10 h/epoch on 4 GPUs) and **DistTGL** (SC '23: epoch/memory parallelism, a
-separate daemon serialising memory ops; 10.2× throughput). Both trade bounded
-staleness for parallelism — a modelling decision, not an install, and out of
+separate daemon serializing memory ops; 10.2× throughput). Both trade bounded
+staleness for parallelism — a modeling decision, not an install, and out of
 scope until a single-GPU epoch is actually the binding constraint.
 
 ---
@@ -98,13 +98,13 @@ backward.** The upstream tests assert shapes, never ordering semantics.
 A negate-timestamps trick (store `-t`, use the *increasing* path with
 `strictly_increasing`) should express our strict cutoff — but it is unvalidated,
 and this project has already caught one library sampler (PyG's `<=` cutoff)
-silently admitting the seed's own event. So the division of labour is:
+silently admitting the seed's own event. So the division of labor is:
 
-* **per-event temporal neighbourhoods: `TemporalNeighborStore`, ours** — O(1),
+* **per-event temporal neighborhoods: `TemporalNeighborStore`, ours** — O(1),
   bounded, strict `t < t_seed` enforced on stored timestamps, verified.
 * **cuGraph-pyg: bulk, non-temporal work at full scale** — the static PII
   relations, whole-graph algorithms, any future multi-hop sampling over a
-  materialised window, and WholeGraph feature storage if node features ever
+  materialized window, and WholeGraph feature storage if node features ever
   outgrow GPU memory.
 
 If someone later wants cuGraph on the temporal path, the negate-time trick must

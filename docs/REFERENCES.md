@@ -7,7 +7,7 @@ and the DDL of record is `gsql/schema/schema.gsql`.
 
 ## Read this first: the recipe we mirrored is gone
 
-Through the eight-arm era this file was organised around one published recipe —
+Through the eight-arm era this file was organized around one published recipe —
 NVIDIA's 2022 **GNN embeddings → XGBoost** contract, benchmarked on IBM
 TabFormer. That is no longer what this project does. There is no XGBoost, no
 embedding export, no baseline arm and no comparison. There is one supervised
@@ -44,9 +44,9 @@ What we take from the paper unchanged:
 | Taken | Where it lands |
 |---|---|
 | memory module: per-node state, GRU-updated from messages of strictly past events | `TGNMemory` / `ChunkedTGNMemory`, `src/tfgnn/stage4/model.py` |
-| embedding module = graph attention over temporal neighbours with a time encoding per edge | `GraphAttentionEmbedding`, `src/tfgnn/stage4/model.py:164` onward |
+| embedding module = graph attention over temporal neighbors with a time encoding per edge | `GraphAttentionEmbedding`, `src/tfgnn/stage4/model.py:164` onward |
 | the identity message function | PyG's `IdentityMessage` (`tgn.py:191-198`): `cat([z_src, z_dst, raw_msg, t_enc])` |
-| last-neighbour sampling of the temporal neighbourhood | `LastNeighborLoader` (`tgn.py:228`) |
+| last-neighbor sampling of the temporal neighborhood | `LastNeighborLoader` (`tgn.py:228`) |
 | score the event from memory as it stood **before** the event, then update | `TemporalFraudModel.step`, `src/tfgnn/stage4/model.py:382/385` |
 
 What we change. Each is a reported departure, not an implementation detail:
@@ -230,7 +230,7 @@ stays.
 ### PyG temporal sampling: untimestamped relations are sampled without temporal constraints
 
 Also recorded in [`docs/DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md)
-(D3a) as documented framework behaviour rather than a bug: node and edge types
+(D3a) as documented framework behavior rather than a bug: node and edge types
 that lack timestamps are sampled with no temporal constraint applied.
 
 r4 keeps D3a and **inverts its membership set.** In r3 the load-bearing set was
@@ -326,7 +326,7 @@ regenerated: 22,505,700 rows assembled from 27,404,317 loaded, 68,618 cards,
 generated in-repo and seeded: 200,000 parties, ~260,000 cards, **25,000
 merchants**, ~36,000,000 transactions over 18 months, ~0.13% fraud (~46,800 rows
 over ~15,500 cards). Top-merchant card reach is **gated into [8%, 12%]** — and
-that band is a deliberate understatement and a modelling choice, not a measured
+that band is a deliberate understatement and a modeling choice, not a measured
 fact: real top-merchant household reach is far higher, and 8–12% is chosen to keep
 the graph non-degenerate.
 
@@ -366,18 +366,18 @@ otherwise read as a performance claim.
 ## Fraud-mechanism literature — and where there is none
 
 The r4 corpus plants six fraud mechanisms. This section records that they are
-**real, industry-recognised patterns rather than invented ones**, and is explicit
+**real, industry-recognized patterns rather than invented ones**, and is explicit
 about citation status per mechanism. Where no specific source is in hand, that is
 what is written. **No authors, titles, years or URLs are supplied from memory
 anywhere in this section.**
 
 | Share | Mechanism | Pattern | Citation status |
 |---|---|---|---|
-| 35% | compromised-merchant contagion | a merchant's POS or e-commerce channel is breached over a window; cards that transacted there inside the window go bad 2–30 days later **at other merchants**, predominantly card-not-present | industry-recognised pattern (merchant/POS compromise followed by downstream CNP abuse); no specific paper recorded here |
-| 20% | ring / mule | several parties, one operator: shared identity documents or shared infrastructure, coordinated bursts. Split ~40% **document** rings (shared phone / phone-hash / address / birthdate, which ER *does* merge) and ~60% **infrastructure** rings (1–2 devices, 1–3 IPs, no name/phone/DOB overlap, which ER leaves as singletons) | industry-recognised pattern (mule networks, synthetic-identity rings); no specific paper recorded here. The 40/60 split is a **modelling choice**, made so `same_entity` and `shares_pii` each carry distinct structure and neither is redundant |
-| 15% | card testing | small probes to confirm a stolen card is live, often several inside one second, then a large hit | industry-recognised pattern; no specific paper recorded here. Its causal fingerprint in the feature set is `row_card_decline_count_1h`, which reads prior rows' `error` and **never** their `is_fraud` |
-| 10% | bust-out | an account is opened or reissued, behaves normally or sits unused, then is drained | industry-recognised pattern; no specific paper recorded here. This is the shape `Card.opened_unix_time` exists to expose — `row_card_tenure_seconds` cannot see "issued, then sat unused" |
-| 10% | account takeover via shared device / IP | a takeover shows up as new infrastructure attached to an existing party shortly before the fraud | industry-recognised pattern; no specific paper recorded here — **and its measurability in this schema is unresolved**, because Device/IP hang off Party, not off the transaction |
+| 35% | compromised-merchant contagion | a merchant's POS or e-commerce channel is breached over a window; cards that transacted there inside the window go bad 2–30 days later **at other merchants**, predominantly card-not-present | industry-recognized pattern (merchant/POS compromise followed by downstream CNP abuse); no specific paper recorded here |
+| 20% | ring / mule | several parties, one operator: shared identity documents or shared infrastructure, coordinated bursts. Split ~40% **document** rings (shared phone / phone-hash / address / birthdate, which ER *does* merge) and ~60% **infrastructure** rings (1–2 devices, 1–3 IPs, no name/phone/DOB overlap, which ER leaves as singletons) | industry-recognized pattern (mule networks, synthetic-identity rings); no specific paper recorded here. The 40/60 split is a **modeling choice**, made so `same_entity` and `shares_pii` each carry distinct structure and neither is redundant |
+| 15% | card testing | small probes to confirm a stolen card is live, often several inside one second, then a large hit | industry-recognized pattern; no specific paper recorded here. Its causal fingerprint in the feature set is `row_card_decline_count_1h`, which reads prior rows' `error` and **never** their `is_fraud` |
+| 10% | bust-out | an account is opened or reissued, behaves normally or sits unused, then is drained | industry-recognized pattern; no specific paper recorded here. This is the shape `Card.opened_unix_time` exists to expose — `row_card_tenure_seconds` cannot see "issued, then sat unused" |
+| 10% | account takeover via shared device / IP | a takeover shows up as new infrastructure attached to an existing party shortly before the fraud | industry-recognized pattern; no specific paper recorded here — **and its measurability in this schema is unresolved**, because Device/IP hang off Party, not off the transaction |
 | 10% | i.i.d. baseline | not a mechanism and not from any literature: a simple random sample from the completed stream with nothing re-drawn | by construction. Its job is to be undetectable — it is the irreducible-error floor that caps achievable recall. It is **not** D7.1's null-structure control |
 
 **What substitutes for a prevalence citation is a gate.** We cannot cite a rate,
@@ -387,7 +387,7 @@ so we gate the generator instead, and the gate is the authority:
 |---|---|---|
 | contagion oracle strength | for the oracle "this card transacted at a merchant inside a compromise window strictly before this row": test AUC-PR **< 0.35**, precision **≤ 0.02** | if a 2-hop reach solves the task, the model measures the generator |
 | benign co-use (D-N6) | `P(ring member \| shares a device) < 0.05`, and the same per kind | if only ring members share PII, the mere existence of a `shares_pii` edge **is** the ring label |
-| label-independent covariates | per-category KS between fraud and non-fraud log-amount **< 0.20**; single-column test AUC-PR of `amount` alone **< 0.010**; decline-code lift allowed at **1.4–1.6×** (real), 20× is an artefact | mechanisms must be relational, not smuggled into the marginals |
+| label-independent covariates | per-category KS between fraud and non-fraud log-amount **< 0.20**; single-column test AUC-PR of `amount` alone **< 0.010**; decline-code lift allowed at **1.4–1.6×** (real), 20× is an artifact | mechanisms must be relational, not smuggled into the marginals |
 | per-attachment stamps | for parties with ≥ 2 edges of a `Party_Has_*` type, **more than one distinct stamp for at least 60%** of such parties | an r3-style single-stamp corpus makes every `_at_onset` cutoff a rename, and `holder_card_count_at_onset` becomes the party's final card count |
 | null-structure control (D7.1) | a paired regenerate with `structure_correlated_fraud = FALSE`; **a run without one reports nothing** | with D5 retired this is the only evidence that a reported lift is not pipeline leakage |
 
@@ -462,7 +462,7 @@ constraint.
 - **The TGN evaluation protocol** supplies the chronological split, the
   epoch-start memory reset and the score-then-update order. In r4 those are leak
   controls with tripwires, plus a warm-up split the reference loop does not have.
-- **SpotTarget** and **PyG's untimestamped-relation behaviour** are the two leak
+- **SpotTarget** and **PyG's untimestamped-relation behavior** are the two leak
   references we still depend on. D3c is retired and D3a survives with an inverted
   membership set; both entries stay so a reader can check the retirement and the
   inversion instead of taking them on trust.
@@ -476,7 +476,7 @@ constraint.
 - **tg-gnn** is evaluated and not used; the cuGraph path was probed, refused and
   never ran.
 - **The AWS sample** contributes Makefile ergonomics and one cited anti-pattern.
-- **The fraud-mechanism patterns** are industry-recognised and mostly uncited here
+- **The fraud-mechanism patterns** are industry-recognized and mostly uncited here
   by choice; each is backed by a generator gate instead, because a gate is
   checkable and a fabricated reference is not.
 

@@ -192,9 +192,9 @@ def run_split(
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
             optimizer.step()
 
-        # WRITE, strictly after scoring. The neighbour buffers are written in
+        # WRITE, strictly after scoring. The neighbor buffers are written in
         # the same place as memory and for the same reason: an event must not
-        # enter the neighbourhood that scored it any more than it may enter the
+        # enter the neighborhood that scored it any more than it may enter the
         # memory that scored it. One hook, so the two cannot drift apart.
         model.commit(batch)
         if on_commit is not None:

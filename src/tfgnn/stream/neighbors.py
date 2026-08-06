@@ -1,8 +1,8 @@
-"""A bounded, time-stamped, per-entity neighbour buffer, built from the stream.
+"""A bounded, time-stamped, per-entity neighbor buffer, built from the stream.
 
 WHY THIS EXISTS RATHER THAN A FULL-GRAPH CSR
 ---------------------------------------------
-`data.build.TimedCSR` materialises every edge for the whole window. That is fine
+`data.build.TimedCSR` materializes every edge for the whole window. That is fine
 for a fixture and hopeless at scale: it is O(events) resident, so a 43.8M-event
 stream needs the whole edge list in RAM before the first batch runs.
 
@@ -19,7 +19,7 @@ architecture. The relation keys this model passes messages over are
 
 and **those edges ARE the events**. A payment is simultaneously the thing being
 scored, the thing that updates memory, and the edge that joins a card to a
-merchant. So the neighbourhood does not have to be fetched -- it accumulates
+merchant. So the neighborhood does not have to be fetched -- it accumulates
 from the stream we are already reading, one insert per event.
 
 A remote k-hop sampling call per mini-batch (the MulePatternLearner pattern) is
@@ -37,7 +37,7 @@ WHAT PyG's `LastNeighborLoader` GETS WRONG, AND THIS FIXES
 -----------------------------------------------------------
 PyG holds exactly two tensors, `neighbors` and `e_id`, both `[num_nodes, size]`,
 and evicts by `e_id.topk`. **There is no per-slot timestamp.** So it cannot
-answer "neighbours strictly before t" -- only "the last `size` inserted", which
+answer "neighbors strictly before t" -- only "the last `size` inserted", which
 silently becomes a leak the moment a batch contains events out of order relative
 to a seed, and makes a trailing-time-window policy impossible to express.
 
@@ -62,16 +62,16 @@ IntArray = npt.NDArray[np.int64]
 
 @dataclass(slots=True)
 class TemporalNeighborStore:
-    """Ring buffer of the last `size` neighbours per entity, with timestamps.
+    """Ring buffer of the last `size` neighbors per entity, with timestamps.
 
-    Resident cost is `num_nodes * size * 20` bytes (int64 neighbour + int64 ts +
+    Resident cost is `num_nodes * size * 20` bytes (int64 neighbor + int64 ts +
     int32 seq), and nothing else. It does not grow with the stream.
     """
 
     num_nodes: int
     size: int
-    #: `[num_nodes, size]` neighbour ids, -1 where the slot is empty.
-    neighbour: IntArray
+    #: `[num_nodes, size]` neighbor ids, -1 where the slot is empty.
+    neighbor: IntArray
     #: `[num_nodes, size]` event time of the edge in that slot.
     ts_ms: IntArray
     #: `[num_nodes]` next write position, so insertion is O(1) per edge.
@@ -84,7 +84,7 @@ class TemporalNeighborStore:
         return cls(
             num_nodes=num_nodes,
             size=size,
-            neighbour=np.full((num_nodes, size), -1, dtype=np.int64),
+            neighbor=np.full((num_nodes, size), -1, dtype=np.int64),
             ts_ms=np.zeros((num_nodes, size), dtype=np.int64),
             cursor=np.zeros(num_nodes, dtype=np.int64),
             filled=np.zeros(num_nodes, dtype=np.int64),
@@ -93,12 +93,12 @@ class TemporalNeighborStore:
     def reset(self) -> None:
         """Clear every buffer. Called at epoch start, alongside memory reset.
 
-        Memory and neighbours must reset together: a neighbour buffer that
+        Memory and neighbors must reset together: a neighbor buffer that
         survives into a fresh epoch would point at entity states that no longer
         exist, and the ages would be computed against a memory table that has
         been zeroed.
         """
-        self.neighbour.fill(-1)
+        self.neighbor.fill(-1)
         self.ts_ms.fill(0)
         self.cursor.fill(0)
         self.filled.fill(0)
@@ -127,7 +127,7 @@ class TemporalNeighborStore:
         within = np.arange(n_sorted.size, dtype=np.int64) - starts[run_id]
 
         slot = (self.cursor[n_sorted] + within) % self.size
-        self.neighbour[n_sorted, slot] = others[order]
+        self.neighbor[n_sorted, slot] = others[order]
         self.ts_ms[n_sorted, slot] = times[order]
 
         counts = np.bincount(nodes, minlength=self.num_nodes)
@@ -137,17 +137,17 @@ class TemporalNeighborStore:
     def sample(
         self, seeds: IntArray, before_ts_ms: IntArray, fanout: int
     ) -> tuple[IntArray, IntArray, IntArray]:
-        """The most recent neighbours STRICTLY earlier than each seed's cutoff.
+        """The most recent neighbors STRICTLY earlier than each seed's cutoff.
 
-        Returns `(seed_position, neighbour, edge_ts_ms)` as flat arrays.
+        Returns `(seed_position, neighbor, edge_ts_ms)` as flat arrays.
 
         The strict `<` is the whole point and it is a comparison on the stored
         timestamp, not a guess from insertion order. PyG's `NeighborLoader`
         cutoff is `<=` (verified against 2.8.0), which would admit the seed's own
-        authorization into its own neighbourhood -- fatal for a model whose job
+        authorization into its own neighborhood -- fatal for a model whose job
         is to decide that authorization before it completes.
         """
-        rows = self.neighbour[seeds]                 # [S, size]
+        rows = self.neighbor[seeds]                  # [S, size]
         times = self.ts_ms[seeds]                    # [S, size]
         valid = (rows >= 0) & (times < before_ts_ms[:, None])
 
@@ -168,14 +168,14 @@ class TemporalNeighborStore:
 
     def bytes_held(self) -> int:
         return (
-            self.neighbour.nbytes
+            self.neighbor.nbytes
             + self.ts_ms.nbytes
             + self.cursor.nbytes
             + self.filled.nbytes
         )
 
     def coverage(self) -> float:
-        """Fraction of entities with at least one recorded neighbour."""
+        """Fraction of entities with at least one recorded neighbor."""
         return float((self.filled > 0).mean())
 
 
@@ -184,7 +184,7 @@ class RelationStores:
     """One `TemporalNeighborStore` per message-passing relation key.
 
     Keyed by the RECEIVER type: `stores[(src, rel, dst)]` is indexed by `dst`
-    entities and holds `src` neighbours, which is the direction the conv needs.
+    entities and holds `src` neighbors, which is the direction the conv needs.
     """
 
     stores: dict[tuple[str, str, str], TemporalNeighborStore]

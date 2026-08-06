@@ -15,7 +15,7 @@ model reached **AUC-PR 0.4279** on a strictly forward-in-time test split
 (row-bootstrap CI [0.381, 0.473]; ROC 0.864; recall 0.451 at 0.1% FPR).
 
 **No temporal leak was found.** Three passes checked, by executing the code
-rather than reading docstrings: the neighbour sampler is strictly `t < t_seed`,
+rather than reading docstrings: the neighbor sampler is strictly `t < t_seed`,
 memory is read before written, the encoder is fit on the train window only,
 label-timing columns are refused by an enforced contract, and the test pass runs
 under `no_grad`. A positive control — a *non-causal* device fraud count — scores
@@ -91,7 +91,7 @@ So the earlier claim that "the R-GCN's contribution is propagating memory, not
 topology" is **not established**. It remains the most plausible reading of the
 matched pairs, and it is now a hypothesis with a stated test (§4), not a finding.
 
-- The best arm is also mislabelled: **`raw_relational` is not memory-free.** It
+- The best arm is also mislabeled: **`raw_relational` is not memory-free.** It
   sets `use_memory=False` but `relational_reads_memory=True`, routing the seed's
   own memory to the head through the relational block.
 

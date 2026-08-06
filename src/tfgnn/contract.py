@@ -119,7 +119,7 @@ RELATION_KEYS: Final[tuple[tuple[str, str, str], ...]] = (
 #: MEASURED (section 3.4): transactions whose owning Party shares an identity
 #: attribute with another Party run at 0.99x-1.14x the base fraud rate. Three of
 #: the four channels are indistinguishable from base. The r4 design put these at
-#: the centre of the model; the data says they are decoration. They stay
+#: the center of the model; the data says they are decoration. They stay
 #: buildable so the claim is testable, and off so they cost nothing.
 OPTIONAL_RELATION_KEYS: Final[tuple[tuple[str, str, str], ...]] = (
     ("Card", "same_account", "Card"),

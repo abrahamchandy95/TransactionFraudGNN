@@ -122,7 +122,7 @@ that `-1.0` is a legal REFUND amount and is the stated reason `SENTINEL_GROUPS`
 exists, and the same proposal prescribes `log1p` at export, which is undefined
 at `-1`. Detectability is supplied instead by the generator gate
 `min(amount) > 0` plus the stream's `row_block_written` column (§9.4). The day
-refunds are modelled, `is_refund` is added in the same commit and the gate moves.
+refunds are modeled, `is_refund` is added in the same commit and the gate moves.
 
 ### 1.2 `split_id` domain `{0,1,2,3}` — **[MITIGATED]**
 
@@ -403,7 +403,7 @@ two lenses proposed `ADD UNDIRECTED EDGE Card_Same_Holder` / `Card_Same_Entity_C
 / `Card_Shares_*_Card`, and the precedent they cited refutes them —
 `gsql/export/export_graph_edges.gsql:77-80` says in terms that
 `Party_Shares_Device` / `Party_Shares_IP` are "NOT database edge types. Each is
-derived HERE, per page ... The schema is untouched." Materialising them as
+derived HERE, per page ... The schema is untouched." Materializing them as
 physical UNDIRECTED edges with no DISCRIMINATOR also puts them on the `(FROM, TO)`
 upsert key this repo already paid for on `Has_Interaction_With_Merchant`, so a
 per-edge `build_id` cannot detect a stale row — it is silently overwritten — and
@@ -416,8 +416,8 @@ each new type would need its own reset path in a lifecycle layer that r4 deletes
 | `Card_Card`, `Merchant_Merchant` | The operative reason on record must be **LEAKAGE, not utility**: their `weight` is a per-BUILD count with no per-event time, so **no** sampler filter can make them cutoff-correct (`NOT_TIME_FILTERABLE`). `schema_spec.py` is explicit that the utility argument (92% dense, 628 of 629 components isolated pairs) expires if merchant churn is fixed upstream — and 1,027 → ~25,000 merchants **is** that fix, so the utility argument must not be the one on record. Independently, at r4 scale the projection is arithmetically impossible: the top merchant alone reaches ~25,009 cards, i.e. `C(25009,2) ≈ 3.13e8` pairs from one merchant |
 | `Community`, `Has_Community` | hold WCC/Louvain output; nothing writes them; `cid` depended on `getvid` and was never stable across reloads |
 | `Merchant_Category`, `Merchant_Assigned` | §2.3 |
-| `Has_Interaction_With_Merchant` | its stated job was to be the cutoff guard for the two projections, which are gone. Its remaining attributes are the refused shape (`txn_count` / `total_amount` summarise the WHOLE window; `schema_spec.py:61-67`'s residual case 1), and it declares no DISCRIMINATOR so `(FROM, TO)` collapses multiple writes. Its one useful column, `home_distance_km`, moves to a generator-emitted pair file (§9.1) joined into the stream by `(card_number, merchant_id)` |
-| `Card_Merchant_Transaction` | **[PICKED]** against "keep declared, deliberately unloaded". Deleted outright: it carries its own duplicate `split_id`, `is_online`, `use_chip` and `error`, so keeping it declared ships r4 with two inconsistent representations of one fact; it has no consumer (the card↔merchant neighbourhood is in-process); and r4 is already a drop-and-recreate, so "declared avoids a migration" buys nothing |
+| `Has_Interaction_With_Merchant` | its stated job was to be the cutoff guard for the two projections, which are gone. Its remaining attributes are the refused shape (`txn_count` / `total_amount` summarize the WHOLE window; `schema_spec.py:61-67`'s residual case 1), and it declares no DISCRIMINATOR so `(FROM, TO)` collapses multiple writes. Its one useful column, `home_distance_km`, moves to a generator-emitted pair file (§9.1) joined into the stream by `(card_number, merchant_id)` |
+| `Card_Merchant_Transaction` | **[PICKED]** against "keep declared, deliberately unloaded". Deleted outright: it carries its own duplicate `split_id`, `is_online`, `use_chip` and `error`, so keeping it declared ships r4 with two inconsistent representations of one fact; it has no consumer (the card↔merchant neighborhood is in-process); and r4 is already a drop-and-recreate, so "declared avoids a migration" buys nothing |
 | `Card_Send_Transaction`, `Transaction_To_Merchant` (+ reverses) | **KEPT**, not deleted. See §10 on the vertex-to-edge migration |
 
 ### 4.2 `(card, transacted, merchant)` / `(merchant, rev_transacted, card)`
@@ -686,7 +686,7 @@ types. The encoder input is **2-dim**, `[log1p(clamp(age,0,MAX_AGE)) * seen, see
 Layer count 2 is the decision: the contagion path
 `Card <- Merchant <- cohort-card` is exactly 2 hops, and a 3rd hop
 (`c -> M -> c2 -> M''`) tells you where the cohort went, which is diffuse, while
-re-opening the neighbourhood explosion Stage 2 had to cap. 2-vs-3 is §11.
+re-opening the neighborhood explosion Stage 2 had to cap. 2-vs-3 is §11.
 
 ### 6.3 `raw_msg` and `raw_dim`
 
@@ -762,7 +762,7 @@ TRAIN mode `last_update` lags by one appearance, so `phi(age_c)` is a noisy,
 mode-dependent version of `row_card_gap_seconds`, which the same row carries
 exactly. That is a train/serve mismatch rather than a leak — it depresses the
 score and scrambles attribution. They stay in the **attention** module
-regardless: there, per-neighbour `last_update` is the only recency available.
+regardless: there, per-neighbor `last_update` is the only recency available.
 
 ### 6.5 The 11 row-temporal columns, pre-registered
 
@@ -929,7 +929,7 @@ correlates with lateness in a calendar-split stream. Two mandatory pieces:
 
 - A **`memory_seen` bool buffer** per node, set on first `update_state`. A
   refuter's missed item, and it is the cheapest thing in the design: one lens's
-  own D3d defence appeals to "its `memory_seen=0` flag" as though it exists, and
+  own D3d defense appeals to "its `memory_seen=0` flag" as though it exists, and
   `grep` over `src/` finds no such thing. `last_update == 0` is ambiguous with a
   legitimate stamp and indistinguishable from a genuinely quiet card.
 - Every time-encoder input is the 2-dim pair
@@ -940,14 +940,14 @@ correlates with lateness in a calendar-split stream. Two mandatory pieces:
   rows saturate. **If a large share of PAIR gaps exceed it, the cap is erasing the
   long-dormant-relationship signal the contagion mechanism depends on** and must
   be raised or made per-relation.
-- **Do NOT initialise `last_update` from `Card.first_seen_unix_time`.** It looks
+- **Do NOT initialize `last_update` from `Card.first_seen_unix_time`.** It looks
   safe (for a node's own first event `first_seen == t`, so age reads 0) and breaks
-  once the static Card↔Card relations enter the neighbourhood: a ring-mate card
-  that has never transacted becomes a sampled neighbour, its `last_update` holds a
+  once the static Card↔Card relations enter the neighborhood: a ring-mate card
+  that has never transacted becomes a sampled neighbor, its `last_update` holds a
   **future** `first_seen`, `now - last_update` goes negative, and the existing
   `.clamp(min=0)` converts a future read into "just active" — the freshest
   possible value. Clamp-at-`MAX_AGE` is the right answer: a never-active
-  neighbour reads maximally stale, which is true.
+  neighbor reads maximally stale, which is true.
 
 ### 7.4 Ordering tripwires
 
@@ -983,8 +983,8 @@ correlates with lateness in a calendar-split stream. Two mandatory pieces:
   (`last_update - t`), not a future edge, and citing one defect as evidence for
   another is the wrong-artifact-attribution error this repo names as its cardinal
   sin. Keep the assert anyway — it is one comparison, and with static relations in
-  the neighbourhood the negative case is reachable by the `first_seen`
-  initialisation path in §7.3.
+  the neighborhood the negative case is reachable by the `first_seen`
+  initialization path in §7.3.
 
 ### 7.5 The mid-epoch mode switch
 
@@ -1038,7 +1038,7 @@ which is why §7.4's tripwires must be exhaustive and why D7.1 becomes a gate.
   only its membership set changes. Assert `untimed_sampled_relation_count == 0`.
   Redefining the group is not bookkeeping: keeping r3's set would assert the
   filter on the relations that no longer need it and omit it on the ones that do.
-- **D3b** survives, satisfied structurally: memory and the neighbourhood are read
+- **D3b** survives, satisfied structurally: memory and the neighborhood are read
   **before** `update_state` and `insert`.
 - **D3d** survives and gains an assertion: `memory.memory` must be a **buffer**,
   not an `nn.Parameter`, and must not appear as a gradient leaf in
@@ -1089,7 +1089,7 @@ which is why §7.4's tripwires must be exhaustive and why D7.1 becomes a gate.
     may be exported, written to a TigerGraph vertex attribute, or joined onto a
     transaction row.** `LinkHead`, `objective == "link"`, `entity_embeddings()` and
     `replay_with_snapshots` are **removed, not merely unused**; leaving
-    `objective="link"` as a live switch means the model can silently optimise
+    `objective="link"` as a live switch means the model can silently optimize
     something else. Note that D5 must be recorded as **retired**, not as "a
     legitimate declared override": `model.py`'s `*** 4a DELIBERATELY BREAKS D5 ***`
     framing only made sense while a D5-compliant sibling arm existed to be
@@ -1235,7 +1235,7 @@ which is why §7.4's tripwires must be exhaustive and why D7.1 becomes a gate.
   must plant households, offices and shared-landline noise at a declared rate, and
   emit a benign-co-use group diagnostic. Gate: **`P(ring member | shares a device) < 0.05`**
   and the same for each other kind. A refuter's missed item, aimed at the lens's
-  own centrepiece relation.
+  own centerpiece relation.
 - **D-N7 (`split_id` domain and the loss mask).** §1.2.
 - **D-N8 (`stream_seam_violations` and the ordering gate set).** §7.4.
 - **D-N9 (test is read once, and the six sub-windows are one report).** The pivot
@@ -1407,7 +1407,7 @@ undefined and writes true zeros explicitly.
 ### 9.5 Distribution parameters
 
 **Merchants (25,000).** Reach is the constraint; volume follows.
-Implement as a **finite rank-Zipf normalised by the generalised harmonic
+Implement as a **finite rank-Zipf normalized by the generalized harmonic
 `H(s, 25000)`, never by `zeta(s)`.** The load-bearing catch, and it is correct:
 `numpy.random.zipf(a)` samples `P(k) ∝ k^-a / zeta(a)`, so `a = 2.0` puts
 `1/zeta(2) = 60.8%` of all draws on rank 1 and `a = 2.5` puts `74.5%` there —
@@ -1425,7 +1425,7 @@ parameter, not derived. Additional gates: `top_merchant_txn_share < 0.15`.
 **Say in the report** that real top-merchant household reach is far higher (US
 panel data puts the largest grocer near 90% of households annually), so 8–12% is a
 **deliberate understatement** chosen to keep the graph non-degenerate — a
-modelling choice, not a measured fact. Physical merchants are restricted to the
+modeling choice, not a measured fact. Physical merchants are restricted to the
 card's home city plus a ~5% out-of-area tail, which is what makes
 `pair_home_distance_km` informative.
 
@@ -1438,11 +1438,11 @@ has 39.6 transactions across 27 pairs (1.47/pair), while the category table's
 subscription rate of 17 would consume 43% of that card's entire budget from one
 merchant. **Resolution: repeat rate is conditioned on card intensity, and the
 repertoire size is solved per card**, with the manifest recording realized
-first-visit share rather than a nominal 27. The sigmas are **modelling choices**
+first-visit share rather than a nominal 27. The sigmas are **modeling choices**
 and must be reported as such.
 
 **Cards (~260,000) and parties (200,000).** 1.33 cards/party (75/19/5/1% at
-1/2/3/4–6) — a **modelling choice** representing one issuer's share of a wallet,
+1/2/3/4–6) — a **modeling choice** representing one issuer's share of a wallet,
 not a population figure (real US adults hold ~3.8 credit cards). Two-state Markov
 dormancy; 18% closed mid-window (14 points routine, 4 points fraud-driven); 55%
 of cards opened before the stream starts, 45% during it.
@@ -1458,15 +1458,15 @@ parameter. Gate: realized total within 0.5% of 36M, recorded in the manifest.
 test 92 days. Row counts are **not** proportional to days, because the holiday
 multiplier puts Nov–Dec in both train (Y1) and test (Y2). `assert_cardinality`'s
 per-split histogram is compared to the manifest for **exact** equality — the
-dangerous direction is real training rows mislabelled 3, which silently shrinks
-the training set and reads as a modelling result, and only the exact count catches
+dangerous direction is real training rows mislabeled 3, which silently shrinks
+the training set and reads as a modeling result, and only the exact count catches
 it.
 
 **Seasonality.** Two-peak intra-day (peak:trough ≈ 15:1), intra-week with Fri/Sat
 highest, an annual Nov–Dec ramp peaking ~1.55 with a Dec 25 dip. **Fraud
 PREVALENCE is held flat** at 0.10–0.17% every month, with all 18 monthly values in
 the manifest: the holiday multiplier raises volume, not rate, so `split_id` cannot
-become a partial label proxy. **The split geometry is favourable and must not be
+become a partial label proxy. **The split geometry is favorable and must not be
 lost**: train contains the Nov–Dec Y1 peak and test contains the Nov–Dec Y2 peak,
 while warm-up and val contain none, so both fitted and scored windows see one
 holiday season. Record the boundaries and the multiplier curve so a future window
@@ -1485,7 +1485,7 @@ brief's shares. Two design points that are **not** free parameters:
   with **no** phone/name/DOB overlap, so ER leaves them singletons and they are
   reachable only via `shares_pii`. Both relations then carry distinct structure and
   neither is redundant.
-- **Contagion strength must be gated, not maximised.** Oracle check: score 1 if
+- **Contagion strength must be gated, not maximized.** Oracle check: score 1 if
   this card transacted at a merchant inside a compromise window strictly before
   this transaction, else 0. That oracle's test AUC-PR must be **under 0.35** and
   its precision **at or under 0.02**. If the relational mechanism is strong enough
@@ -1508,7 +1508,7 @@ brief's shares. Two design points that are **not** free parameters:
    inside the non-fraud percentiles for the same category; no level of any
    categorical has `P(fraud|level) > 0.10` unless that level is also carried by
    ≥100× as many legitimate rows. Decline-code lift is **allowed** at 1.4–1.6× (it
-   is real); 20× is a generator artefact.
+   is real); 20× is a generator artifact.
 5. **Not** place fraud amounts outside the legitimate mass: ~4.5% of **all** rows
    must be below $5.00 so a $1.00 probe is not a fraud flag, and bust-out terminal
    amounts must sit inside the card's own category-mix 99th percentile.
@@ -1524,7 +1524,7 @@ brief's shares. Two design points that are **not** free parameters:
    **same forward scan** that plants the mechanisms, so a bug computing it
    acausally would be silent; `card_row_temporal.gsql` is retained as a
    reconciliation on a sampled slice, and the sample size must be recorded (a
-   100k-row check covers 0.3% of 36M, which is a weak check honestly labelled
+   100k-row check covers 0.3% of 36M, which is a weak check honestly labeled
    rather than a strong one assumed).
 8. **Not** emit `is_fraud`-derived quantities anywhere except
    `data/corpus/diagnostics/`.
@@ -1554,7 +1554,7 @@ Each with the reason, so a future reader does not re-propose it.
 | `Payment_Transaction.fraud_mechanism` / `mechanism_group_id` / `contagion_source_merchant_id` / `days_since_exposure` | Direct decompositions of the label on the one object every consumer reads. Diagnostics parquet (§9.3), enforced by D-N5's three layers. A naming convention (`diag_*`) is a comment |
 | `Payment_Transaction.label_available_unix_time` / `label_resolution_status` / `label_available_event_seq` / `label_latency_days` / `split_id == 4` | §8.2 D-L1. `> 0` **is** the label |
 | `Card.ever_fraud`, `Card.fraud_count`, `Party.is_fraud`, `Resolved_Entity.fraud_count` | Leak rule 2, and structurally absent today ("DELIBERATELY NO `Party.is_fraud`"). An entity-level flag tells every transaction on that card whether the card was EVER fraudulent, including rows *before* the fraud and the legitimate ones after the dispute — which also undoes the 25%-continue-after-fraud rule |
-| `is_fraud` (or any function of it) in `raw_msg` | The single most destructive change available and the most natural-sounding ("the model should remember this card had a fraud"). `raw_msg` is written into `msg_store` and replayed into memory, so one labelled event contaminates that card's and that merchant's state for **every** subsequent event — a permanent leak, not a per-event one, with an excellent loss curve. Enforced by D5-R2 |
+| `is_fraud` (or any function of it) in `raw_msg` | The single most destructive change available and the most natural-sounding ("the model should remember this card had a fraud"). `raw_msg` is written into `msg_store` and replayed into memory, so one labeled event contaminates that card's and that merchant's state for **every** subsequent event — a permanent leak, not a per-event one, with an excellent loss curve. Enforced by D5-R2 |
 | `Device.blocked_unix_time`, `IP.blocked_unix_time`, `Device.is_fraud_device` | Deleted in r3; the account-takeover mechanism is the excuse someone will use to bring them back. A blocklist entry is written AFTER fraud is confirmed, so the flag is a function of the label and "will look like your best feature". If a real block timestamp ever arrives, every read must be gated on `blocked_unix_time > 0 AND < seed.unix_time`, and it still may not enter `endpoint_party_degree_at_onset` |
 | `Card.max_travel_velocity_kmh`, `Card.impossible_travel_count`, any per-card velocity column | Card-level aggregates against a per-transaction label: "this card had one suspicious hop at some point" cannot say WHICH row is fraud, and as a node feature the same value reaches every one of that card's rows unchanged. The permitted form is row-anchored, computed in the same forward scan as `row_card_gap_seconds` |
 | any new `*_count` / `*_total` / `*_amount` on `Card`, `Merchant`, `Party` | With no builds there is no cutoff to recompute them under, so any such attribute is a whole-corpus aggregate: "this card WILL make 1,880 transactions". This is the category the next reader will propose most, because `Card` and `Merchant` now have almost no attributes and that feels wrong. It is not wrong — the R-GCN's node input is the memory vector by design, and memory is the component whose job is per-entity state |
@@ -1565,18 +1565,18 @@ Each with the reason, so a future reader does not re-propose it.
 | `Party_Has_Std_City` / `_Postcode` / `_State` as PII co-use kinds | This is the direct answer to "a shared DEVICE is far stronger evidence than a shared CITY": the city relation is not down-weighted, it is **EXCLUDED**. `schema.gsql:1041` forbids them in the identity edge set because ~8,000 parties over a few dozen cities is ~100 parties per city; at 200,000 parties it is 25× worse. Admitting them would make the multi-hot a near-constant column and blow `endpoint_party_degree_at_onset` past the hub cap on every row. Geography's useful form already shipped and is **per-pair**: `pair_home_distance_km` |
 | four separate relation keys for the PII kinds | §4.5. `aggr="sum"` over three parallel edges is three times the magnitude with **no** representation of the conjunction that defines the ring mechanism |
 | `shared_endpoint_count` / `shared_device_count` / `shared_ip_count` on a derived edge | A whole-corpus count on a time-gated edge: two cards sharing a device in month 3 and a phone in month 16 carry `2` on an edge admitted at month 3. That is the `Has_Interaction_With_Merchant.txn_count` trap, on the ring channel, where the count is exactly the quantity that grows as the ring assembles. Replaced by per-seed aggregation over the long-format export (§4.5). It is also constant on `same_holder` (a card belongs to one party) |
-| `Has_Interaction_With_Merchant.txn_count` / `total_amount` as edge features | Both summarise the whole build window, not the pre-`t` history, and no sampler filter fixes it: filtering on `last_event_seq` deletes the pair's legitimate past, and `first_event_seq` admits the pair while leaving the counts window-wide. The causal substitute is `row_pair_txn_count` |
+| `Has_Interaction_With_Merchant.txn_count` / `total_amount` as edge features | Both summarize the whole build window, not the pre-`t` history, and no sampler filter fixes it: filtering on `last_event_seq` deletes the pair's legitimate past, and `first_event_seq` admits the pair while leaving the counts window-wide. The causal substitute is `row_pair_txn_count` |
 | `Resolved_Entity.connected_card_count` / `member_count` / `distinct_pii_count` in their declared form, and a per-row `row_entity_card_count` / `row_entity_pii_count` replacement | §8.3 D-N2, including the stated cost |
 | `nn.Embedding(num_cards, d)` or any learnable per-node ID embedding, including "just for cards with enough history" | D3d, and it is not merely a rule: 41.1% of test cards never appear in training, so a lookup table has **no row** for them — the architecture does not just leak, it does not function |
-| target/label encoding of `merchant_id`, category, `use_chip` or `error`; a learned merchant embedding; `merchant_id` one-hot | `fraud_proximity` in tabular clothing, and a 25,000-way identity is entity fingerprinting: `entity_scale.py` measured `avg_txn_amount` alone acting as a primary key for 14,363 cards, with train ROC-AUC rising 0.904 → 0.983 while test **fell** 0.896 → 0.829. The eight-arm era also measured the model routing around a missing feature by memorising merchant identity, so this is a known attractor. The category one-hot is the sanctioned substitute |
+| target/label encoding of `merchant_id`, category, `use_chip` or `error`; a learned merchant embedding; `merchant_id` one-hot | `fraud_proximity` in tabular clothing, and a 25,000-way identity is entity fingerprinting: `entity_scale.py` measured `avg_txn_amount` alone acting as a primary key for 14,363 cards, with train ROC-AUC rising 0.904 → 0.983 while test **fell** 0.896 → 0.829. The eight-arm era also measured the model routing around a missing feature by memorizing merchant identity, so this is a known attractor. The category one-hot is the sanctioned substitute |
 | category one-hot on the card↔merchant **edge** | Category is a property of the destination **node**. On the edge it is constant per merchant, which hands attention a low-cardinality merchant-identity proxy |
-| denormalising `row_amount_z` / `row_pair_txn_count` / `pair_home_distance_km` onto a 36M-edge relation | The stream tensor is built from the fact-table export joined to the row-temporal output (by `event_seq`) and the pair file (by `card_number` + `merchant_id`). Copying three columns onto 36M edges to save a pandas join is the coordinates mistake in a new costume: a join key is derivable from nothing and earns a copy, a derived feature is not |
+| denormalizing `row_amount_z` / `row_pair_txn_count` / `pair_home_distance_km` onto a 36M-edge relation | The stream tensor is built from the fact-table export joined to the row-temporal output (by `event_seq`) and the pair file (by `card_number` + `merchant_id`). Copying three columns onto 36M edges to save a pandas join is the coordinates mistake in a new costume: a join key is derivable from nothing and earns a copy, a derived feature is not |
 | `Merchant_Location.lat/lon` copied onto `Payment_Transaction`; cardholder position at time of purchase | Refused in r3 for coordinates specifically, and stronger at 36M rows and mean 2.53 locations (there is no single correct coordinate to copy). An issuer has no field for the holder's body, and in **generated** data such a coordinate is almost certainly drawn conditional on the fraud flag — a risk `schema.gsql:1156-1161` says is *higher* on a dataset you generate. `pair_home_distance_km` survives: it is a pair property, cannot fingerprint either endpoint, and the generator's own card-present mechanism (`popularity * exp(-miles/decay)`) makes it the generating mechanism rather than a leak |
-| `is_cross_border`, `currency_code`, `session_key`, `terminal_id`, `risk_score`, `chargeback_amount` / `reason_code` / `dispute_count`, `is_supervisable` | In order: a pair constant derivable from two country codes; a near-constant column at zero variance; a burst identifier that TGN memory plus `row_pair_gap_seconds` already represents and that is a fingerprint as an id; near 1:1 with `Merchant_Location` and used by no mechanism; a model output, which makes the dataset self-referential and in generated data is a function of the mechanism; post-hoc consequences of the label; fully derivable, so materialising it creates a second authority that can disagree with the boundary it came from |
+| `is_cross_border`, `currency_code`, `session_key`, `terminal_id`, `risk_score`, `chargeback_amount` / `reason_code` / `dispute_count`, `is_supervisable` | In order: a pair constant derivable from two country codes; a near-constant column at zero variance; a burst identifier that TGN memory plus `row_pair_gap_seconds` already represents and that is a fingerprint as an id; near 1:1 with `Merchant_Location` and used by no mechanism; a model output, which makes the dataset self-referential and in generated data is a function of the mechanism; post-hoc consequences of the label; fully derivable, so materializing it creates a second authority that can disagree with the boundary it came from |
 | `Payment_Transaction` migrated from a VERTEX to an EDGE, or moved out of TigerGraph entirely | One lens argued this on storage (36M vertices + 144M half-edges versus 72M half-edges) and on the model API (the TGN's unit of work is literally an edge). Refused for r4: the deletion silently orphans `card_row_temporal.gsql` — the GSQL producer of the +0.3482 block that is the project's only result — plus `card_interval_max.gsql`, `card_home_distance.gsql`, `export_transaction_rows.gsql`, `assert_cardinality.gsql` and `assert_edge_stamp.gsql`, and the proposal named no replacement producer while citing that very file's header as authority for two new columns "free off the same scan". `assert_edge_stamp` matters especially: it exists **solely** to prove `edge_event_seq == Payment_Transaction.event_seq`, and its own header says that proof is not skippable because three cutoff predicates were switched to read `edge_event_seq`. Remove the vertex and the only verifier of that premise is gone, silently. The underlying question is legitimate and is §11 |
 | `Ctl_Model_Run` vertex / `Ctl_Feature_Snapshot` fields | §5 |
 | `edge_time_basis` on the PII edges | §4.6, item 3 |
-| `Party_Resolved_As.visible_from_event_seq` / `visible_from_unix_time` | §3: a scalar on a star hub cannot express pairwise co-resolvability. Also mis-declared as `rgcn_edge_feature`: `phi(t - last_update[src])` is a function of the neighbour's **memory age**, not of the edge's own stamp, so a static relation's stamp is consumed by the admission predicate and by nothing else |
+| `Party_Resolved_As.visible_from_event_seq` / `visible_from_unix_time` | §3: a scalar on a star hub cannot express pairwise co-resolvability. Also mis-declared as `rgcn_edge_feature`: `phi(t - last_update[src])` is a function of the neighbor's **memory age**, not of the edge's own stamp, so a static relation's stamp is consumed by the admission predicate and by nothing else |
 | `Party.ring_id` / `household_id` / `is_mule` / `true_identity_id` | A generator-known grouping stamped on a resident vertex. The ring is supposed to be DISCOVERED by ER (document rings) or by `shares_pii` (infrastructure rings); handing over the grouping makes both relations decoration and the reported number measures the generator. Diagnostics only, and the derived ground-truth adjacency must **never** be exported as a relation — it is the fraud plan expressed as edges with no observability time at all |
 
 ---
@@ -1632,7 +1632,7 @@ Each with the reason, so a future reader does not re-propose it.
    input projection, and the paper's TGN uses identity, so the swap must be
    **reported as an architecture change** rather than absorbed. Settled by a paired
    run at fixed seed with only the message module swapped. `raw_msg`'s
-   normalisation is not optional either way — no `Linear` repairs a 4.7e7-magnitude
+   normalization is not optional either way — no `Linear` repairs a 4.7e7-magnitude
    input.
 9. **`LastAggregator` versus `MeanAggregator`.** `LastAggregator` picks the max-`t`
    message per node via `scatter_argmax`, so once `t` is seconds two same-second

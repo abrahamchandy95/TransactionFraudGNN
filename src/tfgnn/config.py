@@ -1,7 +1,7 @@
 """Project paths and YAML configuration loading.
 
 Paths anchor to the repository root, never to the shell's cwd. Relative paths in
-configuration resolve against the root; absolute paths are honoured untouched, so
+configuration resolve against the root; absolute paths are honored untouched, so
 pointing an output directory at scratch space on another machine works.
 """
 

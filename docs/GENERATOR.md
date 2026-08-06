@@ -211,7 +211,7 @@ records which.
 
 **The in-database side of that choice is now written.** The r3
 `export_graph_edges.gsql` was deleted rather than patched: its derived co-use
-branches produced **Party→Party** co-use, which r4 retires in favour of Card↔Card,
+branches produced **Party→Party** co-use, which r4 retires in favor of Card↔Card,
 and it carried a live `Party_Is_Merchant` branch for an edge r4 deletes. Its one
 `relation` parameter is replaced by **three per-relation queries**, one per file
 above, each emitting exactly the columns in the table —
@@ -372,7 +372,7 @@ card-testing mechanism, so the discarded events are the informative ones.
 ## 4. Distribution parameters
 
 Every parameter below is marked **[MEASURED]** (it came from the old corpus or from
-arithmetic), **[CHOICE]** (a modelling decision, to be reported as such), or
+arithmetic), **[CHOICE]** (a modeling decision, to be reported as such), or
 **[FITTED]** (its value is whatever satisfies a named gate, and the gate is the
 authority).
 
@@ -381,7 +381,7 @@ authority).
 **25,000 merchants, up from 1,027 [MEASURED, old corpus]. Reach is the constraint;
 volume follows.**
 
-Implement as a **finite rank-Zipf normalised by the generalised harmonic
+Implement as a **finite rank-Zipf normalized by the generalized harmonic
 `H(s, 25000)`, never by `zeta(s)`.** This is the single most important
 implementation note in this file:
 
@@ -414,7 +414,7 @@ Additional gate: `top_merchant_txn_share < 0.15`.
 **Say in the report that 8–12% is a deliberate understatement [CHOICE].** Real
 top-merchant household reach is far higher — US panel data puts the largest grocer
 near 90% of households annually. 8–12% is chosen to keep the graph non-degenerate,
-which is a modelling decision in the model's favour and must be declared as one.
+which is a modeling decision in the model's favor and must be declared as one.
 
 Physical merchants are restricted to the card's home city plus a ~5% out-of-area
 tail [CHOICE]. That is what makes `pair_home_distance_km` informative, and it is
@@ -471,7 +471,7 @@ check.
 real US adults hold ~3.8 credit cards. Say so; a reader who reads 1.33 as a
 population statistic will read the ring sizes wrong too.
 
-The churn split is a leak-control parameter, not flavour. Because 4 of 18 churn
+The churn split is a leak-control parameter, not flavor. Because 4 of 18 churn
 points are fraud-driven, a **`Card_Reissued_From` edge is refused**: it would be a
 partial label proxy for the predecessor card's label. Person-level continuity
 reaches the model as `same_holder`, with no reason attached — which is what a real
@@ -521,7 +521,7 @@ read off the date. Hour-of-day and day-of-week survive as sin/cos features;
 by calendar time, test lands in Oct–Dec Y2 and month-of-year separates the splits
 almost perfectly.
 
-**The split geometry is favourable and must not be lost.** Four UTC boundaries in
+**The split geometry is favorable and must not be lost.** Four UTC boundaries in
 the manifest:
 
 | split | `split_id` | days | holiday peak |
@@ -540,8 +540,8 @@ Two consequences:
 - **Row counts are NOT proportional to days**, because the holiday multiplier puts
   Nov–Dec in both train (Y1) and test (Y2). `assert_cardinality`'s per-split
   histogram is compared to the manifest for **exact** equality. The dangerous
-  direction is real training rows mislabelled `3`, which silently shrinks the
-  training set and reads as a modelling result; only the exact count catches it.
+  direction is real training rows mislabeled `3`, which silently shrinks the
+  training set and reads as a modeling result; only the exact count catches it.
 - `split_id` domain is `{0,1,2,3}` and every check on it is **set membership**, not
   an ordered comparison. `3` sorts above `test`, so every surviving `split_id > k`
   idiom silently changes meaning — `src/tfgnn/stage4/stream.py` filters
@@ -593,7 +593,7 @@ gives the window; `card_exposure` gives one row per exposed card with
 which is why the file is per-exposure rather than per-fraud, and it is what makes
 `contagion_path_reach` computable at all.
 
-**Gate — contagion strength must be GATED, not maximised.** Oracle: score 1 if this
+**Gate — contagion strength must be GATED, not maximized.** Oracle: score 1 if this
 card transacted at a merchant inside a compromise window strictly before this
 transaction, else 0. That oracle's **test AUC-PR must be under 0.35 and its
 precision at or under 0.02.** If a 2-hop reach solves the task, the model measures
@@ -702,7 +702,7 @@ FIXED in `gsql/aggregates/card_row_temporal.gsql`:**
 
 **Gates.** `amount` alone must have single-column test AUC-PR **< 0.010**;
 decline-code lift is **allowed at 1.4–1.6×** because it is real, and 20× is a
-generator artefact.
+generator artifact.
 
 ### 5.4 Bust-out (10%)
 
@@ -716,7 +716,7 @@ r4.
 
 **What must be written.** `opened_unix_time` drawn independently of `is_fraud` for
 legitimate cards (§4.3); terminal amounts **inside the card's own category-mix 99th
-percentile**, so the mechanism is a change in the card's behaviour rather than an
+percentile**, so the mechanism is a change in the card's behavior rather than an
 out-of-distribution amount; `bust_out` diagnostics.
 
 **Gate.** D7.1: card age carrying more than ~5% of gain on the null-structure

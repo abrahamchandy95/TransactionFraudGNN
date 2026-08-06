@@ -18,7 +18,7 @@ node's first appearance -- feeds the encoder the raw epoch.
 
 The fix is to encode `[log1p(clamp(dt, 0, MAX_AGE_MS)) * seen, seen]`:
 
-* `clamp(min=0)` so a negative delta cannot arise from a neighbour whose state
+* `clamp(min=0)` so a negative delta cannot arise from a neighbor whose state
   is stamped in the future,
 * `clamp(max=MAX_AGE_MS)` so a never-active entity reads *maximally stale*,
   which is true, rather than wrapping to something arbitrary,

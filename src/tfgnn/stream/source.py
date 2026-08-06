@@ -10,12 +10,12 @@ stream cost the same to iterate.
 That matters for more than tidiness. A TGN's memory at event *n* depends on
 event *n-1*, so **every event must be visited, in order** -- but "visited in
 order" is a *streaming* requirement, not a *download* requirement. Those two
-were conflated in the previous design, which materialised the corpus to Parquet
+were conflated in the previous design, which materialized the corpus to Parquet
 before the first batch could run.
 
 LOCKSTEP PAGING, AND WHY NO NEW GSQL IS NEEDED
 -----------------------------------------------
-The event export is deliberately normalised: `tfgnn_export_transactions_page`
+The event export is deliberately normalized: `tfgnn_export_transactions_page`
 carries the row features and `tfgnn_export_event_relations_page` carries the
 endpoints. Both take the SAME `(after_event_seq, after_transaction_id)` cursor,
 both order by `(event_seq, transaction_id)`, and both advance the cursor by
@@ -29,7 +29,7 @@ WHAT IS AND IS NOT CACHED
 -------------------------
 A TGN needs several epochs, and re-paging 43.8M events from REST every epoch
 would be absurd. `CachedStreamSource` replays Parquet written by a previous pass.
-The cache is an **optimisation, not the architecture**: `StreamSource` alone is
+The cache is an **optimization, not the architecture**: `StreamSource` alone is
 sufficient, and at serving time there is no cache at all -- one authorization is
 one `tfgnn_get_temporal_context` call.
 """
@@ -225,7 +225,7 @@ class CachedStreamSource(StreamSource):
 
     Reads with `iter_batches`, so the cache is streamed off disk rather than
     loaded whole -- the same O(page_size) property as the remote source. This is
-    what makes epochs 2..N cheap without reintroducing a full materialisation.
+    what makes epochs 2..N cheap without reintroducing a full materialization.
     """
 
     snapshot: Path
@@ -285,7 +285,7 @@ class CachedStreamSource(StreamSource):
         So the whole table is sorted once here. That is O(events) resident and
         is the one place the cached path gives up the streaming property. It is
         a property of the CACHE, not of the design: `RemoteStreamSource` sorts
-        each page as it arrives, in cursor order, and never materialises.
+        each page as it arrives, in cursor order, and never materializes.
         """
         self._load_sidecars()
         keep = [c for c in contract.TRANSACTION_COLUMNS if c != "event_time"]

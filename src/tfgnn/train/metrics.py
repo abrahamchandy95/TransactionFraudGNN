@@ -15,7 +15,7 @@ and `paired_delta` is what turns a difference into a statement.
 
 WHY recall@FPR AND precision@k
 -------------------------------
-AUC-PR summarises the whole curve, but a blocking model operates at exactly one
+AUC-PR summarizes the whole curve, but a blocking model operates at exactly one
 threshold, chosen by how many authorizations an issuer is willing to decline in
 error. Those are the numbers a payments team acts on:
 
@@ -160,7 +160,7 @@ def recall_at_fpr(labels: FloatArray, scores: FloatArray, fpr: float) -> float:
     TIE-SAFE, and that is not a detail. The obvious implementation --
     `threshold = quantile(neg, 1-fpr)` then `(pos >= threshold).mean()` -- is
     wrong whenever the threshold lands inside a run of equal scores, because
-    every tied negative is also admitted and the realised FPR is far above the
+    every tied negative is also admitted and the realized FPR is far above the
     requested one. A CONSTANT scorer is the extreme case: the threshold IS the
     constant, every positive passes, and the function returns **recall 1.0 at an
     actual FPR of 100%**. This repo shipped exactly that: the recency and

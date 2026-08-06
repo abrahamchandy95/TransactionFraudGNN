@@ -3,8 +3,8 @@
     for each batch of transactions, in non-decreasing event order:
 
       1. READ  memory for the batch's entity endpoints, as it stood before them
-      2. sample each seed's typed neighbourhood, every edge strictly earlier
-      3. R-GCN over those neighbours, whose node features ARE their memory
+      2. sample each seed's typed neighborhood, every edge strictly earlier
+      3. R-GCN over those neighbors, whose node features ARE their memory
       4. logit = head([row features, memory slots, relational slots, masks])
       5. WRITE memory and insert the new edges -- only now do these events exist
 
@@ -91,7 +91,7 @@ class Batch:
     #: model by comparing it to a baseline that cheats.
     #: It is NEVER a feature: contract.FORBIDDEN refuses label_available_ts_ms.
     label_available_ts_ms: Tensor
-    #: Sampled neighbourhood: node features are gathered by the caller.
+    #: Sampled neighborhood: node features are gathered by the caller.
     n_id: dict[str, Tensor]
     edge_index: dict[RelationKey, Tensor]
     edge_attr_ms: dict[RelationKey, Tensor]
@@ -129,7 +129,7 @@ class FusedFraudModel(nn.Module):
 
         # When the relational half does not read memory it needs *some* node
         # input. A per-TYPE embedding (not per node) keeps the model inductive:
-        # a learnable per-node id embedding cannot generalise to a card unseen
+        # a learnable per-node id embedding cannot generalize to a card unseen
         # in training, and 41% of test cards were unseen in the previous era's
         # measurement.
         self.type_embedding = nn.ParameterDict(
@@ -197,14 +197,14 @@ class FusedFraudModel(nn.Module):
             )
         memory_block = torch.cat(mem_slots, dim=-1)
 
-        # ---- 2-3. the relational half over the sampled neighbourhood ----
+        # ---- 2-3. the relational half over the sampled neighborhood ----
         x_dict: dict[str, Tensor] = {}
         for node_type in cfg.memory_node_types:
             n_id = batch.n_id[node_type]
             if cfg.relational_reads_memory:
-                # The neighbours' memory, with their own pending messages
+                # The neighbors' memory, with their own pending messages
                 # applied -- the same differentiable read the seeds get, so a
-                # neighbour's state is as current as the stream allows and the
+                # neighbor's state is as current as the stream allows and the
                 # gradient reaches the GRU through the relational half too.
                 x_dict[node_type] = self.memory.updated_state(n_id)[0]
             else:

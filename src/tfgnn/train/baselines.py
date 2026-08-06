@@ -96,7 +96,7 @@ def _causal_last_fraud(stream: Stream) -> IntArray:
 def recency_score(stream: Stream, halflife_days: float = 7.0) -> FloatArray:
     """"Has this entity had a confirmed fraud recently?", decayed.
 
-    The direct operationalisation of section 3.1's measurement. Half-life of 7
+    The direct operationalization of section 3.1's measurement. Half-life of 7
     days because 93.2% of compromised cards finish their run inside 7 days.
     """
     last = _causal_last_fraud(stream)
@@ -133,7 +133,7 @@ def persistence_score(stream: Stream) -> FloatArray:
 
 
 def edgebank_score(stream: Stream, window_days: float | None = 30.0) -> FloatArray:
-    """Pure memorisation: 1.0 if this entity is in the "known bad" set, else 0.0.
+    """Pure memorization: 1.0 if this entity is in the "known bad" set, else 0.0.
 
     Poursafaei et al. (NeurIPS 2022) showed this parameter-free heuristic matches
     or beats trained temporal GNNs on standard benchmarks. `window_days=None` is

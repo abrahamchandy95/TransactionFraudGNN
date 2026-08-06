@@ -2,7 +2,7 @@
 
 One supervised graph neural network reads a payment authorization and returns a
 fraud logit. It fuses a **TGN memory** over the per-entity event stream with a
-typed **R-GCN** over each transaction's temporal neighbourhood, and it is trained
+typed **R-GCN** over each transaction's temporal neighborhood, and it is trained
 on the fraud label directly. The scoring moment is the authorization *request* —
 before the response exists — so the model can decline it.
 
@@ -16,7 +16,7 @@ client, the dataset build, the model, and the training loop.
 ## Read this first
 
 **[`docs/STREAMING.md`](docs/STREAMING.md)** — how the pipeline scales: batched
-API paging, bounded state, and why the neighbourhood needs no per-batch sampling
+API paging, bounded state, and why the neighborhood needs no per-batch sampling
 call. **[`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md)** — the live
 install and the measured cost of the instance.
 
@@ -47,8 +47,8 @@ for each batch of transactions, in non-decreasing event order:
 
   1. READ   memory for the batch's Card / Merchant / Device endpoints,
             with each entity's PENDING message applied  (this is the gradient path)
-  2. SAMPLE each seed's typed neighbourhood, every edge STRICTLY earlier
-  3. R-GCN  HeteroConv over those neighbours — whose node features ARE their memory
+  2. SAMPLE each seed's typed neighborhood, every edge STRICTLY earlier
+  3. R-GCN  HeteroConv over those neighbors — whose node features ARE their memory
   4. HEAD   logit = MLP([row features, memory slots + masks, relational slots])
   5. COMMIT flush pending messages into state, store this batch's messages
 ```
@@ -80,7 +80,7 @@ differ from another by an accidental code difference.
 There is no XGBoost in this repository and no tabular baseline — a deliberate
 project decision. What replaces it is harder to beat and needs no training:
 `src/tfgnn/train/baselines.py` implements a decayed recency counter, TGB's
-moving-average persistence, and EdgeBank memorisation, all strictly causal under
+moving-average persistence, and EdgeBank memorization, all strictly causal under
 the label-availability clock.
 
 **If the fused model does not clear all three on AUC-PR with a non-overlapping
@@ -99,7 +99,7 @@ Temporal correctness is **structural** here, not a predicate someone can forget:
 | guarantee | what enforces it |
 |---|---|
 | a transaction cannot enter the state that scores it | `EventMemory` stores a message at commit and consumes it at the *next* batch touching that node |
-| no future edge enters a neighbourhood | `TimedCSR.sample_last` uses `searchsorted(..., side="left")` — a strict `<` |
+| no future edge enters a neighborhood | `TimedCSR.sample_last` uses `searchsorted(..., side="left")` — a strict `<` |
 | batches never run out of order | `StreamGuard.check` compares batch *N* to batch *N−1*, not just within the batch |
 | an equal-millisecond group is never split across batches | `splits.batch_boundaries` extends each batch to the end of its group |
 | immature labels never reach the loss | `splits.supervised_mask` requires `label_known` **and** availability by the as-of clock |
@@ -121,7 +121,7 @@ batch, and warm-up rows were silently dropped and simultaneously miscounted.
   `num_nodes`-entry Python dict indexed via `.tolist()`. Measured 11.9× slower on
   MPS than CPU.
 - `NeighborLoader(time_attr=...)`'s cutoff is **`<=`, inclusive** — the seed's own
-  authorization would enter its own neighbourhood. It also requires `pyg_lib`,
+  authorization would enter its own neighborhood. It also requires `pyg_lib`,
   which is absent here.
 
 `src/tfgnn/model/memory.py` and `src/tfgnn/data/build.py` are the same
@@ -150,11 +150,11 @@ src/tfgnn/
     ids.py               per-batch global<->local id mapping, as tensors
     splits.py            calendar windows, label maturity, equal-ms batch boundaries
     load.py              Parquet -> stream; encoders fitted on the train window only
-    build.py             materialising path: whole-window CSR (fixtures, small runs)
+    build.py             materializing path: whole-window CSR (fixtures, small runs)
   stream/                THE SCALABLE PATH -- see docs/STREAMING.md
     source.py            lockstep API paging; O(page_size) resident, never a download
     neighbors.py         bounded per-entity ring buffer with PER-SLOT timestamps
-    batching.py          EventPage -> Batch, no global materialisation
+    batching.py          EventPage -> Batch, no global materialization
   model/
     time_encoder.py      one shared, bounded, log-compressed time encoding
     memory.py            EventMemory — TGN memory without PyG's four defects
@@ -163,7 +163,7 @@ src/tfgnn/
   train/
     loop.py              ordered pass, seam tripwire, run manifest
     stream_run.py        entry point for the streaming path (remote or cached)
-    run.py               entry point for the materialising path
+    run.py               entry point for the materializing path
     metrics.py           AUC-PR with bootstrap CI, paired delta, recall@FPR, precision@k
     baselines.py         recency / persistence / EdgeBank null baselines
 ```
@@ -192,7 +192,7 @@ make help
 
 `make smoke` is a 30,001-row wiring check on `data/pilot` that finishes in
 seconds; `make check` is an offline preflight; `make control` re-runs with
-`amount` dropped, which must collapse the score; `make results` summarises the
+`amount` dropped, which must collapse the score; `make results` summarizes the
 metrics JSON. Anything else goes through variables rather than new targets —
 `make ARM=raw_relational SEEDS=0,1,2`, `make ARGS="--hops 2 --layers 2"`.
 

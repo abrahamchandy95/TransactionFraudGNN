@@ -210,7 +210,7 @@ class Client:
         result = self.conn.gsql(statement)
         return result if isinstance(result, str) else str(result)
 
-    # -- catalogue ---------------------------------------------------------
+    # -- catalog ---------------------------------------------------------
 
     def installed_queries(self) -> frozenset[str]:
         """Names of the queries currently installed on this graph."""

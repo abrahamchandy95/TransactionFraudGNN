@@ -53,7 +53,7 @@ Without that check a failed install is indistinguishable from a successful one,
 and the next step fails much later with a confusing 404.
 
 Note also that "Successfully created" is **not** installed. A created query is a
-catalogue entry; only `INSTALL QUERY` compiles it to a REST endpoint. `--check`
+catalog entry; only `INSTALL QUERY` compiles it to a REST endpoint. `--check`
 reports the endpoint set, which is the only thing that matters to a client.
 
 ---
@@ -107,7 +107,7 @@ Fitting the two points per query separates the fixed and marginal costs:
 The fixed cost per page is a **full scan of 43.8M `Payment_Transaction`
 vertices**: `event_seq` has no index, so every page re-scans to find its keyset
 window. That is why a bigger page helps (fewer scans) but cannot fix the
-marginal cost, which is REST serialisation.
+marginal cost, which is REST serialization.
 
 **End-to-end measured on the 30,001-transaction pilot: 283.4 s**, including
 270,631 node rows. Subtracting the node pages gives **~4.4 ms per transaction
@@ -131,7 +131,7 @@ discovered in this session.
 1. **Index `event_seq`.** `ALTER VERTEX Payment_Transaction ADD INDEX ...` via a
    schema-change job. This attacks the ~3.2 s/page fixed scan, which is ~21% of
    the cost at max page size — worthwhile but not sufficient alone.
-2. **Range-partition and parallelise.** `start_after_seq` / `stop_after_seq`
+2. **Range-partition and parallelize.** `start_after_seq` / `stop_after_seq`
    already make each worker's window disjoint, so *N* workers over *N* seq
    ranges need no coordination. This attacks the marginal cost, which is the
    dominant term. Caution: the instance already OOMed once (§2), and concurrent
@@ -150,7 +150,7 @@ Three, all found by running rather than by review:
 | defect | symptom | fix |
 |---|---|---|
 | **Node pages clamp at 5,000, not 10,000** | `page_size_valid == false` on the first `tfgnn_export_cards_page` call | `Query.max_page_size` is now per-query; the pager clamps to it. GSQL clamps *silently*, so without this the export would page at half the believed size and the shard accounting would not reconcile. |
-| **Windowing by row count desynchronises the exports** | `max_rows=30000` gave 30,000 transactions but only ~5,400 transactions' worth of event relations, because that page emits ~5.5 rows each | Replaced with `stop_after_seq`, which closes the window by **stream position**. Both exports now cover the identical transaction set by construction. |
+| **Windowing by row count desynchronizes the exports** | `max_rows=30000` gave 30,000 transactions but only ~5,400 transactions' worth of event relations, because that page emits ~5.5 rows each | Replaced with `stop_after_seq`, which closes the window by **stream position**. Both exports now cover the identical transaction set by construction. |
 | **`windowed_plan` split by elapsed time** | a 15% time slice held **77%** of the rows — transaction volume is strongly diurnal | Windowed plans now cut by **row quantile**, which keeps the four windows temporally ordered *and* comparably sized. `default_plan` still cuts by calendar deliberately: over three years the diurnal effect averages out and the seasonal placement is the point. |
 
 ---

@@ -102,7 +102,7 @@ logit = MLP([h_c, h_m, h_c * h_m, s_c, s_m, phi(age_c), phi(age_m), x])
 
 # ---- WRITE: only now do these events exist ----
 memory.update_state(src, dst, t_seconds, raw_msg)
-neighbours.insert(src, dst)
+neighbors.insert(src, dst)
 ```
 
 ### 2.1 The fusion point
@@ -163,7 +163,7 @@ reverse and only 11 of 16 triples reached the graph.
 Keys 3–5 are **derived at export, not DDL edge types**, following the repo's own
 precedent: `gsql/export/export_graph_edges.gsql:77-80` states that
 `Party_Shares_Device` / `Party_Shares_IP` "are NOT database edge types. Each is
-derived HERE, per page … The schema is untouched." Materialising them physically
+derived HERE, per page … The schema is untouched." Materializing them physically
 would also put them on the `(FROM, TO)` upsert key this project already paid for
 on `Has_Interaction_With_Merchant`, where a stale row is silently overwritten
 rather than detected.
@@ -305,13 +305,13 @@ Three further consequences, all mandatory:
   indistinguishable from a genuinely quiet card, and encoding node novelty as a
   continuous extreme is a calendar proxy, because novelty correlates with lateness
   in a calendar-split stream.
-- **Do not initialise `last_update` from `Card.first_seen_unix_time`.** It looks
+- **Do not initialize `last_update` from `Card.first_seen_unix_time`.** It looks
   safe, and it breaks the moment the static Card↔Card relations enter the
-  neighbourhood: a ring-mate card that has never transacted becomes a sampled
-  neighbour, its `last_update` holds a *future* `first_seen`, `now - last_update`
+  neighborhood: a ring-mate card that has never transacted becomes a sampled
+  neighbor, its `last_update` holds a *future* `first_seen`, `now - last_update`
   goes negative, and the existing `.clamp(min=0)` converts a future read into
   "just active" — the freshest possible value. Clamp-at-`MAX_AGE` is correct: a
-  never-active neighbour reads maximally stale, which is true.
+  never-active neighbor reads maximally stale, which is true.
 
 ---
 
@@ -338,7 +338,7 @@ phases:
   all**. That is what D5-R2's `raw_msg` allowlist hash protects.
 - **Row counts are not proportional to days**, because the holiday multiplier puts
   Nov–Dec in both train (Y1) and test (Y2). The split geometry is deliberate and
-  favourable: both the fitted and the scored window see one holiday season, while
+  favorable: both the fitted and the scored window see one holiday season, while
   warm-up and val see none.
 - **Fraud prevalence is held flat month to month** in the generator, so the
   seasonal multiplier raises volume and not rate, and `split_id` cannot become a

@@ -41,7 +41,7 @@ types-PyYAML
 # all. We do not depend on it -- data/build.TimedCSR does temporal sampling with
 # a strict `<` cutoff, which NeighborLoader does NOT offer (its cutoff is `<=`,
 # inclusive, and would admit the seed's own authorization into its own
-# neighbourhood). Installing pyg_lib would still speed up scatter ops:
+# neighborhood). Installing pyg_lib would still speed up scatter ops:
 #
 #   pip install pyg_lib -f https://data.pyg.org/whl/torch-2.13.0+cpu.html
 #
