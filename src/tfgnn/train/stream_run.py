@@ -415,6 +415,8 @@ def _train_one_seed(
     best_epoch = 0
     epochs_run = 0
 
+    history: list[dict] = []
+
     for epoch in range(
         1,
         args.max_epochs + 1,
@@ -447,10 +449,21 @@ def _train_one_seed(
             validation_aucpr if validation_aucpr is not None else float("nan")
         )
 
+        seconds = time.time() - started
+        # Recorded so `make report` can draw the learning curve. Without it the
+        # only trace of training dynamics is stdout, which no artifact keeps.
+        history.append(
+            {
+                "epoch": epoch,
+                "validation_aucpr": validation_aucpr,
+                "seconds": round(seconds, 1),
+            }
+        )
+
         print(
             f"  epoch {epoch:>2}  "
             f"val AUC-PR {displayed_aucpr:.4f}  "
-            f"[{time.time() - started:.0f}s]",
+            f"[{seconds:.0f}s]",
             flush=True,
         )
 
@@ -513,6 +526,8 @@ def _train_one_seed(
     payload: dict = {
         "seed": seed,
         "arm": args.arm,
+        #: Per-epoch validation, for the learning curve in `make report`.
+        "history": history,
         "config": {
             **asdict(model_config),
             "hops": args.hops,

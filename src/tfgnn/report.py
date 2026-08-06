@@ -1,0 +1,261 @@
+"""Charts from the metrics a run wrote. Reads artifacts only, never TigerGraph.
+
+WHAT IS PLOTTED, AND WHY EACH PANEL EXISTS
+-------------------------------------------
+Every panel answers a question that a bare AUC-PR cannot, because at 0.126%
+prevalence a bare AUC-PR is not interpretable on its own:
+
+1. **Model vs the nulls.** The result is the *margin* over the strongest
+   non-degenerate baseline, not the model's own number. Degenerate constant
+   nulls are labelled as such and every value is printed, so nobody reads a
+   0.0013 bar as a competitor that was beaten -- and so bars three orders of
+   magnitude apart stay comparable.
+2. **Recall at fixed FPR.** This is the operating point a fraud team actually
+   runs at. A model can win on AUC-PR and lose here.
+3. **Precision at k.** How many of the top k alerts are real, which is what
+   sizes a review queue.
+4. **The learning curve**, from the recorded per-epoch validation, with the
+   selected checkpoint marked -- so "best epoch 13 of 17" is visible rather
+   than asserted.
+
+Matplotlib runs on the Agg backend so this works headless over SSH, which is
+where it will be used.
+
+Usage::
+
+    make report                 # reads $(OUT), writes $(OUT)/report.png
+    make report OUT=artifacts/tuned
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+MODEL_COLOR = "#1f77b4"
+NULL_COLOR = "#7f7f7f"
+ACCENT = "#d62728"
+
+
+class ReportError(RuntimeError):
+    pass
+
+
+def _load(directory: Path) -> list[tuple[Path, dict]]:
+    paths = sorted(directory.glob("metrics_*.json"))
+    if not paths:
+        raise ReportError(
+            f"no metrics_*.json under {directory} -- run `make` first, or point "
+            "at another directory with OUT=..."
+        )
+    return [(p, json.loads(p.read_text())) for p in paths]
+
+
+def _panel_vs_nulls(ax, payload: dict) -> None:
+    run = payload["runs"][0]
+    degenerate = set(run.get("degenerate_baselines", []))
+    nulls = {
+        name: b["aucpr"]
+        for name, b in run.get("baselines", {}).items()
+        if isinstance(b, dict) and isinstance(b.get("aucpr"), float)
+    }
+    order = sorted(nulls, key=lambda n: nulls[n])
+    # A degenerate null scores ~prevalence, so its bar has no visible length and
+    # any outline styling is invisible. Say it in the label instead.
+    names = [
+        f"{n}  (degenerate)" if n in degenerate else n for n in order
+    ] + [f"model ({payload.get('arm')})"]
+    values = [*(nulls[n] for n in order), payload.get("test_aucpr_mean", float("nan"))]
+    colors = [
+        "#c7c7c7" if n in degenerate else NULL_COLOR for n in order
+    ] + [MODEL_COLOR]
+    ax.barh(names, values, color=colors)
+
+    # The model's bootstrap interval, when the run recorded one. Drawn before
+    # the labels so a label can be placed clear of the whisker.
+    interval = (run.get("test") or {}).get("aucpr_interval") or {}
+    upper = values[-1]
+    if "lower" in interval:
+        mean = payload.get("test_aucpr_mean", 0.0)
+        upper = interval["upper"]
+        ax.errorbar(
+            mean,
+            len(names) - 1,
+            xerr=[[mean - interval["lower"]], [interval["upper"] - mean]],
+            fmt="none",
+            ecolor="black",
+            capsize=4,
+            lw=1.2,
+        )
+
+    # Print every value: the bars that matter differ by three orders of
+    # magnitude, so length alone cannot carry the comparison.
+    span = max([*values, upper]) if values else 1.0
+    for i, v in enumerate(values):
+        at = upper if i == len(values) - 1 else v
+        ax.text(at + span * 0.02, i, f"{v:.4f}", va="center", fontsize=7.5)
+    ax.set_xlim(0, span * 1.22)
+
+    prevalence = (run.get("test") or {}).get("prevalence")
+    if prevalence:
+        ax.axvline(prevalence, color=ACCENT, ls=":", lw=1.2)
+        ax.text(
+            prevalence,
+            -0.8,
+            f" prevalence {prevalence:.4%}",
+            color=ACCENT,
+            fontsize=7,
+            va="top",
+        )
+
+    ax.set_xlabel("test AUC-PR")
+    ax.set_title(
+        "Model vs null baselines\n"
+        "(a degenerate null is constant -- it scores prevalence, so beating it\n"
+        "means nothing and it is excluded from the delta)",
+        fontsize=9,
+    )
+    ax.grid(axis="x", alpha=0.25)
+
+
+def _panel_recall_at_fpr(ax, payload: dict) -> None:
+    run = payload["runs"][0]
+    rec = (run.get("test") or {}).get("recall_at_fpr") or {}
+    if not rec:
+        ax.set_visible(False)
+        return
+    keys = list(rec)
+    ax.bar(keys, [rec[k] for k in keys], color=MODEL_COLOR)
+    for i, k in enumerate(keys):
+        ax.text(i, rec[k], f"{rec[k]:.3f}", ha="center", va="bottom", fontsize=8)
+    ax.set_ylim(0, max(1.0, max(rec.values()) * 1.15))
+    ax.set_xlabel("false positive rate")
+    ax.set_ylabel("recall")
+    ax.set_title("Recall at fixed FPR\n(the operating point)", fontsize=9)
+    ax.grid(axis="y", alpha=0.25)
+
+
+def _panel_precision_at_k(ax, payload: dict) -> None:
+    run = payload["runs"][0]
+    pak = (run.get("test") or {}).get("precision_at_k") or {}
+    if not pak:
+        ax.set_visible(False)
+        return
+    keys = list(pak)
+    ax.bar(keys, [pak[k] for k in keys], color=MODEL_COLOR)
+    for i, k in enumerate(keys):
+        ax.text(i, pak[k], f"{pak[k]:.3f}", ha="center", va="bottom", fontsize=8)
+    ax.set_xlabel("alerts reviewed (k)")
+    ax.set_ylabel("precision")
+    ax.set_title("Precision at k\n(review-queue quality)", fontsize=9)
+    ax.grid(axis="y", alpha=0.25)
+
+
+def _panel_learning_curve(ax, payload: dict) -> None:
+    drawn = False
+    for run in payload.get("runs", []):
+        history = [h for h in run.get("history", []) if h.get("validation_aucpr")]
+        if not history:
+            continue
+        drawn = True
+        epochs = [h["epoch"] for h in history]
+        values = [h["validation_aucpr"] for h in history]
+        ax.plot(epochs, values, marker="o", ms=3, label=f"seed {run.get('seed')}")
+        best = run.get("config", {}).get("best_epoch")
+        if best:
+            match = next((h for h in history if h["epoch"] == best), None)
+            if match:
+                ax.scatter(
+                    [best],
+                    [match["validation_aucpr"]],
+                    s=90,
+                    facecolors="none",
+                    edgecolors=ACCENT,
+                    zorder=5,
+                )
+    if not drawn:
+        ax.text(
+            0.5,
+            0.5,
+            "no per-epoch history in this artifact\n(runs before the history field "
+            "was recorded)",
+            ha="center",
+            va="center",
+            fontsize=8,
+            color=NULL_COLOR,
+            transform=ax.transAxes,
+        )
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        return
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("validation AUC-PR")
+    ax.set_title("Learning curve\n(circled = checkpoint used for test)", fontsize=9)
+    ax.legend(fontsize=7)
+    ax.grid(alpha=0.25)
+
+
+def build(directory: Path) -> Path:
+    loaded = _load(directory)
+    path, payload = loaded[0]
+    if len(loaded) > 1:
+        print(f"  {len(loaded)} metrics files; charting {path.name}")
+
+    run = payload["runs"][0]
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8.5))
+    _panel_vs_nulls(axes[0][0], payload)
+    _panel_learning_curve(axes[0][1], payload)
+    _panel_recall_at_fpr(axes[1][0], payload)
+    _panel_precision_at_k(axes[1][1], payload)
+
+    test = run.get("test") or {}
+    sd = payload.get("test_aucpr_sd")
+    spread = f" ± {sd:.4f}" if sd else "  (single seed)"
+    fig.suptitle(
+        f"{payload.get('arm')}  —  test AUC-PR "
+        f"{payload.get('test_aucpr_mean', float('nan')):.4f}{spread}   |   "
+        f"{test.get('rows', 0):,} test rows, {test.get('positives', 0)} fraud "
+        f"({test.get('prevalence', 0):.3%})   |   seeds {payload.get('seeds')}",
+        fontsize=11,
+    )
+    # A chart is quotable in a way stdout is not, so it carries its own caveat.
+    fig.text(
+        0.5,
+        0.005,
+        "An AUC-PR alone is not interpretable at this prevalence — the result is "
+        "the margin over the strongest non-degenerate null. See docs/RESULTS.md "
+        "before quoting any number from this chart.",
+        ha="center",
+        fontsize=7.5,
+        color=ACCENT,
+    )
+    fig.tight_layout(rect=(0, 0.02, 1, 0.96))
+
+    out = directory / "report.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "directory",
+        nargs="?",
+        default="artifacts/train",
+        help="directory holding metrics_*.json",
+    )
+    args = parser.parse_args(argv)
+    out = build(Path(args.directory))
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

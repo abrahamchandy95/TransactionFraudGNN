@@ -81,7 +81,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT)
 
 .DEFAULT_GOAL := train
-.PHONY: train smoke control check results env install-queries probe export help
+.PHONY: train smoke control check results report env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -123,6 +123,13 @@ check:
 	@$(PYTHON) -c "import torch_geometric as g; print('pyg        ', g.__version__)"
 	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.accel.device import describe_device, pick_device; print('device     ', describe_device(pick_device('$(DEVICE)')))"
 	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.tigergraph.client import Client; c=Client(); print('TigerGraph ', c.settings.host, '/', c.graphname)"
+
+# Charts from the metrics a run wrote: model vs nulls with its bootstrap
+# interval, the learning curve with the selected checkpoint circled, recall at
+# fixed FPR, and precision at k. Reads artifacts only, never TigerGraph, and
+# renders headless (Agg), so it is safe over SSH and safe to re-run.
+report:
+	$(RUN) tfgnn.report $(OUT)
 
 # Summarize whatever metrics JSON the last run left in $(OUT).
 results:
