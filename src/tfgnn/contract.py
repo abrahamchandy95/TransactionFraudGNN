@@ -6,7 +6,7 @@ is one edit and a failed import rather than a silent column drop.
 
 Three kinds of fact are encoded, and the distinction matters:
 
-* **Contract** -- read off `gsql/queries/*.gsql` and `gsql/schema/schema.gsql`.
+* **Contract** -- read off `gsql/*/*.gsql` and `gsql/schema/schema.gsql`.
   These are what the database will emit.
 * **Measured** -- read off the live instance on 2026-08-06 and recorded in
   `docs/CORPUS_PROFILE.md`. These are properties of the data *as loaded*, and

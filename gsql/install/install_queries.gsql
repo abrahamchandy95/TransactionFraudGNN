@@ -2,12 +2,12 @@
 Compile and expose the complete TransactionFraud_GNN installed-query surface.
 
 Run only after creating the query bodies in this order:
-  operations.gsql
-  dataset_management.gsql
-  exports_transactions.gsql
-  exports_nodes.gsql
-  exports_relations.gsql
-  temporal_context.gsql
+  validate/operations.gsql
+  validate/dataset_management.gsql
+  export/exports_transactions.gsql
+  export/exports_nodes.gsql
+  export/exports_relations.gsql
+  serve/temporal_context.gsql
 */
 
 USE GRAPH TransactionFraud_GNN

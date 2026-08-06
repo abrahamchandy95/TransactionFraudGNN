@@ -178,8 +178,11 @@ env:
 	$(PYTHON) -m pip install --upgrade pip
 	$(PYTHON) -m pip install -r requirements.txt
 
+# CREATE then INSTALL, in the dependency order held in install.QUERY_FILES.
+# Never runs gsql/schema/ -- that file is a drop-and-recreate and would destroy
+# a populated corpus. ARGS="--check" reports what is installed without calling.
 install-queries:
-	bash scripts/install_all_gsql.sh
+	$(RUN) tfgnn.tigergraph.install $(ARGS)
 
 probe:
 	$(RUN) tfgnn.tigergraph.probe

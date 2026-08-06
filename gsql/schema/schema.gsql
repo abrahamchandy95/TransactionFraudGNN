@@ -381,6 +381,7 @@ Expected queryable catalog after the job:
   16 explicit reverse edge types
 
 No loading job is part of this repository contract. After the independently
-managed load completes, create/install the queries under gsql/queries and run
+managed load completes, create/install the queries under gsql/validate, export,
+serve and install -- in the order gsql/README.md gives -- and run
 tfgnn_validate_graph before exporting or training.
 */

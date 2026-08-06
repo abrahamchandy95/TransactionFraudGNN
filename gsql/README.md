@@ -65,27 +65,46 @@ and single-seed serving/debugging backend. Bulk training exports a versioned
 snapshot once, converts it to Parquet/cuDF, and uses cuGraph-PyG for GPU
 mini-batch sampling. Training never calls REST once per mini-batch.
 
-## Files and execution order
+## Layout
+
+Directories group by function; the numbering below is a *dependency* order, not
+an alphabetical one.
+
+```text
+gsql/
+  schema/     the DDL of record. Fresh instances only -- see the warning below
+  validate/   read-only census, hard gates, and the manifests that make an
+              export a snapshot. Nothing here mutates graph data
+  export/     bounded keyset-paged exports: the bulk offline path
+  serve/      single-seed point-in-time queries: the online path, plus its
+              audit and explanation companions
+  install/    one batched INSTALL over everything the other files created
+```
 
 | Order | File | Purpose |
 |---:|---|---|
 | 0 | `schema/schema.gsql` | Fresh-create `TransactionFraud_GNN`; no loading job. |
-| 1 | `queries/operations.gsql` | Census, hard integrity gates, PII hub profile. |
-| 2 | `queries/dataset_management.gsql` | Point-in-time topology gate, topology/supervision manifests, split readiness, event-fanout profile. |
-| 3 | `queries/exports_transactions.gsql` | Label-free event pages and separate as-of label pages. |
-| 4 | `queries/exports_nodes.gsql` | One cutoff-bound stable-ID export per non-transaction vertex type. |
-| 5 | `queries/exports_relations.gsql` | Cutoff-bound event and static typed-relation pages. |
-| 6 | `queries/temporal_context.gsql` | Single-seed context, cutoff features, leakage audit, explanation. |
-| 7 | `queries/install_queries.gsql` | Explicitly compile/install every query above. |
+| 1 | `validate/operations.gsql` | Census, hard integrity gates, PII hub profile. |
+| 2 | `validate/dataset_management.gsql` | Point-in-time topology gate, topology/supervision manifests, split readiness, event-fanout profile. |
+| 3 | `export/exports_transactions.gsql` | Label-free event pages and separate as-of label pages. |
+| 4 | `export/exports_nodes.gsql` | One cutoff-bound stable-ID export per non-transaction vertex type. |
+| 5 | `export/exports_relations.gsql` | Cutoff-bound event and static typed-relation pages. |
+| 6 | `serve/temporal_context.gsql` | Single-seed context, cutoff features, leakage audit, explanation. |
+| 7 | `install/install_queries.gsql` | Explicitly compile/install every query above. |
 
-The old Python registry and installer still describe the retired pipeline and
-are intentionally deferred. They must not be used to install this query set
-until the later Python refactor updates their contracts.
+That order is encoded once, in `QUERY_FILES` at
+[`src/tfgnn/tigergraph/install.py`](../src/tfgnn/tigergraph/install.py), which is
+what actually runs the files:
+
+```bash
+make install-queries
+```
 
 On a fresh TigerGraph instance, execute the schema once, then create the query
-files in the order above and run `install_queries.gsql`. On an already populated
-`TransactionFraud_GNN` instance, do not rerun the schema file; create and install
-only the queries.
+files in the order above and run `install/install_queries.gsql`. On an already
+populated `TransactionFraud_GNN` instance, do not rerun the schema file; create
+and install only the queries — which is exactly what `make install-queries`
+does, and why it never touches `schema/`.
 
 ## Installed queries
 
@@ -180,7 +199,7 @@ export; loss construction joins the separate supervision export by
 
 ### Nodes
 
-`queries/exports_nodes.gsql` defines these stable external-ID pages:
+`export/exports_nodes.gsql` defines these stable external-ID pages:
 
 ```text
 tfgnn_export_parties_page
@@ -359,5 +378,5 @@ mandatory.
 Local static checks can verify file inventory, graph names, schema references,
 balanced query bodies, forbidden label reads, and absence of GSQL `SAMPLE`.
 They cannot replace TigerGraph compilation. Do not claim live compatibility
-until every file has been created and `queries/install_queries.gsql` has
+until every file has been created and `install/install_queries.gsql` has
 successfully compiled on the target TigerGraph 4.2.x instance.

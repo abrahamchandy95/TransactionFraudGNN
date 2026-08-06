@@ -291,7 +291,7 @@ both evaluation windows are fully mature and contain both classes.
 
 ## 8. Query-surface status
 
-**1 of the 29 queries in `gsql/queries/` is installed**, and its body does not match
+**1 of the 29 queries in `gsql/` is installed**, and its body does not match
 the repository:
 
 ```

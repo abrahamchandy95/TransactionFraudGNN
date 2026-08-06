@@ -24,17 +24,20 @@ from tfgnn.config import resolve
 from tfgnn.tigergraph import queries
 from tfgnn.tigergraph.client import Client
 
-#: Creation order, from `gsql/README.md`. `install_queries.gsql` is last because
-#: it compiles everything the preceding files defined; a query cannot be
-#: installed before it is created.
+#: Creation order, from `gsql/README.md`. The directories group by function --
+#: validate/ proves the graph is fit, export/ pages the corpus out, serve/ is
+#: the single-seed online path -- but the ORDER here is a dependency order, not
+#: an alphabetical one. `install/install_queries.gsql` is last because it
+#: compiles everything the preceding files defined; a query cannot be installed
+#: before it is created.
 QUERY_FILES: tuple[str, ...] = (
-    "gsql/queries/operations.gsql",
-    "gsql/queries/dataset_management.gsql",
-    "gsql/queries/exports_transactions.gsql",
-    "gsql/queries/exports_nodes.gsql",
-    "gsql/queries/exports_relations.gsql",
-    "gsql/queries/temporal_context.gsql",
-    "gsql/queries/install_queries.gsql",
+    "gsql/validate/operations.gsql",
+    "gsql/validate/dataset_management.gsql",
+    "gsql/export/exports_transactions.gsql",
+    "gsql/export/exports_nodes.gsql",
+    "gsql/export/exports_relations.gsql",
+    "gsql/serve/temporal_context.gsql",
+    "gsql/install/install_queries.gsql",
 )
 
 #: Substrings that mean the transcript reports a failure. GSQL exits 0 on a
