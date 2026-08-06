@@ -1,15 +1,36 @@
+# Secrets. The TigerGraph REST++ secret lives here and must never be committed.
 .env
+
+# Python
 __pycache__/
 *.pyc
-data/
-*.parquet
 .venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Exported snapshots, run artifacts, logs. All regenerable:
+#   make export   ->  data/
+#   make          ->  artifacts/
+data/
 artifacts/
 logs/
-data/
 results/
-graphify-out/
+*.parquet
+
+# Local assistant / tooling configuration. Machine-specific absolute paths and
+# per-user permission grants -- useful locally, meaningless to a collaborator.
 .claude/
+.codex/
 CLAUDE.md
+AGENTS.md
 systemprompt.md
-.gitignore
+
+# Generated knowledge graph. Rebuilt from source by `graphify update .`
+graphify-out/
+
+# Working notes superseded by README.md and docs/
+SUMMARY.md
+
+# macOS
+.DS_Store

@@ -480,8 +480,9 @@ constraint.
   by choice; each is backed by a generator gate instead, because a gate is
   checkable and a fabricated reference is not.
 
-The current system and its engineering choices are in [`README.md`](../README.md)
-and [`SUMMARY.md`](../SUMMARY.md). The r4 decisions are in
+The current system and its engineering choices are in [`README.md`](../README.md).
+(`SUMMARY.md`, cited in a few places below, was working notes and is no longer
+part of the repository.) The r4 decisions are in
 [`docs/DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md); the reconciled
 working spec they were adjudicated from is
 [`docs/_r4_schema_spec.md`](_r4_schema_spec.md), which is an input to the record,
