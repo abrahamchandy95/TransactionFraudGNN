@@ -12,22 +12,28 @@ __pycache__/
 # Exported snapshots, run artifacts, logs. All regenerable:
 #   make export   ->  data/
 #   make          ->  artifacts/
-data/
-artifacts/
-logs/
-results/
+#
+# EVERY PATTERN HERE IS ROOT-ANCHORED with a leading slash, and that is load
+# bearing. An unanchored `data/` matches a directory named `data` at ANY depth,
+# so it silently excluded the whole of `src/tfgnn/data/` -- load.py, splits.py,
+# ids.py, build.py -- from the repository. The clone still looked complete and
+# failed only at import. Anchor anything that names a top-level directory.
+/data/
+/artifacts/
+/logs/
+/results/
 *.parquet
 
 # Local assistant / tooling configuration. Machine-specific absolute paths and
 # per-user permission grants -- useful locally, meaningless to a collaborator.
-.claude/
-.codex/
+/.claude/
+/.codex/
 CLAUDE.md
 AGENTS.md
 systemprompt.md
 
 # Generated knowledge graph. Rebuilt from source by `graphify update .`
-graphify-out/
+/graphify-out/
 
 # Working notes superseded by README.md and docs/
 SUMMARY.md
