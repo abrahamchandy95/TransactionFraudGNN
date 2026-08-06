@@ -88,7 +88,10 @@ class StreamBatcher:
     hops: int = 1
     fanout2: int = 8
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
+    #: TGL Algorithm 2 -- re-cut chunk boundaries each epoch. See `reschedule`.
+    chunk_jitter: bool = True
     stores: dict[str, TemporalNeighborStore] = field(default_factory=dict)
+    _first_batch: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.hops not in (1, 2):
@@ -108,13 +111,102 @@ class StreamBatcher:
     def bytes_held(self) -> int:
         return sum(s.bytes_held() for s in self.stores.values())
 
+    # -- checkpointing the neighborhoods -----------------------------------
+    #
+    # THE MEMORY TABLE ALONE IS NOT RESUMABLE STATE.
+    #
+    # `FusedFraudModel.state_dict()` carries all seven EventMemory buffers,
+    # because they are registered torch buffers. These ring buffers are numpy
+    # arrays owned by the batcher, so they are NOT in that checkpoint. Restoring
+    # memory without them yields a model with per-entity state but empty
+    # neighborhoods -- every relational message zeroed, no error raised, and a
+    # score that looks plausible. Warm-starting therefore has to move both, and
+    # these two methods are what make that possible.
+
+    def state_dict(self) -> dict[str, dict[str, np.ndarray]]:
+        """The ring buffers, for a checkpoint that can actually be resumed."""
+        return {
+            name: {
+                "neighbor": store.neighbor,
+                "ts_ms": store.ts_ms,
+                "cursor": store.cursor,
+                "filled": store.filled,
+            }
+            for name, store in self.stores.items()
+        }
+
+    def load_state_dict(self, state: dict[str, dict[str, np.ndarray]]) -> None:
+        """Restore ring buffers saved by `state_dict`.
+
+        Shape is checked per store: a buffer built for a different entity count
+        or slot width would otherwise index the wrong rows silently, which is
+        the same class of failure `BatchIdMap.to_local` refuses.
+        """
+        missing = set(self.stores) - set(state)
+        if missing:
+            raise ValueError(
+                f"neighbor state is missing store(s) {sorted(missing)}; "
+                "restoring a partial neighborhood would zero those relations "
+                "without raising"
+            )
+        for name, store in self.stores.items():
+            saved = state[name]
+            if saved["neighbor"].shape != store.neighbor.shape:
+                raise ValueError(
+                    f"{name}: checkpoint holds {saved['neighbor'].shape} but this "
+                    f"run built {store.neighbor.shape}; the entity index or slot "
+                    "count changed, so the rows do not mean the same thing"
+                )
+            store.neighbor[...] = saved["neighbor"]
+            store.ts_ms[...] = saved["ts_ms"]
+            store.cursor[...] = saved["cursor"]
+            store.filled[...] = saved["filled"]
+
     # -- batching ----------------------------------------------------------
+
+    def reschedule(
+        self, epoch: int | None, seed: int = 0, batch_size: int = 4096
+    ) -> None:
+        """Re-draw the chunk boundaries for one epoch. TGL Algorithm 2.
+
+        WHY THIS IS NOT COSMETIC. Every event inside a batch is scored against
+        the SAME pre-batch memory, and all of that batch's updates land together
+        at the commit. So when one entity appears several times in a batch, the
+        model never sees its own state move -- and TGL (VLDB '22) measured that
+        configuration failing to learn rather than merely learning slowly.
+
+        This corpus is already in that regime on the merchant channel: 4,096
+        events over 3,692 merchants is 1.109 events per merchant per batch,
+        against the 1.040 of TGL's failing Wikipedia setup. Cards are fine
+        (4,096 over 129,540) and devices are fine; merchants are the hub, and
+        the hub is where the relational signal lives.
+
+        A fixed grid means a given pair of events shares a batch in EVERY epoch,
+        so the model can never observe the pair any other way. Shifting the
+        first batch by a per-epoch random amount re-cuts every boundary after
+        it, so across epochs each pair is sometimes together and sometimes
+        split. The offset is derived from (seed, epoch) rather than global RNG
+        state, so a run stays reproducible.
+
+        `epoch=None` selects the fixed grid and is what the evaluation pass
+        uses, so a reported number is never a function of which boundaries
+        happened to be drawn.
+        """
+        if epoch is None or not self.chunk_jitter:
+            self._first_batch = None
+            return
+        draw = np.random.default_rng((seed + 1) * 1_000_003 + epoch)
+        # Never below a quarter batch: a tiny first chunk would make the first
+        # commit unrepresentative without buying any additional regrouping.
+        self._first_batch = int(
+            draw.integers(max(1, batch_size // 4), batch_size + 1)
+        )
 
     def batches(self, page: EventPage, batch_size: int) -> Iterator[Batch]:
         """Split one page into batches that never cut an equal-millisecond group."""
         if len(page) == 0:
             return
-        ends = batch_boundaries(page.ts_ms, batch_size)
+        ends = batch_boundaries(page.ts_ms, batch_size, self._first_batch)
         start = 0
         for end in ends:
             yield self.build(page, start, int(end))

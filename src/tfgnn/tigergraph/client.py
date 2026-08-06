@@ -16,6 +16,18 @@ from pyTigerGraph import TigerGraphConnection
 from tfgnn.settings import Settings
 
 
+#: Transport faults worth retrying. Deliberately excludes HTTPError: a 4xx is a
+#: bad request and a 5xx from an installed query is usually a real server-side
+#: failure (the OOM this instance has already produced once), neither of which a
+#: backoff fixes.
+RETRYABLE: tuple[type[BaseException], ...] = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
+RETRY_ATTEMPTS = 4
+RETRY_BASE_S = 2.0
+
+
 class ClientQueryTimeoutError(requests.exceptions.ReadTimeout):
     """A TigerGraph query exceeded its configured deadline."""
 
@@ -114,22 +126,53 @@ class Client:
         conversion happens exactly once, here.
         """
         query_timeout_s = timeout_s or self._settings.query_timeout_s
-        try:
-            return cast(
-                list[Any],
-                self.conn.runInstalledQuery(
-                    query_name,
-                    params or {},
-                    timeout=int(query_timeout_s * 1000),
-                    sizeLimit=size_limit or self._settings.response_size_limit_bytes,
-                    usePost=True,
-                ),
-            )
-        except requests.exceptions.ReadTimeout as exc:
-            raise ClientQueryTimeoutError(
-                f"installed query {query_name!r} exceeded the HTTP read deadline "
-                f"({self._settings.read_timeout_s:.0f}s)"
-            ) from exc
+
+        # RETRY, BECAUSE ONE BLIP USED TO COST A WHOLE EPOCH.
+        #
+        # A training epoch is hundreds to thousands of sequential page reads. At
+        # 201 pages x 3 queries for a 2M window, a per-call failure probability
+        # of even 0.1% makes a completed epoch a coin flip -- and there was no
+        # retry anywhere, so a single transient error discarded the pass.
+        #
+        # These pages are READ-ONLY keyset queries: the same cursor returns the
+        # same rows, so a retry cannot double-apply anything and needs no
+        # idempotency key. Only transport faults are retried; a malformed
+        # parameter or an uninstalled query fails on the first attempt, because
+        # backing off five times over a permanent error just delays the report.
+        last: Exception | None = None
+        for attempt in range(RETRY_ATTEMPTS):
+            try:
+                return cast(
+                    list[Any],
+                    self.conn.runInstalledQuery(
+                        query_name,
+                        params or {},
+                        timeout=int(query_timeout_s * 1000),
+                        sizeLimit=size_limit
+                        or self._settings.response_size_limit_bytes,
+                        usePost=True,
+                    ),
+                )
+            except requests.exceptions.ReadTimeout as exc:
+                last = ClientQueryTimeoutError(
+                    f"installed query {query_name!r} exceeded the HTTP read "
+                    f"deadline ({self._settings.read_timeout_s:.0f}s)"
+                )
+                last.__cause__ = exc
+            except RETRYABLE as exc:
+                last = exc
+
+            if attempt < RETRY_ATTEMPTS - 1:
+                delay = RETRY_BASE_S * (2**attempt)
+                print(
+                    f"    {query_name}: {type(last).__name__} on attempt "
+                    f"{attempt + 1}/{RETRY_ATTEMPTS}; retrying in {delay:.1f}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+
+        assert last is not None
+        raise last
 
     def run_detached(
         self,

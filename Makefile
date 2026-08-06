@@ -101,7 +101,9 @@ smoke:
 	  SEEDS=0 EPOCHS=2 PATIENCE=2 OUT=artifacts/smoke ARGS="$(ARGS)"
 
 # The validity control, and the reason the headline number is believable: drop
-# the `amount` column and the score must COLLAPSE. It does -- 0.8532 -> 0.3686.
+# the `amount` column and the score must COLLAPSE. It does -- 0.8532 -> 0.3686
+# on the unaudited fused arm. See docs/RESULTS.md before quoting either
+# number: 0.4279 is the audited result and the one to cite.
 # A control that stays high means something else is carrying the signal and it
 # has to be found before the headline means anything.
 control:

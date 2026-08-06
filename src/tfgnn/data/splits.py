@@ -277,7 +277,9 @@ def supervised_mask(
 
 
 def batch_boundaries(
-    ts_ms: npt.NDArray[np.int64], batch_size: int
+    ts_ms: npt.NDArray[np.int64],
+    batch_size: int,
+    first_batch_size: int | None = None,
 ) -> npt.NDArray[np.int64]:
     """Batch end offsets that never split an equal-millisecond group.
 
@@ -285,6 +287,11 @@ def batch_boundaries(
     batch. A batch is at least `batch_size` long and is then extended to the end
     of whatever timestamp group it landed in, so two events sharing a
     millisecond are always scored against the same pre-batch memory.
+
+    `first_batch_size` shortens only the FIRST batch, which shifts every
+    subsequent boundary. That is the hook for TGL-style random chunk
+    scheduling: see `StreamBatcher.reschedule`. It defaults to `batch_size`,
+    i.e. the fixed grid.
     """
     n = int(ts_ms.size)
     if n == 0:
@@ -294,17 +301,21 @@ def batch_boundaries(
             "ts_ms is not non-decreasing; the stream must be sorted by "
             "(event_ts_ms, transaction_id) before batching."
         )
+    if batch_size < 1:
+        raise SplitError(f"batch_size must be >= 1, got {batch_size}")
 
     ends: list[int] = []
     start = 0
+    step = batch_size if first_batch_size is None else max(1, first_batch_size)
     while start < n:
-        end = min(start + batch_size, n)
+        end = min(start + step, n)
         if end < n:
             # np.searchsorted on the 'right' side of the boundary value is the
             # index just past the last event sharing that millisecond.
             end = int(np.searchsorted(ts_ms, ts_ms[end - 1], side="right"))
         ends.append(end)
         start = end
+        step = batch_size
     return np.asarray(ends, dtype=np.int64)
 
 

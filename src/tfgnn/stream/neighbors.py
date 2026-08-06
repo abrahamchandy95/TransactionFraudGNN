@@ -7,8 +7,9 @@ for a fixture and hopeless at scale: it is O(events) resident, so a 43.8M-event
 stream needs the whole edge list in RAM before the first batch runs.
 
 This structure is O(entities x size) instead -- **independent of how long the
-stream is**. At 275,774 entities and 32 slots it is 70 MB and stays 70 MB whether
-the stream is one million events or one billion.
+stream is**. At 275,774 entities and 16 slots one store is 75 MB and stays 75 MB
+whether the stream is one million events or one billion; the two stores the
+model uses come to 150 MB.
 
 AND WHY IT NEEDS NO SAMPLING API CALL AT ALL
 ---------------------------------------------
@@ -41,7 +42,7 @@ answer "neighbors strictly before t" -- only "the last `size` inserted", which
 silently becomes a leak the moment a batch contains events out of order relative
 to a seed, and makes a trailing-time-window policy impossible to express.
 
-Every slot here carries its own `ts_ms` and `event_seq`. That makes the strict
+Every slot here carries its own `ts_ms`. That makes the strict
 `<` cutoff a comparison on stored data rather than an assumption about insert
 order, and it is what lets `INDUCTIVE` gating work: an entity first seen in the
 test window has a valid, empty, correctly-timestamped buffer rather than a
@@ -62,8 +63,14 @@ IntArray = npt.NDArray[np.int64]
 class TemporalNeighborStore:
     """Ring buffer of the last `size` neighbors per entity, with timestamps.
 
-    Resident cost is `num_nodes * size * 20` bytes (int64 neighbor + int64 ts +
-    int32 seq), and nothing else. It does not grow with the stream.
+    Resident cost is `num_nodes * (16 * size + 16)` bytes and nothing else:
+    int64 `neighbor[N, size]` + int64 `ts_ms[N, size]`, plus an int64 `cursor`
+    and `filled` per entity. 272 B/entity at 16 slots. It does not grow with the
+    stream.
+
+    There is deliberately NO per-slot `event_seq` array: the cutoff is a
+    comparison on `ts_ms`, so a sequence copy would be a second clock to keep
+    consistent and 8 more bytes per slot for nothing.
     """
 
     num_nodes: int
@@ -128,9 +135,25 @@ class TemporalNeighborStore:
         self.neighbor[n_sorted, slot] = others[order]
         self.ts_ms[n_sorted, slot] = times[order]
 
-        counts = np.bincount(nodes, minlength=self.num_nodes)
-        self.cursor = (self.cursor + counts) % self.size
-        self.filled = np.minimum(self.filled + counts, self.size)
+        # SCATTER TO THE TOUCHED NODES ONLY -- O(batch), not O(num_nodes).
+        #
+        # This was `np.bincount(nodes, minlength=self.num_nodes)` followed by two
+        # whole-array updates, so every insert allocated and rewrote three
+        # `num_nodes`-length arrays no matter how small the batch. At 275,774
+        # entities that is invisible; at 150M it dominates the epoch.
+        #
+        # The rewrite is exactly equivalent, not an approximation: `counts` was
+        # zero everywhere except the touched nodes, `cursor` is already kept
+        # reduced mod `size` so `cursor % size` was a no-op for untouched rows,
+        # and `filled` is already capped at `size` so `min(filled, size)` was
+        # too. `starts` (computed above for the per-node ordinal) already gives
+        # the run boundaries, so the touched ids and their counts are free.
+        touched = n_sorted[starts]
+        per_node = np.diff(np.append(starts, n_sorted.size))
+        self.cursor[touched] = (self.cursor[touched] + per_node) % self.size
+        self.filled[touched] = np.minimum(
+            self.filled[touched] + per_node, self.size
+        )
 
     def sample(
         self, seeds: IntArray, before_ts_ms: IntArray, fanout: int

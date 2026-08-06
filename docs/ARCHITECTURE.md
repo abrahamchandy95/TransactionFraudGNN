@@ -120,6 +120,18 @@ reference implementation's per-type embedding trick does not appear here.
 
 ### 2.2 Why only Card and Merchant are node types
 
+> **SUPERSEDED — Device is a memory-bearing type too.** The reasoning below is
+> intact; the *set* it concludes with is not. `src/tfgnn/contract.py:66` is the
+> authority and reads `MEMORY_NODE_TYPES = ("Card", "Merchant", "Device")`.
+> Device was added on measurement: 2,361 devices run at >10× base fraud rate and
+> 829 bridge two or more compromised cards (`docs/CORPUS_PROFILE.md` §3.3).
+> The counts follow: three types are **275,774** entities, not the 133,232 the
+> two-type set implies. `IP_Address` remains excluded — 850,306 IPs would be 75%
+> of the memory table for a measured 1.03× lift. The same stale invariant
+> appears at `docs/DECISIONS.md:135`, `docs/SCHEMA_R4.md:346` and
+> `docs/_r4_schema_spec.md:326`; those are r4-era records, and this is the only
+> live document of the four.
+
 `TGNMemory.update_state(src, dst, t, msg)` takes exactly one source and one
 destination per event, and a payment is a `(card, merchant)` event. A `Party` has
 no payment events, so a Party memory row would be the reset vector forever — a

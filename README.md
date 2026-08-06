@@ -99,7 +99,7 @@ Temporal correctness is **structural** here, not a predicate someone can forget:
 | guarantee | what enforces it |
 |---|---|
 | a transaction cannot enter the state that scores it | `EventMemory` stores a message at commit and consumes it at the *next* batch touching that node |
-| no future edge enters a neighborhood | `TimedCSR.sample_last` uses `searchsorted(..., side="left")` — a strict `<` |
+| no future edge enters a neighborhood | `TemporalNeighborStore.sample` compares each slot's own stored `ts_ms` — a strict `<` (`TimedCSR.sample_last` does the same on the materializing path) |
 | batches never run out of order | `StreamGuard.check` compares batch *N* to batch *N−1*, not just within the batch |
 | an equal-millisecond group is never split across batches | `splits.batch_boundaries` extends each batch to the end of its group |
 | immature labels never reach the loss | `splits.supervised_mask` requires `label_known` **and** availability by the as-of clock |
@@ -129,69 +129,27 @@ mathematics without those four. PyG is still used for `HeteroConv` and
 `TransformerConv`, which are sound.
 
 ---
-
-## Layout
-
-```
-src/tfgnn/
-  contract.py            every column, relation and refusal — one edit per schema change
-  settings.py            .env-backed connection config, pinned to the one graph
-  config.py              project paths, YAML loading
-  tigergraph/
-    client.py            tokens, timeouts, detached polling, GSQL
-    queries.py           the 29 installed queries: names, params, roles, cursors
-    install.py           create + install the query set; --check reports drift
-    gatecheck.py         enforces the *_MUST_BE_ZERO naming convention structurally
-    probe.py             the corpus profiler that produced CORPUS_PROFILE.md
-  export/
-    pager.py             keyset pagination -> Parquet, resumable, monotonicity-checked
-    run.py               the documented export workflow, gates and manifests included
-  data/
-    ids.py               per-batch global<->local id mapping, as tensors
-    splits.py            calendar windows, label maturity, equal-ms batch boundaries
-    load.py              Parquet -> stream; encoders fitted on the train window only
-    build.py             materializing path: whole-window CSR (fixtures, small runs)
-  stream/                THE SCALABLE PATH -- see docs/STREAMING.md
-    source.py            lockstep API paging; O(page_size) resident, never a download
-    neighbors.py         bounded per-entity ring buffer with PER-SLOT timestamps
-    batching.py          EventPage -> Batch, no global materialization
-  model/
-    time_encoder.py      one shared, bounded, log-compressed time encoding
-    memory.py            EventMemory — TGN memory without PyG's four defects
-    relational.py        HeteroConv/TransformerConv, root_weight=False
-    fused.py             the one model, with gated ablations
-  train/
-    loop.py              ordered pass, seam tripwire, run manifest
-    stream_run.py        entry point for the streaming path (remote or cached)
-    run.py               entry point for the materializing path
-    metrics.py           AUC-PR with bootstrap CI, paired delta, recall@FPR, precision@k
-    baselines.py         recency / persistence / EdgeBank null baselines
-```
-
-The eight-arm XGBoost era is preserved at [`docs/legacy/`](docs/legacy/). Its
-results are real and are **not** results for the model described here.
-
----
-
 ## Running it
 
-Training is one command. It reads the exported Parquet snapshot only — no
-TigerGraph connection, no `.env`, no network — and picks CUDA automatically on
-a machine that has it:
+Training is one command. It streams the selected window straight from
+TigerGraph — so it needs `.env` and a reachable instance — and writes no local
+dataset. It picks CUDA automatically on a machine that has it:
 
 ```bash
 make
 ```
 
-That is `--source cached --snapshot data/snapshot --arm fused --seeds 0,1`,
-which is exactly the run behind the published 0.8532 ± 0.0054. The rest:
+That is the `fused` arm over the selected window. **On which number it
+produces, read [`docs/RESULTS.md`](docs/RESULTS.md) first** — this repository
+holds two unreconciled headline results (0.4279 audited, 0.8532 unaudited), and
+the quotable one is 0.4279. The rest:
 
 ```bash
 make help
 ```
 
-`make smoke` is a 30,001-row wiring check on `data/pilot` that finishes in
-seconds; `make check` is an offline preflight; `make control` re-runs with
+`make smoke` is a 30,001-row live-stream wiring check; `make check` verifies
+the interpreter, CUDA and TigerGraph auth without paging; `make control` re-runs with
 `amount` dropped, which must collapse the score; `make results` summarizes the
 metrics JSON. Anything else goes through variables rather than new targets —
 `make ARM=raw_relational SEEDS=0,1,2`, `make ARGS="--hops 2 --layers 2"`.

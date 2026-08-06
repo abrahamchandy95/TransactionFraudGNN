@@ -1,5 +1,51 @@
 # Results — and the four claims that did not survive audit
 
+> ## READ THIS BEFORE QUOTING A NUMBER
+>
+> **This repository contains two headline numbers, from two different runs, and
+> they have never been reconciled. Quote 0.4279.**
+>
+> | | 0.4279 | 0.8532 ± 0.0054 |
+> |---|---|---|
+> | artifact | `artifacts/run2m_long/` | `artifacts/tuned/` |
+> | arm | `raw_relational` | `fused` |
+> | test eval | final epoch | best-validation checkpoint |
+> | seeds | 1 | 2 |
+> | `amount` encoding | z-score | z-score + log + PLE bins |
+> | dead columns | present | dropped |
+> | audited | **yes, three adversarial passes** | **no** |
+>
+> 0.8532 is the better *methodology* — it is what the post-audit runner produces
+> — and it is the number `README.md` and the `Makefile` currently cite. It is
+> also the number that must not go in front of a client, for one specific
+> reason:
+>
+> **§1's leak argument inverts at 0.8532.** That argument is "the model scored
+> 0.4279 while a *non-causal* device fraud counter — one that consumes test
+> labels — scores 0.8428 on the identical rows, so a model consuming test labels
+> would have scored far higher than observed." At 0.8532 the model scores
+> **above** the label-consuming control, and the sentence stops being evidence
+> of anything. This document's own §7 sets the threshold explicitly: *above
+> ~0.70, audit for leakage before celebrating.* That audit has not been run on
+> this arm.
+>
+> Evidence that points the other way, and is real: `--drop-columns amount`
+> collapses the same configuration to **0.3686** (`artifacts/control/`). The
+> score therefore rides on the low-amount probe signature, which is legitimate
+> corpus structure, rather than on device-identity label knowledge. That is
+> suggestive, not sufficient — it rules out one leak, not the class.
+>
+> One more reason not to quote `artifacts/tuned/` as-is: its null baselines are
+> **stale**. It was produced before the baseline fix and computed them from
+> test-window history only, so it records `device_fanout = 0.0921` where the
+> corrected value on identical rows is **0.3083**. The metrics JSON carries a
+> `WARNING` field saying so. The model's own AUC-PR is unaffected; every *delta*
+> in that file is inflated.
+>
+> To resolve this properly: re-run the `fused` arm under the current runner with
+> `--seeds 0,1,2`, then re-run the three-pass leak audit against it. Until then
+> the defensible statement is 0.4279 with the audit behind it.
+
 First measured result for this architecture, on real data. It was audited by
 three independent adversarial passes before being written down, and **the audit
 killed most of the framing while leaving the number intact.** Both halves of that

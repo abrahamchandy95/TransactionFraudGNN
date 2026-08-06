@@ -233,11 +233,34 @@ def _epoch_pass(
     eval_only: bool,
     collect_splits: tuple[str, ...],
     grab_test_context: bool = False,
+    epoch: int = 0,
+    seed: int = 0,
+    reset_state: bool = True,
 ):
-    """Perform one ordered pass over the selected remote or cached stream."""
-    model.reset_memory()
-    batcher.reset()
+    """Perform one ordered pass over the selected remote or cached stream.
+
+    `reset_state=True` clears the memory table and the neighbor ring buffers
+    first. That is correct for BOTH training and offline evaluation: the
+    evaluation pass replays the whole window against the frozen best
+    checkpoint, so it rebuilds exactly the state the model would have had, and
+    starting from a warm table would score the test window against memory that
+    a live system could not have held at that instant.
+
+    `reset_state=False` exists for the serving direction -- resume from a
+    checkpoint and continue -- and requires BOTH the model state_dict and
+    `StreamBatcher.load_state_dict`. Restoring one without the other is the
+    trap: memory would be warm and every neighborhood empty.
+    """
+    if reset_state:
+        model.reset_memory()
+        batcher.reset()
     trainer.guard.reset()
+    # Re-cut the chunk boundaries for this epoch (TGL Algorithm 2). The
+    # evaluation pass keeps the fixed grid so a reported number is not a
+    # function of which boundaries happened to be drawn.
+    batcher.reschedule(
+        epoch=None if eval_only else epoch, seed=seed, batch_size=batch_size
+    )
 
     split_names = (
         "warmup",
@@ -407,6 +430,8 @@ def _train_one_seed(
             batch_size=args.batch_size,
             eval_only=False,
             collect_splits=("validation",),
+            epoch=epoch,
+            seed=seed,
         )
 
         epochs_run = epoch
