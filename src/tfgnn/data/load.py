@@ -21,7 +21,7 @@ signal for a blocking model, and silently zeroing it would throw it away.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +43,167 @@ SENTINEL_NUMERIC: frozenset[str] = frozenset({"device_risk_score", "ip_risk_scor
 #: These get a log transform and a piecewise-linear quantile encoding on top of
 #: the z-score -- see the Encoder docstring for the measured failure this fixes.
 HEAVY_TAILED: frozenset[str] = frozenset({"amount"})
+
+
+@dataclass(slots=True)
+class _RunningMoments:
+    """Mergeable population moments for one numeric feature."""
+
+    count: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+
+    def update(self, values: npt.NDArray[np.float64]) -> None:
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            return
+        n = int(values.size)
+        mean = float(values.mean())
+        delta = mean - self.mean
+        total = self.count + n
+        self.m2 += float(np.square(values - mean).sum())
+        self.m2 += delta * delta * self.count * n / total
+        self.mean += delta * n / total
+        self.count = total
+
+    def std(self) -> float:
+        return float(np.sqrt(self.m2 / self.count)) if self.count else 0.0
+
+
+@dataclass(slots=True)
+class EncoderFitter:
+    """Fit an :class:`Encoder` incrementally without retaining the event stream.
+
+    Means, variances, dead-column detection, and categorical vocabularies are
+    exact over the training rows. The one heavy-tailed feature (``amount``) keeps
+    a deterministic bounded reservoir for its PLE quantiles, so bootstrap memory
+    is independent of the number of transactions and no local snapshot is needed.
+    """
+
+    categorical: tuple[str, ...]
+    numeric: tuple[str, ...]
+    quantile_sample_size: int = 250_000
+    seed: int = 42
+    _categories: dict[str, set[str]] = field(init=False)
+    _moments: dict[str, _RunningMoments] = field(init=False)
+    _log_moments: dict[str, _RunningMoments] = field(init=False)
+    _sample_values: dict[str, npt.NDArray[np.float64]] = field(init=False)
+    _sample_keys: dict[str, npt.NDArray[np.float64]] = field(init=False)
+    _rng: np.random.Generator = field(init=False)
+    rows_seen: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        if self.quantile_sample_size < 1:
+            raise ValueError("quantile_sample_size must be >= 1")
+        self._categories = {c: set() for c in self.categorical}
+        self._moments = {c: _RunningMoments() for c in self.numeric}
+        self._log_moments = {
+            c: _RunningMoments() for c in self.numeric if c in HEAVY_TAILED
+        }
+        self._sample_values = {
+            c: np.empty(0, dtype=np.float64) for c in HEAVY_TAILED if c in self.numeric
+        }
+        self._sample_keys = {
+            c: np.empty(0, dtype=np.float64) for c in HEAVY_TAILED if c in self.numeric
+        }
+        self._rng = np.random.default_rng(self.seed)
+
+    def update(self, table) -> None:
+        """Consume one train-only Arrow table."""
+        self.rows_seen += int(table.num_rows)
+        for col in self.categorical:
+            self._categories[col].update(map(str, table.column(col).to_pylist()))
+
+        for col in self.numeric:
+            values = np.asarray(table.column(col).to_pylist(), dtype=np.float64)
+            values = values[np.isfinite(values)]
+            if col in SENTINEL_NUMERIC:
+                values = values[values != contract.RISK_SENTINEL]
+            self._moments[col].update(values)
+            if col not in HEAVY_TAILED or values.size == 0:
+                continue
+            logged = np.log1p(np.clip(values, 0.0, None))
+            self._log_moments[col].update(logged)
+            self._reservoir_update(col, values)
+
+    def _reservoir_update(
+        self,
+        col: str,
+        values: npt.NDArray[np.float64],
+    ) -> None:
+        keys = self._rng.random(values.size)
+        all_values = np.concatenate((self._sample_values[col], values))
+        all_keys = np.concatenate((self._sample_keys[col], keys))
+        if all_values.size > self.quantile_sample_size:
+            keep = np.argpartition(
+                all_keys,
+                self.quantile_sample_size - 1,
+            )[: self.quantile_sample_size]
+            all_values = all_values[keep]
+            all_keys = all_keys[keep]
+        self._sample_values[col] = all_values
+        self._sample_keys[col] = all_keys
+
+    def finish(self) -> "Encoder":
+        if self.rows_seen == 0:
+            raise BuildError(
+                "cannot fit the encoder: the remote training window is empty"
+            )
+
+        dropped: list[str] = []
+        vocab: dict[str, dict[str, int]] = {}
+        live_cat: list[str] = []
+        for col in self.categorical:
+            distinct = sorted(self._categories[col])
+            if len(distinct) <= 1:
+                dropped.append(col)
+                continue
+            vocab[col] = {v: i + 1 for i, v in enumerate(distinct)}
+            live_cat.append(col)
+
+        mean: dict[str, float] = {}
+        std: dict[str, float] = {}
+        ple_edges: dict[str, npt.NDArray[np.float64]] = {}
+        log_mean: dict[str, float] = {}
+        log_std: dict[str, float] = {}
+        live_num: list[str] = []
+        for col in self.numeric:
+            moments = self._moments[col]
+            s = moments.std()
+            if moments.count == 0 or s < 1e-9:
+                dropped.append(col)
+                continue
+            mean[col] = moments.mean
+            std[col] = s
+            live_num.append(col)
+
+            if col in HEAVY_TAILED:
+                logged = self._log_moments[col]
+                log_mean[col] = logged.mean
+                ls = logged.std()
+                log_std[col] = ls if ls > 1e-9 else 1.0
+                sample = self._sample_values[col]
+                ple_edges[col] = np.unique(np.quantile(sample, Encoder.PLE_QUANTILES))
+
+        if dropped:
+            print(
+                f"  encoder: dropped {len(dropped)} dead column(s): {sorted(dropped)}"
+            )
+        print(
+            f"  encoder: fitted on {self.rows_seen:,} train rows; "
+            f"PLE quantiles use at most {self.quantile_sample_size:,} rows"
+        )
+        return Encoder(
+            vocab=vocab,
+            mean=mean,
+            std=std,
+            numeric=tuple(live_num),
+            categorical=tuple(live_cat),
+            dropped=tuple(dropped),
+            ple_edges=ple_edges,
+            log_mean=log_mean,
+            log_std=log_std,
+        )
 
 
 def _read(path: Path, columns: list[str] | None = None):
@@ -94,8 +255,21 @@ class Encoder:
     log_std: dict[str, float]
 
     #: Tail-dense quantile grid for the piecewise-linear encoding.
-    PLE_QUANTILES = (0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50,
-                     0.75, 0.90, 0.95, 0.99, 0.995, 0.999)
+    PLE_QUANTILES = (
+        0.001,
+        0.005,
+        0.01,
+        0.05,
+        0.10,
+        0.25,
+        0.50,
+        0.75,
+        0.90,
+        0.95,
+        0.99,
+        0.995,
+        0.999,
+    )
 
     @classmethod
     def fit(
@@ -110,7 +284,10 @@ class Encoder:
         vocab: dict[str, dict[str, int]] = {}
         live_cat: list[str] = []
         for col in categorical:
-            values = np.asarray(table.column(col).to_pylist(), dtype=object)[train_mask]
+            values = np.asarray(
+                table.column(col).to_pylist(),
+                dtype=object,
+            )[train_mask]
             distinct = sorted(set(map(str, values)))
             if len(distinct) <= 1:
                 # One value on train means the one-hot is a constant column and
@@ -130,7 +307,10 @@ class Encoder:
         log_std: dict[str, float] = {}
         live_num: list[str] = []
         for col in numeric:
-            values = np.asarray(table.column(col).to_pylist(), dtype="float64")[train_mask]
+            values = np.asarray(
+                table.column(col).to_pylist(),
+                dtype="float64",
+            )[train_mask]
             if col in SENTINEL_NUMERIC:
                 real = values[values != contract.RISK_SENTINEL]
                 if real.size == 0:
@@ -158,29 +338,39 @@ class Encoder:
                 ple_edges[col] = np.unique(edges)
 
         if dropped:
-            print(f"  encoder: dropped {len(dropped)} dead column(s): {sorted(dropped)}")
+            print(
+                f"  encoder: dropped {len(dropped)} dead column(s): {sorted(dropped)}"
+            )
 
         return cls(
-            vocab=vocab, mean=mean, std=std,
-            numeric=tuple(live_num), categorical=tuple(live_cat),
-            dropped=tuple(dropped), ple_edges=ple_edges,
-            log_mean=log_mean, log_std=log_std,
+            vocab=vocab,
+            mean=mean,
+            std=std,
+            numeric=tuple(live_num),
+            categorical=tuple(live_cat),
+            dropped=tuple(dropped),
+            ple_edges=ple_edges,
+            log_mean=log_mean,
+            log_std=log_std,
         )
 
     def width(self) -> int:
         """Exact output width of `transform`, derived from the same lists."""
         w = 0
         for col in self.numeric:
-            w += 1                                     # z-score
+            w += 1
             if col in SENTINEL_NUMERIC:
-                w += 1                                 # presence mask
+                w += 1
             if col in self.ple_edges:
-                w += 1 + len(self.ple_edges[col])      # log-z + PLE bins
+                w += 1 + len(self.ple_edges[col])
         for col in self.categorical:
             w += len(self.vocab[col]) + 1
         return w
 
-    def transform(self, table) -> tuple[npt.NDArray[np.float32], tuple[str, ...]]:
+    def transform(
+        self,
+        table,
+    ) -> tuple[npt.NDArray[np.float32], tuple[str, ...]]:
         n = table.num_rows
         blocks: list[npt.NDArray[np.float32]] = []
         names: list[str] = []
@@ -223,11 +413,19 @@ class Encoder:
 
         for col in self.categorical:
             table_vocab = self.vocab[col]
-            raw = np.asarray(table.column(col).to_pylist(), dtype=object)
-            idx = np.fromiter(
-                (table_vocab.get(str(x), 0) for x in raw), dtype=np.int64, count=n
+            raw = np.asarray(
+                table.column(col).to_pylist(),
+                dtype=object,
             )
-            onehot = np.zeros((n, len(table_vocab) + 1), dtype="float32")
+            idx = np.fromiter(
+                (table_vocab.get(str(x), 0) for x in raw),
+                dtype=np.int64,
+                count=n,
+            )
+            onehot = np.zeros(
+                (n, len(table_vocab) + 1),
+                dtype="float32",
+            )
             onehot[np.arange(n), idx] = 1.0
             blocks.append(onehot)
             names.extend([f"{col}={k}" for k in ("<unk>", *sorted(table_vocab))])
@@ -240,22 +438,40 @@ def load_snapshot(
     snapshot: Path,
     train_end_ts_ms: int,
     memory_node_types: tuple[str, ...] = contract.MEMORY_NODE_TYPES,
-) -> tuple[EventStream, StableIndex, dict[tuple[str, str, str], TimedCSR]]:
+) -> tuple[
+    EventStream,
+    StableIndex,
+    dict[tuple[str, str, str], TimedCSR],
+]:
     """Read an export directory into everything the trainer needs."""
     print(f"reading {snapshot}")
 
     # -- transactions, in stream order ------------------------------------
     keep = [c for c in contract.TRANSACTION_COLUMNS if c != "event_time"]
     tx = _read(snapshot / "transactions", keep)
-    order = pc.sort_indices(tx, sort_keys=[("event_ts_ms", "ascending"),
-                                           ("transaction_id", "ascending")])
+    order = pc.sort_indices(
+        tx,
+        sort_keys=[
+            ("event_ts_ms", "ascending"),
+            ("transaction_id", "ascending"),
+        ],
+    )
     tx = tx.take(order)
     n = tx.num_rows
     print(f"  transactions: {n:,}")
 
-    tid = np.asarray(tx.column("transaction_id").to_pylist(), dtype=object)
-    event_seq = np.asarray(tx.column("event_seq").to_pylist(), dtype=np.int64)
-    ts_ms = np.asarray(tx.column("event_ts_ms").to_pylist(), dtype=np.int64)
+    tid = np.asarray(
+        tx.column("transaction_id").to_pylist(),
+        dtype=object,
+    )
+    event_seq = np.asarray(
+        tx.column("event_seq").to_pylist(),
+        dtype=np.int64,
+    )
+    ts_ms = np.asarray(
+        tx.column("event_ts_ms").to_pylist(),
+        dtype=np.int64,
+    )
 
     # -- constants asserted, then dropped ---------------------------------
     for col, expected in contract.CONSTANT_COLUMNS.items():
@@ -269,11 +485,26 @@ def load_snapshot(
             )
 
     # -- labels, joined under the maturity clock --------------------------
-    lab = _read(snapshot / "labels", ["transaction_id", contract.LABEL,
-                                      "label_available_ts_ms"])
-    lab_id = np.asarray(lab.column("transaction_id").to_pylist(), dtype=object)
-    lab_y = np.asarray(lab.column(contract.LABEL).to_pylist(), dtype=np.int64)
-    lab_ts = np.asarray(lab.column("label_available_ts_ms").to_pylist(), dtype=np.int64)
+    lab = _read(
+        snapshot / "labels",
+        [
+            "transaction_id",
+            contract.LABEL,
+            "label_available_ts_ms",
+        ],
+    )
+    lab_id = np.asarray(
+        lab.column("transaction_id").to_pylist(),
+        dtype=object,
+    )
+    lab_y = np.asarray(
+        lab.column(contract.LABEL).to_pylist(),
+        dtype=np.int64,
+    )
+    lab_ts = np.asarray(
+        lab.column("label_available_ts_ms").to_pylist(),
+        dtype=np.int64,
+    )
 
     # Every row in the label export is mature by construction (the query filters
     # on both as-of clocks). A transaction absent from it has NO usable label,
@@ -288,18 +519,40 @@ def load_snapshot(
             label[i] = bool(lab_y[j])
             label_avail[i] = lab_ts[j]
             hit += 1
-    print(f"  labels: {hit:,} mature of {n:,} ({100*hit/max(n,1):.1f}%), "
-          f"{int(label.sum()):,} fraud")
+    print(
+        f"  labels: {hit:,} mature of {n:,} "
+        f"({100 * hit / max(n, 1):.1f}%), "
+        f"{int(label.sum()):,} fraud"
+    )
 
     # -- endpoints, from the event relation export ------------------------
-    rel = _read(snapshot / "event_relations",
-                ["source_id", "relation_type", "target_id", "event_ts_ms"])
-    rel_src = np.asarray(rel.column("source_id").to_pylist(), dtype=object)
-    rel_type = np.asarray(rel.column("relation_type").to_pylist(), dtype=object)
-    rel_tgt = np.asarray(rel.column("target_id").to_pylist(), dtype=object)
+    rel = _read(
+        snapshot / "event_relations",
+        [
+            "source_id",
+            "relation_type",
+            "target_id",
+            "event_ts_ms",
+        ],
+    )
+    rel_src = np.asarray(
+        rel.column("source_id").to_pylist(),
+        dtype=object,
+    )
+    rel_type = np.asarray(
+        rel.column("relation_type").to_pylist(),
+        dtype=object,
+    )
+    rel_tgt = np.asarray(
+        rel.column("target_id").to_pylist(),
+        dtype=object,
+    )
     print(f"  event relation rows: {rel.num_rows:,}")
 
-    index = StableIndex.from_export(snapshot, memory_node_types)
+    index = StableIndex.from_export(
+        snapshot,
+        memory_node_types,
+    )
     for t in memory_node_types:
         print(f"  {t}: {index.counts[t]:,} entities")
 
@@ -315,30 +568,47 @@ def load_snapshot(
         if node_type not in memory_node_types:
             continue
         sel = rel_type == rt
-        srcs, tgts = rel_src[sel], rel_tgt[sel]
+        srcs = rel_src[sel]
+        tgts = rel_tgt[sel]
         table_vocab = index.tables[node_type]
-        for s, g in zip(srcs, tgts):
-            i = row_of.get(s)
+        for source_id, target_id in zip(srcs, tgts):
+            i = row_of.get(source_id)
             if i is None:
                 continue
-            d = table_vocab.get(g)
-            if d is None:
+            dense = table_vocab.get(target_id)
+            if dense is None:
                 continue
-            endpoints[node_type][i] = d
+            endpoints[node_type][i] = dense
             present[node_type][i] = True
     for t in memory_node_types:
-        print(f"  {t} endpoint coverage: {100*present[t].mean():.1f}%")
+        print(f"  {t} endpoint coverage: {100 * present[t].mean():.1f}%")
 
     # -- features, fitted on train only -----------------------------------
     train_mask = ts_ms < train_end_ts_ms
     features = contract.model_feature_columns()
-    categorical = tuple(c for c in features if c in {"currency", "entry_mode",
-                                                     "merchant_category_code"})
+    categorical = tuple(
+        c
+        for c in features
+        if c
+        in {
+            "currency",
+            "entry_mode",
+            "merchant_category_code",
+        }
+    )
     numeric = tuple(c for c in features if c not in categorical)
-    encoder = Encoder.fit(tx, categorical, numeric, train_mask)
+    encoder = Encoder.fit(
+        tx,
+        categorical,
+        numeric,
+        train_mask,
+    )
     raw, raw_columns = encoder.transform(tx)
-    print(f"  feature width: {raw.shape[1]} "
-          f"({len(numeric)} numeric + {len(categorical)} categorical)")
+    print(
+        f"  feature width: {raw.shape[1]} "
+        f"({len(numeric)} numeric + "
+        f"{len(categorical)} categorical)"
+    )
 
     stream = EventStream(
         event_seq=event_seq,
@@ -352,7 +622,10 @@ def load_snapshot(
     )
 
     # -- time-sorted adjacency, one per message-passing relation ----------
-    csr: dict[tuple[str, str, str], TimedCSR] = {}
+    csr: dict[
+        tuple[str, str, str],
+        TimedCSR,
+    ] = {}
     for src_t, name, dst_t in contract.RELATION_KEYS:
         # The CSR is keyed by the DESTINATION (the seed we sample for) and
         # stores the SOURCE as the neighbor.

@@ -4,19 +4,19 @@
 # THE ONE COMMAND
 # ======================================================================
 #
-#     make                trains the fused model on data/snapshot and prints
-#                         test AUC-PR against the null baselines
+#     make                streams the selected window directly from TigerGraph
+#                         and prints test AUC-PR against the null baselines
 #
-# That is the whole interface for training. It reads the exported Parquet
-# snapshot only -- no TigerGraph connection, no .env, no network. On a machine
-# with a GPU it picks CUDA automatically (`--device auto`).
+# That is the whole interface for training. It needs `.env` and a reachable
+# instance, but writes no dataset or cache locally. On a machine with a GPU it
+# picks CUDA automatically (`--device auto`).
 #
-# Everything else is either a shortcut (`make smoke`) or a step you only need
-# once per machine (`make env`, `make export`).
+# Everything else is either a shortcut (`make smoke`) or explicit setup/debugging
+# (`make env`, `make install-queries`, optional `make export`).
 #
 #     make help           list every target with its one-line purpose
-#     make check          offline preflight: interpreter, deps, snapshot
-#     make smoke          30k-row run on data/pilot, ~1 min, proves the wiring
+#     make check          interpreter, deps, credentials, live connection
+#     make smoke          30k-row live-stream run that proves the wiring
 #     make train          the real run (this is the default target)
 #     make control        the leak control: same run with `amount` removed
 #     make results        print the metrics JSON a run just wrote
@@ -28,7 +28,7 @@
 #     make ARM=raw_relational        one ablation arm
 #     make SEEDS=0,1,2               three seeds instead of two
 #     make DEVICE=cuda               force CUDA (auto already finds it)
-#     make SNAPSHOT=data/pilot       a different export
+#     make START_AFTER_SEQ=... STOP_AFTER_SEQ=...   a different live window
 #     make OUT=artifacts/mine        write somewhere else
 #     make EPOCHS=50 PATIENCE=5      a longer budget
 #     make ARGS="--hops 2 --layers 2 --fanout2 8"   anything else
@@ -36,25 +36,21 @@
 # ARGS is appended last, so it overrides any flag this file sets. Every flag
 # lives in src/tfgnn/train/stream_run.py -- `make train ARGS=--help` lists them.
 #
-# The published result -- test AUC-PR 0.8532 +/- 0.0054 over 2 seeds, and the
-# `amount`-removed control at 0.3686 that shows the score is a real signature
-# and not a leak -- is exactly `make` and `make control` at these defaults.
+# Remote-first training changes the execution path and also enforces the training
+# label-as-of clock. Historical cached-path numbers must be rerun before reuse.
 #
 # ======================================================================
 # ON A FRESH MACHINE (the NVIDIA box)
 # ======================================================================
-# data/ and artifacts/ are gitignored, so a clone has code but no snapshot:
 #
-#     make env                       venv + requirements  (see docs/CUDA.md
-#                                    for the CUDA torch/PyG pins first)
-#     make install-queries           CREATE + INSTALL the GSQL set   (needs .env)
-#     make export                    page the snapshot out to Parquet (needs .env)
-#     make                           train
+#     make env                       venv + requirements
+#     $EDITOR .env                   TigerGraph host + secret
+#     make install-queries           CREATE + INSTALL the GSQL set
+#     make check                     verify Python, CUDA, and TigerGraph auth
+#     make                           stream and train; no local dataset
 #
-# `make export` is the only long, stateful step: it walks the stream in pages
-# and reconciles a pre/post manifest, so writes to the graph must be paused for
-# its duration. Its window is pinned by the *_SEQ variables below; those are the
-# exact values behind the published 2M-event snapshot.
+# `make export` remains an explicit archival/debugging tool. Training does not
+# call it and does not require `data/snapshot/`.
 
 PYTHON   ?= .venv/bin/python
 SNAPSHOT ?= data/snapshot
@@ -77,9 +73,12 @@ PAGE_SIZE          ?= 10000
 # Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
 RUN := PYTHONPATH=src $(PYTHON) -m
 
-TRAIN_FLAGS = --source cached --snapshot $(SNAPSHOT) --arm $(ARM) --seeds $(SEEDS) \
+TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
-              --out $(OUT)
+              --page-size $(PAGE_SIZE) --cutoff-seq $(CUTOFF_SEQ) \
+              --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
+              --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
+              --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT)
 
 .DEFAULT_GOAL := train
 .PHONY: train smoke control check results env install-queries probe export help
@@ -93,18 +92,13 @@ TRAIN_FLAGS = --source cached --snapshot $(SNAPSHOT) --arm $(ARM) --seeds $(SEED
 # strongest non-degenerate null -- an AUC-PR alone is not interpretable at
 # 0.135% prevalence.
 train:
-	@test -d "$(SNAPSHOT)" || { \
-	  echo "no snapshot at $(SNAPSHOT)/"; \
-	  echo "run 'make export' (needs .env and a reachable instance),"; \
-	  echo "or point at another one: make SNAPSHOT=data/pilot"; exit 1; }
 	$(RUN) tfgnn.train.stream_run $(TRAIN_FLAGS) $(ARGS)
 
-# 30,001 rows, one seed, two epochs. Proves the encoder, the sampler, the
-# memory pass and the metrics all run end to end before committing an hour to
-# the real snapshot. The number it prints is not a result.
+# 30,001 live rows, one seed, two epochs. Proves the connection, encoder,
+# sampler, memory pass and metrics before the full selected window.
 smoke:
-	$(MAKE) train SNAPSHOT=data/pilot SEEDS=0 EPOCHS=2 PATIENCE=2 \
-	  OUT=artifacts/smoke ARGS="$(ARGS)"
+	$(MAKE) train START_AFTER_SEQ=38749422 STOP_AFTER_SEQ=38779423 \
+	  SEEDS=0 EPOCHS=2 PATIENCE=2 OUT=artifacts/smoke ARGS="$(ARGS)"
 
 # The validity control, and the reason the headline number is believable: drop
 # the `amount` column and the score must COLLAPSE. It does -- 0.8532 -> 0.3686.
@@ -118,7 +112,7 @@ control:
 # INSPECTION
 # ----------------------------------------------------------------------
 
-# Offline preflight. Never touches the network; safe before a long run.
+# Live preflight. Authenticates but does not page the event stream.
 check:
 	@test -x "$(PYTHON)" || { echo "no interpreter at $(PYTHON) -- run 'make env'"; exit 1; }
 	@$(PYTHON) -c "import sys; print('python     ', sys.version.split()[0])"
@@ -126,9 +120,7 @@ check:
 	  || { echo "torch missing -- run 'make env'"; exit 1; }
 	@$(PYTHON) -c "import torch_geometric as g; print('pyg        ', g.__version__)"
 	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.accel.device import describe_device, pick_device; print('device     ', describe_device(pick_device('$(DEVICE)')))"
-	@test -d "$(SNAPSHOT)" \
-	  && $(PYTHON) -c "import glob,pyarrow.parquet as pq; f=sorted(glob.glob('$(SNAPSHOT)/transactions/*.parquet')); print('snapshot    $(SNAPSHOT):', sum(pq.ParquetFile(x).metadata.num_rows for x in f), 'rows in', len(f), 'file(s)')" \
-	  || echo "snapshot    $(SNAPSHOT): MISSING -- run 'make export'"
+	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.tigergraph.client import Client; c=Client(); print('TigerGraph ', c.settings.host, '/', c.graphname)"
 
 # Summarize whatever metrics JSON the last run left in $(OUT).
 results:
@@ -201,15 +193,15 @@ export:
 	  --out $(SNAPSHOT) $(ARGS)
 
 help:
-	@echo "make            train the fused model on $(SNAPSHOT)   (default)"
-	@echo "make smoke      30k-row wiring check on data/pilot, ~1 min"
+	@echo "make            stream from TigerGraph and train the fused model (default)"
+	@echo "make smoke      30k-row live-stream wiring check"
 	@echo "make control    same run with 'amount' dropped -- must collapse"
-	@echo "make check      offline preflight: interpreter, deps, snapshot"
+	@echo "make check      interpreter, deps, CUDA and TigerGraph auth"
 	@echo "make results    summarize the metrics JSON in $(OUT)"
 	@echo "make env        create .venv and install requirements"
-	@echo "make export     page a snapshot out of TigerGraph (needs .env)"
+	@echo "make export     OPTIONAL archival/debug Parquet export"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"
 	@echo "make probe      re-measure the live corpus (needs .env)"
 	@echo
-	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE SNAPSHOT OUT ARGS"
+	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE START_AFTER_SEQ STOP_AFTER_SEQ OUT ARGS"
 	@echo "e.g. make ARM=raw_relational SEEDS=0,1,2 DEVICE=cuda"

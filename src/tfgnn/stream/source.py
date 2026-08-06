@@ -48,8 +48,15 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from tfgnn import contract
-from tfgnn.data.load import Encoder
-from tfgnn.export.pager import Cursor, _control, _rows, initial_cursor, sort_page
+from tfgnn.data.load import Encoder, EncoderFitter
+from tfgnn.data.splits import SplitPlan, windowed_plan_from_cuts
+from tfgnn.export.pager import (
+    Cursor,
+    _control,
+    _rows,
+    initial_cursor,
+    sort_page,
+)
 from tfgnn.tigergraph import queries
 from tfgnn.tigergraph.client import Client
 
@@ -65,6 +72,266 @@ ENDPOINT_RELATIONS: dict[str, str] = {
 
 class StreamError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteBootstrap:
+    """Small, reusable metadata learned from one bounded remote pre-pass."""
+
+    index: dict[str, dict[str, int]]
+    plan: SplitPlan
+    encoder: Encoder
+    rows: int
+
+
+def _effective_stop(
+    cutoff_seq: int,
+    stop_after_seq: int | None,
+) -> int:
+    stop = cutoff_seq if stop_after_seq is None else min(cutoff_seq, stop_after_seq)
+    if stop < 1:
+        raise StreamError(f"effective stop sequence must be positive, got {stop}")
+    return stop
+
+
+def _topology_pages(
+    client: Client,
+    *,
+    cutoff_seq: int,
+    start_after_seq: int,
+    stop_after_seq: int | None,
+    page_size: int,
+) -> Iterator[tuple[list[dict], list[dict]]]:
+    """Yield aligned transaction/relation pages without labels or disk writes."""
+    tx_q = queries.get("tfgnn_export_transactions_page")
+    rel_q = queries.get("tfgnn_export_event_relations_page")
+    effective_stop = _effective_stop(
+        cutoff_seq,
+        stop_after_seq,
+    )
+    size = min(
+        page_size,
+        tx_q.max_page_size,
+        rel_q.max_page_size,
+    )
+    if size < 1:
+        raise StreamError(f"page_size must be >= 1, got {page_size}")
+
+    tx_cur = initial_cursor(tx_q)
+    tx_cur.values["after_event_seq"] = start_after_seq
+    rel_cur = Cursor(dict(tx_cur.values))
+
+    while True:
+        tx = client.run(
+            tx_q.name,
+            tx_q.bind(
+                **tx_cur.values,
+                export_through_event_seq=effective_stop,
+                page_size=size,
+            ),
+        )
+        if int(_control(tx, "rows_returned")) == 0:
+            return
+        rows = sort_page(
+            _rows(tx, "transaction_rows"),
+            tx_q.sort_keys,
+        )
+
+        rel = client.run(
+            rel_q.name,
+            rel_q.bind(
+                **rel_cur.values,
+                export_through_event_seq=effective_stop,
+                page_size=size,
+            ),
+        )
+        rel_rows = sort_page(
+            _rows(rel, "event_relation_rows"),
+            rel_q.sort_keys,
+        )
+        yield rows, rel_rows
+
+        tx_cur = tx_cur.advance(tx, tx_q.cursor)
+        rel_cur = rel_cur.advance(rel, rel_q.cursor)
+
+
+def bootstrap_remote(
+    client: Client,
+    *,
+    cutoff_seq: int,
+    start_after_seq: int,
+    stop_after_seq: int | None,
+    page_size: int,
+    drop_columns: tuple[str, ...] = (),
+    quantile_sample_size: int = 250_000,
+) -> RemoteBootstrap:
+    """Learn the entity index, split cuts, and train-only encoder remotely.
+
+    This is one read-only pre-pass over the selected event window. It writes no
+    Parquet and retains only the active entity ids, one timestamp group, exact
+    running moments/vocabularies, and a bounded ``amount`` quantile reservoir.
+    """
+    effective_stop = _effective_stop(
+        cutoff_seq,
+        stop_after_seq,
+    )
+    expected_rows = effective_stop - start_after_seq
+    if expected_rows < 4:
+        raise StreamError(
+            f"remote window has only {expected_rows} expected row(s); "
+            "need at least four"
+        )
+
+    fractions = (0.15, 0.55, 0.15, 0.15)
+    positions = [0]
+    acc = 0.0
+    for fraction in fractions[:-1]:
+        acc += fraction
+        positions.append(
+            min(
+                int(expected_rows * acc),
+                expected_rows - 1,
+            )
+        )
+    positions.append(expected_rows - 1)
+
+    wanted = set(positions)
+    cut_ts: dict[int, int] = {}
+    train_cut_position = positions[2]
+
+    keep = [c for c in contract.model_feature_columns() if c not in drop_columns]
+    if drop_columns:
+        print(f"  feature-ablation control: dropping {sorted(drop_columns)}")
+
+    categorical = tuple(
+        c
+        for c in keep
+        if c
+        in {
+            "currency",
+            "entry_mode",
+            "merchant_category_code",
+        }
+    )
+    numeric = tuple(c for c in keep if c not in categorical)
+    fitter = EncoderFitter(
+        categorical=categorical,
+        numeric=numeric,
+        quantile_sample_size=quantile_sample_size,
+    )
+
+    entity_ids: dict[str, set[str]] = {
+        node_type: set() for node_type in ENDPOINT_RELATIONS.values()
+    }
+    fit_buffer: list[dict] = []
+    pending_group: list[dict] = []
+    pending_ts: int | None = None
+    fit_finished = False
+    count = 0
+    previous_seq = start_after_seq
+
+    def flush_fit_buffer() -> None:
+        nonlocal fit_buffer
+        if fit_buffer:
+            fitter.update(pa.Table.from_pylist(fit_buffer))
+            fit_buffer = []
+
+    def finish_group(end_position: int) -> None:
+        nonlocal pending_group, fit_finished
+        if not pending_group or fit_finished:
+            pending_group = []
+            return
+
+        if end_position <= train_cut_position:
+            fit_buffer.extend(pending_group)
+            if len(fit_buffer) >= 50_000:
+                flush_fit_buffer()
+        else:
+            # The group containing the row-quantile boundary is deliberately
+            # excluded in full, matching Encoder.fit(ts < train_end_ts_ms).
+            flush_fit_buffer()
+            fit_finished = True
+
+        pending_group = []
+
+    print("remote bootstrap (no local snapshot):")
+    for rows, rel_rows in _topology_pages(
+        client,
+        cutoff_seq=cutoff_seq,
+        start_after_seq=start_after_seq,
+        stop_after_seq=stop_after_seq,
+        page_size=page_size,
+    ):
+        for relation in rel_rows:
+            node_type = ENDPOINT_RELATIONS.get(str(relation["relation_type"]))
+            if node_type is not None:
+                entity_ids[node_type].add(str(relation["target_id"]))
+
+        for row in rows:
+            seq = int(row["event_seq"])
+            if seq != previous_seq + 1:
+                raise StreamError(
+                    f"event_seq is not dense at {seq}; "
+                    f"expected {previous_seq + 1}. "
+                    "The remote bootstrap relies on the measured "
+                    "gap-free sequence."
+                )
+            previous_seq = seq
+
+            ts = int(row["event_ts_ms"])
+            if count in wanted:
+                cut_ts[count] = ts
+
+            if pending_ts is None:
+                pending_ts = ts
+            elif ts != pending_ts:
+                finish_group(count)
+                pending_ts = ts
+
+            if not fit_finished:
+                pending_group.append({column: row[column] for column in keep})
+
+            count += 1
+
+    finish_group(count)
+    flush_fit_buffer()
+
+    if count != expected_rows:
+        raise StreamError(
+            f"remote bootstrap read {count:,} rows but sequence bounds imply "
+            f"{expected_rows:,}; graph writes may have occurred or the "
+            "sequence is not dense"
+        )
+
+    missing = [position for position in positions if position not in cut_ts]
+    if missing:
+        raise StreamError(f"failed to observe split positions {missing}")
+
+    cuts = [
+        cut_ts[positions[0]],
+        cut_ts[positions[1]],
+        cut_ts[positions[2]],
+        cut_ts[positions[3]],
+        cut_ts[positions[4]] + 1,
+    ]
+    plan = windowed_plan_from_cuts(cuts)
+    encoder = fitter.finish()
+
+    index = {
+        node_type: {external_id: dense for dense, external_id in enumerate(sorted(ids))}
+        for node_type, ids in entity_ids.items()
+    }
+
+    for node_type, ids in index.items():
+        print(f"  {node_type}: {len(ids):,} active entities")
+    print(f"  window: {count:,} rows")
+
+    return RemoteBootstrap(
+        index=index,
+        plan=plan,
+        encoder=encoder,
+        rows=count,
+    )
 
 
 @dataclass(slots=True)
@@ -107,7 +374,7 @@ class RemoteStreamSource(StreamSource):
     start_after_seq: int = 0
     stop_after_seq: int | None = None
     page_size: int = 10_000
-    #: Written as Parquet while paging, so later epochs replay locally.
+    #: Optional legacy cache. Remote training passes None and writes nothing.
     cache_dir: Path | None = None
     categorical: tuple[str, ...] = ()
     numeric: tuple[str, ...] = ()
@@ -121,101 +388,214 @@ class RemoteStreamSource(StreamSource):
         rel_q = queries.get("tfgnn_export_event_relations_page")
         lab_q = queries.get("tfgnn_export_labels_page")
 
+        effective_stop = _effective_stop(
+            self.cutoff_seq,
+            self.stop_after_seq,
+        )
+        size = min(
+            self.page_size,
+            tx_q.max_page_size,
+            rel_q.max_page_size,
+            lab_q.max_page_size,
+        )
+        if size < 1:
+            raise StreamError(f"page_size must be >= 1, got {self.page_size}")
+
         tx_cur = initial_cursor(tx_q)
         tx_cur.values["after_event_seq"] = self.start_after_seq
         rel_cur = Cursor(dict(tx_cur.values))
         lab_cur = Cursor(dict(tx_cur.values))
 
         while True:
-            tx = self.client.run(tx_q.name, tx_q.bind(
-                **tx_cur.values, export_through_event_seq=self.cutoff_seq,
-                page_size=self.page_size))
+            tx = self.client.run(
+                tx_q.name,
+                tx_q.bind(
+                    **tx_cur.values,
+                    export_through_event_seq=effective_stop,
+                    page_size=size,
+                ),
+            )
             if int(_control(tx, "rows_returned")) == 0:
                 return
-            rows = sort_page(_rows(tx, "transaction_rows"), tx_q.sort_keys)
+            rows = sort_page(
+                _rows(tx, "transaction_rows"),
+                tx_q.sort_keys,
+            )
 
-            rel = self.client.run(rel_q.name, rel_q.bind(
-                **rel_cur.values, export_through_event_seq=self.cutoff_seq,
-                page_size=self.page_size))
-            rel_rows = sort_page(_rows(rel, "event_relation_rows"), rel_q.sort_keys)
+            rel = self.client.run(
+                rel_q.name,
+                rel_q.bind(
+                    **rel_cur.values,
+                    export_through_event_seq=effective_stop,
+                    page_size=size,
+                ),
+            )
+            rel_rows = sort_page(
+                _rows(rel, "event_relation_rows"),
+                rel_q.sort_keys,
+            )
 
-            lab = self.client.run(lab_q.name, lab_q.bind(
-                **lab_cur.values, export_through_event_seq=self.cutoff_seq,
-                labels_as_of_event_seq=self.labels_as_of_seq,
-                labels_as_of_ts_ms=self.labels_as_of_ts_ms,
-                page_size=self.page_size))
-            lab_rows = sort_page(_rows(lab, "label_rows"), lab_q.sort_keys)
+            lab = self.client.run(
+                lab_q.name,
+                lab_q.bind(
+                    **lab_cur.values,
+                    export_through_event_seq=effective_stop,
+                    labels_as_of_event_seq=self.labels_as_of_seq,
+                    labels_as_of_ts_ms=self.labels_as_of_ts_ms,
+                    page_size=size,
+                ),
+            )
+            lab_rows = sort_page(
+                _rows(lab, "label_rows"),
+                lab_q.sort_keys,
+            )
 
-            page = self._assemble(rows, rel_rows, lab_rows)
+            page = self._assemble(
+                rows,
+                rel_rows,
+                lab_rows,
+            )
+
             if self.cache_dir is not None:
-                self._write_cache(rows, rel_rows, lab_rows)
+                self._write_cache(
+                    rows,
+                    rel_rows,
+                    lab_rows,
+                )
+
             yield page
 
-            tx_cur = tx_cur.advance(tx, tx_q.cursor)
-            rel_cur = rel_cur.advance(rel, rel_q.cursor)
-            lab_cur = lab_cur.advance(lab, lab_q.cursor)
+            tx_cur = tx_cur.advance(
+                tx,
+                tx_q.cursor,
+            )
+            rel_cur = rel_cur.advance(
+                rel,
+                rel_q.cursor,
+            )
+            lab_cur = lab_cur.advance(
+                lab,
+                lab_q.cursor,
+            )
 
             # The labels page filters to mature rows, so its cursor lags the
             # transaction cursor. Realigning it every page is what keeps the
             # three walks over the same window instead of drifting apart.
             lab_cur.values = dict(tx_cur.values)
 
-            if self.stop_after_seq is not None:
-                if int(tx_cur.values["after_event_seq"]) >= self.stop_after_seq:
-                    return
+            if (
+                self.stop_after_seq is not None
+                and int(tx_cur.values["after_event_seq"]) >= self.stop_after_seq
+            ):
+                return
 
     def _assemble(
-        self, rows: list[dict], rel_rows: list[dict], lab_rows: list[dict]
+        self,
+        rows: list[dict],
+        rel_rows: list[dict],
+        lab_rows: list[dict],
     ) -> EventPage:
         n = len(rows)
-        tid = [str(r["transaction_id"]) for r in rows]
-        row_of = {t: i for i, t in enumerate(tid)}
+        transaction_ids = [str(row["transaction_id"]) for row in rows]
+        row_of = {
+            transaction_id: position
+            for position, transaction_id in enumerate(transaction_ids)
+        }
 
-        endpoints = {t: np.full(n, -1, dtype=np.int64) for t in ENDPOINT_RELATIONS.values()}
-        for r in rel_rows:
-            node_type = ENDPOINT_RELATIONS.get(str(r["relation_type"]))
+        endpoints = {
+            node_type: np.full(
+                n,
+                -1,
+                dtype=np.int64,
+            )
+            for node_type in ENDPOINT_RELATIONS.values()
+        }
+
+        for relation in rel_rows:
+            node_type = ENDPOINT_RELATIONS.get(str(relation["relation_type"]))
             if node_type is None:
                 continue
-            i = row_of.get(str(r["source_id"]))
-            if i is None:
+
+            position = row_of.get(str(relation["source_id"]))
+            if position is None:
                 continue
-            dense = self.index[node_type].get(str(r["target_id"]))
-            if dense is not None:
-                endpoints[node_type][i] = dense
+
+            external_id = str(relation["target_id"])
+            dense = self.index[node_type].get(external_id)
+            if dense is None:
+                raise StreamError(
+                    f"{node_type} id {external_id!r} appeared after "
+                    "remote bootstrap; the graph changed between passes"
+                )
+
+            endpoints[node_type][position] = dense
 
         label = np.zeros(n, dtype=bool)
-        avail = np.zeros(n, dtype=np.int64)
-        for r in lab_rows:
-            i = row_of.get(str(r["transaction_id"]))
-            if i is not None:
-                label[i] = bool(int(r[contract.LABEL]))
-                avail[i] = int(r["label_available_ts_ms"])
+        available = np.zeros(
+            n,
+            dtype=np.int64,
+        )
+        for row in lab_rows:
+            position = row_of.get(str(row["transaction_id"]))
+            if position is not None:
+                label[position] = bool(int(row[contract.LABEL]))
+                available[position] = int(row["label_available_ts_ms"])
 
         table = pa.Table.from_pylist(rows)
         raw, raw_columns = self.encoder.transform(table)
-        contract.assert_no_forbidden(raw_columns, "EventPage.raw")
-        contract.assert_no_raw_clocks(raw_columns, "EventPage.raw")
+        contract.assert_no_forbidden(
+            raw_columns,
+            "EventPage.raw",
+        )
+        contract.assert_no_raw_clocks(
+            raw_columns,
+            "EventPage.raw",
+        )
 
         return EventPage(
-            transaction_id=tid,
-            event_seq=np.array([int(r["event_seq"]) for r in rows], dtype=np.int64),
-            ts_ms=np.array([int(r["event_ts_ms"]) for r in rows], dtype=np.int64),
+            transaction_id=transaction_ids,
+            event_seq=np.array(
+                [int(row["event_seq"]) for row in rows],
+                dtype=np.int64,
+            ),
+            ts_ms=np.array(
+                [int(row["event_ts_ms"]) for row in rows],
+                dtype=np.int64,
+            ),
             raw=raw,
             label=label,
-            label_available_ts_ms=avail,
+            label_available_ts_ms=available,
             endpoints=endpoints,
         )
 
-    def _write_cache(self, rows: list[dict], rel_rows: list[dict], lab_rows: list[dict]) -> None:
+    def _write_cache(
+        self,
+        rows: list[dict],
+        rel_rows: list[dict],
+        lab_rows: list[dict],
+    ) -> None:
         assert self.cache_dir is not None
-        for name, payload in (("transactions", rows), ("event_relations", rel_rows),
-                              ("labels", lab_rows)):
+
+        payloads = (
+            ("transactions", rows),
+            ("event_relations", rel_rows),
+            ("labels", lab_rows),
+        )
+        for name, payload in payloads:
             if not payload:
                 continue
-            d = self.cache_dir / name
-            d.mkdir(parents=True, exist_ok=True)
-            pq.write_table(pa.Table.from_pylist(payload),
-                           d / f"part-{self._shard:05d}.parquet", compression="zstd")
+
+            directory = self.cache_dir / name
+            directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+            pq.write_table(
+                pa.Table.from_pylist(payload),
+                directory / f"part-{self._shard:05d}.parquet",
+                compression="zstd",
+            )
+
         self._shard += 1
 
 
@@ -223,9 +603,8 @@ class RemoteStreamSource(StreamSource):
 class CachedStreamSource(StreamSource):
     """Replays a Parquet cache in stream order, one page at a time.
 
-    Reads with `iter_batches`, so the cache is streamed off disk rather than
-    loaded whole -- the same O(page_size) property as the remote source. This is
-    what makes epochs 2..N cheap without reintroducing a full materialization.
+    This remains available only for explicit compatibility/debug runs.
+    The Makefile and the default command use `RemoteStreamSource`.
     """
 
     snapshot: Path
@@ -234,98 +613,181 @@ class CachedStreamSource(StreamSource):
     page_size: int = 10_000
     categorical: tuple[str, ...] = ()
     numeric: tuple[str, ...] = ()
-    _endpoints: dict[str, dict[str, int]] = field(default_factory=dict, init=False)
-    _labels: dict[str, tuple[bool, int]] = field(default_factory=dict, init=False)
+    _endpoints: dict[str, dict[str, int]] = field(
+        default_factory=dict,
+        init=False,
+    )
+    _labels: dict[str, tuple[bool, int]] = field(
+        default_factory=dict,
+        init=False,
+    )
 
     def reset(self) -> None:
         pass
 
     def _load_sidecars(self) -> None:
-        """Endpoints and labels, keyed by transaction id.
-
-        These are O(events) dictionaries and are the one part of the cached path
-        that does not stream. They exist because the Parquet cache stores the
-        three exports separately, exactly as the API delivers them. For a window
-        of a few million events this is a few hundred MB; beyond that, use
-        `RemoteStreamSource`, whose lockstep paging needs no sidecar at all.
-        """
+        """Load the compatibility cache's relation and label sidecars."""
         if self._endpoints:
             return
-        rel = ds.dataset(self.snapshot / "event_relations", format="parquet").to_table(
-            columns=["source_id", "relation_type", "target_id"])
-        src = rel.column("source_id").to_pylist()
-        typ = rel.column("relation_type").to_pylist()
-        tgt = rel.column("target_id").to_pylist()
+
+        rel = ds.dataset(
+            self.snapshot / "event_relations",
+            format="parquet",
+        ).to_table(
+            columns=[
+                "source_id",
+                "relation_type",
+                "target_id",
+            ]
+        )
+        sources = rel.column("source_id").to_pylist()
+        relation_types = rel.column("relation_type").to_pylist()
+        targets = rel.column("target_id").to_pylist()
+
         for node_type in ENDPOINT_RELATIONS.values():
             self._endpoints[node_type] = {}
-        for s, ty, g in zip(src, typ, tgt):
-            node_type = ENDPOINT_RELATIONS.get(str(ty))
+
+        for source, relation_type, target in zip(
+            sources,
+            relation_types,
+            targets,
+        ):
+            node_type = ENDPOINT_RELATIONS.get(str(relation_type))
             if node_type is None:
                 continue
-            dense = self.index[node_type].get(str(g))
-            if dense is not None:
-                self._endpoints[node_type][str(s)] = dense
 
-        lab = ds.dataset(self.snapshot / "labels", format="parquet").to_table(
-            columns=["transaction_id", contract.LABEL, "label_available_ts_ms"])
-        for t, y, a in zip(lab.column("transaction_id").to_pylist(),
-                           lab.column(contract.LABEL).to_pylist(),
-                           lab.column("label_available_ts_ms").to_pylist()):
-            self._labels[str(t)] = (bool(int(y)), int(a))
+            dense = self.index[node_type].get(str(target))
+            if dense is not None:
+                self._endpoints[node_type][str(source)] = dense
+
+        lab = ds.dataset(
+            self.snapshot / "labels",
+            format="parquet",
+        ).to_table(
+            columns=[
+                "transaction_id",
+                contract.LABEL,
+                "label_available_ts_ms",
+            ]
+        )
+
+        for transaction_id, target, available in zip(
+            lab.column("transaction_id").to_pylist(),
+            lab.column(contract.LABEL).to_pylist(),
+            lab.column("label_available_ts_ms").to_pylist(),
+        ):
+            self._labels[str(transaction_id)] = (
+                bool(int(target)),
+                int(available),
+            )
 
     def pages(self) -> Iterator[EventPage]:
-        """Yield pages in stream order, sorting the cache once if it is not.
-
-        A cache written by a pager that predates `sort_page` is shuffled: the
-        pages arrived shuffled from TigerGraph and were written as they came.
-        Sorting PER PAGE on read cannot fix that -- adjacent pages overlap in
-        `event_seq`, so the stream still goes backwards at every page boundary,
-        and the seam tripwire (correctly) refuses the run.
-
-        So the whole table is sorted once here. That is O(events) resident and
-        is the one place the cached path gives up the streaming property. It is
-        a property of the CACHE, not of the design: `RemoteStreamSource` sorts
-        each page as it arrives, in cursor order, and never materializes.
-        """
+        """Yield cached pages in stream order."""
         self._load_sidecars()
-        keep = [c for c in contract.TRANSACTION_COLUMNS if c != "event_time"]
-        table = ds.dataset(self.snapshot / "transactions", format="parquet").to_table(
-            columns=keep)
+        keep = [
+            column for column in contract.TRANSACTION_COLUMNS if column != "event_time"
+        ]
+        table = ds.dataset(
+            self.snapshot / "transactions",
+            format="parquet",
+        ).to_table(columns=keep)
 
-        seq = np.asarray(table.column("event_seq").to_pylist(), dtype=np.int64)
+        seq = np.asarray(
+            table.column("event_seq").to_pylist(),
+            dtype=np.int64,
+        )
         if seq.size > 1 and not bool((np.diff(seq) > 0).all()):
-            print(f"  cache is not in stream order; sorting {table.num_rows:,} rows once")
+            print(
+                f"  cache is not in stream order; sorting {table.num_rows:,} rows once"
+            )
             order = pa.compute.sort_indices(
-                table, sort_keys=[("event_ts_ms", "ascending"),
-                                  ("transaction_id", "ascending")])
+                table,
+                sort_keys=[
+                    ("event_ts_ms", "ascending"),
+                    ("transaction_id", "ascending"),
+                ],
+            )
             table = table.take(order)
 
-        for lo in range(0, table.num_rows, self.page_size):
-            yield self._assemble(table.slice(lo, self.page_size))
+        for lower in range(
+            0,
+            table.num_rows,
+            self.page_size,
+        ):
+            yield self._assemble(
+                table.slice(
+                    lower,
+                    self.page_size,
+                )
+            )
 
-    def _assemble(self, table: pa.Table) -> EventPage:
+    def _assemble(
+        self,
+        table: pa.Table,
+    ) -> EventPage:
         n = table.num_rows
-        tid = [str(t) for t in table.column("transaction_id").to_pylist()]
-        endpoints = {}
+        transaction_ids = [
+            str(transaction_id)
+            for transaction_id in table.column("transaction_id").to_pylist()
+        ]
+
+        endpoints: dict[str, IntArray] = {}
         for node_type in ENDPOINT_RELATIONS.values():
-            lookup = self._endpoints.get(node_type, {})
+            lookup = self._endpoints.get(
+                node_type,
+                {},
+            )
             endpoints[node_type] = np.fromiter(
-                (lookup.get(t, -1) for t in tid), dtype=np.int64, count=n)
-        label = np.fromiter((self._labels.get(t, (False, 0))[0] for t in tid),
-                            dtype=bool, count=n)
-        avail = np.fromiter((self._labels.get(t, (False, 0))[1] for t in tid),
-                            dtype=np.int64, count=n)
+                (lookup.get(transaction_id, -1) for transaction_id in transaction_ids),
+                dtype=np.int64,
+                count=n,
+            )
+
+        label = np.fromiter(
+            (
+                self._labels.get(
+                    transaction_id,
+                    (False, 0),
+                )[0]
+                for transaction_id in transaction_ids
+            ),
+            dtype=bool,
+            count=n,
+        )
+        available = np.fromiter(
+            (
+                self._labels.get(
+                    transaction_id,
+                    (False, 0),
+                )[1]
+                for transaction_id in transaction_ids
+            ),
+            dtype=np.int64,
+            count=n,
+        )
 
         raw, raw_columns = self.encoder.transform(table)
-        contract.assert_no_forbidden(raw_columns, "EventPage.raw")
-        contract.assert_no_raw_clocks(raw_columns, "EventPage.raw")
+        contract.assert_no_forbidden(
+            raw_columns,
+            "EventPage.raw",
+        )
+        contract.assert_no_raw_clocks(
+            raw_columns,
+            "EventPage.raw",
+        )
 
         return EventPage(
-            transaction_id=tid,
-            event_seq=np.asarray(table.column("event_seq").to_pylist(), dtype=np.int64),
-            ts_ms=np.asarray(table.column("event_ts_ms").to_pylist(), dtype=np.int64),
+            transaction_id=transaction_ids,
+            event_seq=np.asarray(
+                table.column("event_seq").to_pylist(),
+                dtype=np.int64,
+            ),
+            ts_ms=np.asarray(
+                table.column("event_ts_ms").to_pylist(),
+                dtype=np.int64,
+            ),
             raw=raw,
             label=label,
-            label_available_ts_ms=avail,
+            label_available_ts_ms=available,
             endpoints=endpoints,
         )

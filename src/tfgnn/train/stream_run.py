@@ -1,33 +1,32 @@
 """Train from the stream, page by page, without materializing the graph.
 
-    python -m tfgnn.train.stream_run --source cached --snapshot data/snapshot \
-        --arm fused --seeds 0,1,2 --max-epochs 20 --patience 4
-    python -m tfgnn.train.stream_run --source cached --hops 2 --layers 2
+Example:
 
-PROTOCOL, POST-AUDIT
---------------------
-Three findings from the result audit are structural here, not options:
+    python -m tfgnn.train.stream_run \
+        --source remote \
+        --cutoff-seq 38779423 \
+        --start-after-seq 36779423 \
+        --stop-after-seq 38779423 \
+        --labels-as-of-seq 43798919 \
+        --labels-as-of-ts-ms 1735689593000 \
+        --arm fused \
+        --seeds 0,1,2
 
-* **Test comes from the best-validation checkpoint**, evaluated in a separate
-  replay pass. The previous runner selected `best` from the max over epochs but
-  reported test from the *final* epoch -- two different models in one artifact.
-* **Seed replicates are first-class.** `--seeds 0,1,2` runs the full protocol
-  per seed and reports mean +/- sd. A single-seed number is a point estimate of
-  a distribution whose width we measured to be non-trivial (the 3-epoch
-  ablation ladder was non-monotone), so no cross-arm claim rests on one seed.
-* **A degenerate baseline is never reported as a control.** Fraud confirms at
-  30 days; on a test window shorter than that, the label-based nulls return a
-  constant and their "margin" is arithmetically `model - prevalence`. They are
-  still computed -- their degeneracy is itself a property of the window worth
-  recording -- but the delta is taken against the best NON-degenerate null,
-  normally the label-free device fan-out counter (0.3083 on the 2M window).
+PROTOCOL
+--------
+* Test metrics come from the best-validation checkpoint.
+* Every seed runs the complete train, validation, and evaluation protocol.
+* Degenerate constant baselines are recorded but are not used as competitors.
+* Training labels are restricted to labels available by the training cutoff.
+* Remote mode writes no transaction, relation, label, or node cache locally.
 
-WHAT IS BOUNDED, AND WHAT IS NOT
----------------------------------
-Resident cost is one page + the memory table + the neighbor buffers, none of
-which grows with the stream. What is not bounded is time: a TGN visits every
-event in order, so an epoch is linear in stream length. That is a property of
-the model, not the transport.
+MEMORY
+------
+Resident cost is one remote page, the model memory table, and the bounded
+neighbor buffers. It does not grow with the number of events.
+
+Runtime is still linear in the number of events. Without a persistent cache,
+each epoch and each seed must stream the selected window again from TigerGraph.
 """
 
 from __future__ import annotations
@@ -42,196 +41,459 @@ import numpy as np
 import pyarrow.dataset as ds
 import torch
 
+from tfgnn.accel import (
+    cugraph_capabilities,
+    describe_device,
+    pick_device,
+)
 from tfgnn.config import resolve
-from tfgnn.contract import MEMORY_NODE_TYPES, NODE_TYPES, model_feature_columns
+from tfgnn.contract import (
+    MEMORY_NODE_TYPES,
+    NODE_TYPES,
+    model_feature_columns,
+)
 from tfgnn.data.load import Encoder
 from tfgnn.data.splits import windowed_plan
 from tfgnn.model.fused import FusedFraudModel, ModelConfig
 from tfgnn.model.memory import MemoryLayout
 from tfgnn.stream.batching import StreamBatcher
-from tfgnn.stream.source import CachedStreamSource, RemoteStreamSource, StreamSource
+from tfgnn.stream.source import (
+    CachedStreamSource,
+    RemoteStreamSource,
+    StreamSource,
+    bootstrap_remote,
+)
 from tfgnn.tigergraph.client import Client
 from tfgnn.train import baselines, metrics
 from tfgnn.train.loop import Trainer, TrainConfig, _bce
-from tfgnn.accel import cugraph_capabilities, describe_device, pick_device
 from tfgnn.train.run import ARMS
 
-CATEGORICAL = ("currency", "entry_mode", "merchant_category_code")
+
+CATEGORICAL = (
+    "currency",
+    "entry_mode",
+    "merchant_category_code",
+)
 
 
 def _entity_index(snapshot: Path) -> dict[str, dict[str, int]]:
-    """External id -> dense index, per memory node type. O(entities), not O(events)."""
+    """Build a dense entity index for the optional cached compatibility path."""
     index: dict[str, dict[str, int]] = {}
+
     for node_type in MEMORY_NODE_TYPES:
-        col = NODE_TYPES[node_type]
-        table = ds.dataset(snapshot / "nodes" / node_type, format="parquet").to_table(
-            columns=[col])
-        ids = sorted(set(table.column(col).to_pylist()))
-        index[node_type] = {k: i for i, k in enumerate(ids)}
+        id_column = NODE_TYPES[node_type]
+
+        table = ds.dataset(
+            snapshot / "nodes" / node_type,
+            format="parquet",
+        ).to_table(columns=[id_column])
+
+        ids = sorted(set(table.column(id_column).to_pylist()))
+
+        index[node_type] = {
+            str(external_id): dense_id for dense_id, external_id in enumerate(ids)
+        }
+
         print(f"  {node_type}: {len(ids):,} entities")
+
     return index
 
 
-def _fit_encoder(snapshot: Path, train_end_ts_ms: int,
-                 drop_columns: tuple[str, ...] = ()) -> Encoder:
-    """Fit feature statistics on the TRAIN window only.
+def _fit_encoder(
+    snapshot: Path,
+    train_end_ts_ms: int,
+    drop_columns: tuple[str, ...] = (),
+) -> Encoder:
+    """Fit the encoder for the optional cached compatibility path."""
+    keep = [column for column in model_feature_columns() if column not in drop_columns]
 
-    Fitting on the whole stream is the quietest leak in a temporal pipeline: a
-    category that only appears in the test period would get its own column, and
-    a mean over the test period encodes the future into every row.
-    """
-    keep = [c for c in model_feature_columns() if c not in drop_columns]
     if drop_columns:
         print(f"  feature-ablation control: dropping {sorted(drop_columns)}")
-    table = ds.dataset(snapshot / "transactions", format="parquet").to_table(
-        columns=[*keep, "event_ts_ms"])
-    ts = np.asarray(table.column("event_ts_ms").to_pylist(), dtype=np.int64)
-    mask = ts < train_end_ts_ms
-    if not mask.any():
-        mask = np.ones_like(ts, dtype=bool)
-    categorical = tuple(c for c in keep if c in CATEGORICAL)
-    numeric = tuple(c for c in keep if c not in CATEGORICAL)
-    return Encoder.fit(table, categorical, numeric, mask)
+
+    table = ds.dataset(
+        snapshot / "transactions",
+        format="parquet",
+    ).to_table(columns=[*keep, "event_ts_ms"])
+
+    timestamps = np.asarray(
+        table.column("event_ts_ms").to_pylist(),
+        dtype=np.int64,
+    )
+
+    train_mask = timestamps < train_end_ts_ms
+
+    if not train_mask.any():
+        train_mask = np.ones_like(
+            timestamps,
+            dtype=bool,
+        )
+
+    categorical = tuple(column for column in keep if column in CATEGORICAL)
+
+    numeric = tuple(column for column in keep if column not in CATEGORICAL)
+
+    return Encoder.fit(
+        table,
+        categorical,
+        numeric,
+        train_mask,
+    )
 
 
 def _split_of(ts_ms: int, plan) -> str:
-    for w in plan.windows():
-        if w.start_ts_ms <= ts_ms < w.end_ts_ms:
-            return w.name
-    return "test"
+    """Return the temporal split containing one timestamp."""
+    for window in plan.windows():
+        if window.start_ts_ms <= ts_ms < window.end_ts_ms:
+            return window.name
+
+    raise RuntimeError(f"timestamp {ts_ms} falls outside every configured split")
 
 
-def _step(trainer: Trainer, model, batcher, batch, split: str,
-          eval_only: bool, collect: bool):
-    """One batch through the loop, honoring read-before-write.
+def _step(
+    trainer: Trainer,
+    model: FusedFraudModel,
+    batcher: StreamBatcher,
+    batch,
+    split: str,
+    eval_only: bool,
+    collect: bool,
+    training_labels_as_of_ts_ms: int,
+):
+    """Process one batch while preserving read-before-write ordering."""
+    training = split in {"warmup", "train"} and not eval_only
 
-    `eval_only` disables every parameter update while keeping the memory and
-    neighbor writes -- the replay that rebuilds state for the frozen model.
-    """
-    training = (split in {"warmup", "train"}) and not eval_only
     model.train(training)
-    trainer.guard.check(batch.event_seq, batch.t_ms)
+
+    trainer.guard.check(
+        batch.event_seq,
+        batch.t_ms,
+    )
 
     with torch.set_grad_enabled(training):
         logits = model(batch)
-        loss = (logits.sum() * 0.0 if split == "warmup" or eval_only
-                else _bce(logits, batch.y, batch.y_known, trainer.config.pos_weight))
+
+        # A label returned under the later evaluation clock must not enter
+        # training merely because the label exists by evaluation time.
+        training_label_known = (
+            batch.y_known
+            & (batch.label_available_ts_ms > 0)
+            & (batch.label_available_ts_ms <= training_labels_as_of_ts_ms)
+        )
+
+        if split == "warmup" or eval_only:
+            loss = logits.sum() * 0.0
+        else:
+            loss = _bce(
+                logits,
+                batch.y,
+                training_label_known,
+                trainer.config.pos_weight,
+            )
+
     if training and split != "warmup":
         trainer.optimizer.zero_grad(set_to_none=True)
+
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), trainer.config.grad_clip)
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            trainer.config.grad_clip,
+        )
+
         trainer.optimizer.step()
 
+    # The transaction is scored before its effects become visible.
     model.commit(batch)
     batcher.commit(batch)
     model.detach_memory()
 
-    if collect:
-        return (torch.sigmoid(logits.detach()).cpu().numpy(),
-                batch.y.detach().cpu().numpy())
-    return None
+    if not collect:
+        return None
+
+    return (
+        torch.sigmoid(logits.detach()).cpu().numpy(),
+        batch.y.detach().cpu().numpy(),
+    )
 
 
-def _epoch_pass(trainer, model, batcher, source: StreamSource, plan, batch_size: int,
-                eval_only: bool, collect_splits: tuple[str, ...],
-                grab_test_context: bool = False):
-    """One ordered pass over the whole stream."""
+def _epoch_pass(
+    trainer: Trainer,
+    model: FusedFraudModel,
+    batcher: StreamBatcher,
+    source: StreamSource,
+    plan,
+    batch_size: int,
+    eval_only: bool,
+    collect_splits: tuple[str, ...],
+    grab_test_context: bool = False,
+):
+    """Perform one ordered pass over the selected remote or cached stream."""
     model.reset_memory()
     batcher.reset()
     trainer.guard.reset()
 
-    seen = {k: 0 for k in ("warmup", "train", "validation", "test")}
-    scores = {k: [] for k in seen}
-    labels = {k: [] for k in seen}
-    # Baseline context covers EVERY split, not just test. A counter scored from
-    # test-window history alone starts its counts at zero at test start and
-    # understates the null (measured: device_fanout 0.0921 test-only vs 0.3083
-    # with full history) -- which flatters the model. The test mask picks the
-    # scored rows out of the full-history stream afterwards.
-    ctx = {"card": [], "device": [], "ts": [], "avail": [], "y": [], "is_test": []}
+    split_names = (
+        "warmup",
+        "train",
+        "validation",
+        "test",
+    )
+
+    seen = {name: 0 for name in split_names}
+
+    scores: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
+
+    labels: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
+
+    # Baselines need the full chronological history. The test mask is applied
+    # after constructing that history.
+    context: dict[str, list[np.ndarray]] = {
+        "card": [],
+        "device": [],
+        "ts": [],
+        "avail": [],
+        "y": [],
+        "is_test": [],
+    }
 
     for page in source.pages():
-        for batch in batcher.batches(page, batch_size):
-            split = _split_of(int(batch.t_ms[0]), plan)
-            out = _step(trainer, model, batcher, batch, split, eval_only,
-                        collect=split in collect_splits)
+        for batch in batcher.batches(
+            page,
+            batch_size,
+        ):
+            split = _split_of(
+                int(batch.t_ms[0]),
+                plan,
+            )
+
+            output = _step(
+                trainer=trainer,
+                model=model,
+                batcher=batcher,
+                batch=batch,
+                split=split,
+                eval_only=eval_only,
+                collect=split in collect_splits,
+                training_labels_as_of_ts_ms=(plan.training_labels_as_of_ts_ms),
+            )
+
             seen[split] += batch.size()
-            if out is not None:
-                scores[split].append(out[0])
-                labels[split].append(out[1])
+
+            if output is not None:
+                batch_scores, batch_labels = output
+
+                scores[split].append(batch_scores)
+                labels[split].append(batch_labels)
+
             if grab_test_context:
-                ctx["card"].append(batch.endpoints["Card"].cpu().numpy())
-                ctx["device"].append(batch.endpoints["Device"].cpu().numpy())
-                ctx["ts"].append(batch.t_ms.cpu().numpy())
-                ctx["avail"].append(batch.label_available_ts_ms.cpu().numpy())
-                ctx["y"].append(batch.y.cpu().numpy())
-                ctx["is_test"].append(
-                    np.full(batch.size(), split == "test", dtype=bool))
-    return seen, scores, labels, ctx
+                context["card"].append(batch.endpoints["Card"].cpu().numpy())
+                context["device"].append(batch.endpoints["Device"].cpu().numpy())
+                context["ts"].append(batch.t_ms.cpu().numpy())
+                context["avail"].append(batch.label_available_ts_ms.cpu().numpy())
+                context["y"].append(batch.y.cpu().numpy())
+                context["is_test"].append(
+                    np.full(
+                        batch.size(),
+                        split == "test",
+                        dtype=bool,
+                    )
+                )
+
+    return seen, scores, labels, context
 
 
-def _train_one_seed(seed: int, args, snapshot: Path, out: Path, index, plan,
-                    encoder: Encoder, make_source) -> dict:
+def _train_one_seed(
+    seed: int,
+    args: argparse.Namespace,
+    snapshot: Path | None,
+    out: Path,
+    index: dict[str, dict[str, int]],
+    plan,
+    encoder: Encoder,
+    make_source,
+) -> dict:
+    """Run the complete protocol for one random seed."""
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    counts = {t: len(index[t]) for t in MEMORY_NODE_TYPES}
+    counts = {node_type: len(index[node_type]) for node_type in MEMORY_NODE_TYPES}
+
     layout = MemoryLayout.build(counts)
     raw_dim = encoder.width()
 
-    cfg = ModelConfig(memory_dim=args.memory_dim, hidden_dim=args.hidden_dim,
-                      layers=args.layers, **ARMS[args.arm])
-    model = FusedFraudModel(cfg, counts, raw_dim=raw_dim).to(args.device)
-    batcher = StreamBatcher(layout=layout, fanout=args.fanout, slots=args.slots,
-                            hops=args.hops, fanout2=args.fanout2,
-                            device=torch.device(args.device))
-    trainer = Trainer(model, TrainConfig(lr=args.lr, pos_weight=args.pos_weight,
-                                         device=args.device))
-    ckpt = out / f"{args.arm}.s{seed}.pt"
+    model_config = ModelConfig(
+        memory_dim=args.memory_dim,
+        hidden_dim=args.hidden_dim,
+        layers=args.layers,
+        **ARMS[args.arm],
+    )
 
-    print(f"\n[seed {seed}] arm={args.arm} hops={args.hops} layers={args.layers} "
-          f"raw_dim={raw_dim} params={sum(p.numel() for p in model.parameters()):,}")
+    model = FusedFraudModel(
+        model_config,
+        counts,
+        raw_dim=raw_dim,
+    ).to(args.device)
 
-    best_val, best_epoch, epochs_run = -1.0, 0, 0
-    for epoch in range(1, args.max_epochs + 1):
+    batcher = StreamBatcher(
+        layout=layout,
+        fanout=args.fanout,
+        slots=args.slots,
+        hops=args.hops,
+        fanout2=args.fanout2,
+        device=torch.device(args.device),
+    )
+
+    trainer = Trainer(
+        model,
+        TrainConfig(
+            lr=args.lr,
+            pos_weight=args.pos_weight,
+            device=args.device,
+        ),
+    )
+
+    checkpoint = out / f"{args.arm}.s{seed}.pt"
+
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+
+    print(
+        f"\n[seed {seed}] "
+        f"arm={args.arm} "
+        f"hops={args.hops} "
+        f"layers={args.layers} "
+        f"raw_dim={raw_dim} "
+        f"params={parameter_count:,}"
+    )
+
+    best_val = -1.0
+    best_epoch = 0
+    epochs_run = 0
+
+    for epoch in range(
+        1,
+        args.max_epochs + 1,
+    ):
         started = time.time()
-        _, scores, labels, _ = _epoch_pass(
-            trainer, model, batcher, make_source(), plan, args.batch_size,
-            eval_only=False, collect_splits=("validation",))
+
+        _, epoch_scores, epoch_labels, _ = _epoch_pass(
+            trainer=trainer,
+            model=model,
+            batcher=batcher,
+            source=make_source(),
+            plan=plan,
+            batch_size=args.batch_size,
+            eval_only=False,
+            collect_splits=("validation",),
+        )
+
         epochs_run = epoch
-        val = None
-        if scores["validation"]:
-            val = metrics.aucpr(np.concatenate(labels["validation"]),
-                                np.concatenate(scores["validation"]))
-        print(f"  epoch {epoch:>2}  val AUC-PR {val if val is not None else float('nan'):.4f}"
-              f"  [{time.time()-started:.0f}s]", flush=True)
-        if val is not None and val > best_val:
-            best_val, best_epoch = val, epoch
-            torch.save(model.state_dict(), ckpt)
-        elif epoch - best_epoch >= args.patience:
-            print(f"  early stop: no val improvement in {args.patience} epochs")
+        validation_aucpr: float | None = None
+
+        if epoch_scores["validation"]:
+            validation_aucpr = metrics.aucpr(
+                np.concatenate(epoch_labels["validation"]),
+                np.concatenate(epoch_scores["validation"]),
+            )
+
+        displayed_aucpr = (
+            validation_aucpr if validation_aucpr is not None else float("nan")
+        )
+
+        print(
+            f"  epoch {epoch:>2}  "
+            f"val AUC-PR {displayed_aucpr:.4f}  "
+            f"[{time.time() - started:.0f}s]",
+            flush=True,
+        )
+
+        if validation_aucpr is not None and validation_aucpr > best_val:
+            best_val = validation_aucpr
+            best_epoch = epoch
+
+            torch.save(
+                model.state_dict(),
+                checkpoint,
+            )
+
+        elif best_epoch > 0 and epoch - best_epoch >= args.patience:
+            print(f"  early stop: no validation improvement in {args.patience} epochs")
             break
 
-    # -- the evaluation pass: FROZEN best checkpoint, fresh state replay -----
+    if best_epoch == 0 or not checkpoint.is_file():
+        raise RuntimeError(
+            "training produced no valid validation checkpoint. "
+            "Check the remote sequence window, split geometry, "
+            "and mature-label availability."
+        )
+
     print(f"  eval pass from best checkpoint (epoch {best_epoch}, val {best_val:.4f})")
-    model.load_state_dict(torch.load(ckpt))
-    _, scores, labels, ctx = _epoch_pass(
-        trainer, model, batcher, make_source(), plan, args.batch_size,
-        eval_only=True, collect_splits=("validation", "test"), grab_test_context=True)
+
+    model.load_state_dict(
+        torch.load(
+            checkpoint,
+            map_location=args.device,
+            weights_only=True,
+        )
+    )
+
+    _, evaluation_scores, evaluation_labels, context = _epoch_pass(
+        trainer=trainer,
+        model=model,
+        batcher=batcher,
+        source=make_source(),
+        plan=plan,
+        batch_size=args.batch_size,
+        eval_only=True,
+        collect_splits=(
+            "validation",
+            "test",
+        ),
+        grab_test_context=True,
+    )
+
+    remote_window = None
+
+    if args.source == "remote":
+        remote_window = {
+            "cutoff_seq": args.cutoff_seq,
+            "start_after_seq": args.start_after_seq,
+            "stop_after_seq": args.stop_after_seq,
+            "labels_as_of_seq": args.labels_as_of_seq,
+            "labels_as_of_ts_ms": args.labels_as_of_ts_ms,
+        }
 
     payload: dict = {
         "seed": seed,
         "arm": args.arm,
         "config": {
-            **asdict(cfg),
-            "hops": args.hops, "fanout": args.fanout, "fanout2": args.fanout2,
-            "slots": args.slots, "batch_size": args.batch_size,
-            "page_size": args.page_size, "lr": args.lr,
-            "pos_weight": args.pos_weight, "max_epochs": args.max_epochs,
-            "patience": args.patience, "epochs_run": epochs_run,
-            "best_epoch": best_epoch, "device": args.device,
-            "source": args.source, "snapshot": str(snapshot),
-            "encoder_features": raw_dim, "encoder_dropped": list(encoder.dropped),
+            **asdict(model_config),
+            "hops": args.hops,
+            "fanout": args.fanout,
+            "fanout2": args.fanout2,
+            "slots": args.slots,
+            "batch_size": args.batch_size,
+            "page_size": args.page_size,
+            "lr": args.lr,
+            "pos_weight": args.pos_weight,
+            "max_epochs": args.max_epochs,
+            "patience": args.patience,
+            "epochs_run": epochs_run,
+            "best_epoch": best_epoch,
+            "device": args.device,
+            "source": args.source,
+            "snapshot": (str(snapshot) if snapshot is not None else None),
+            "remote_window": remote_window,
+            "split_windows": {
+                window.name: {
+                    "start_ts_ms": window.start_ts_ms,
+                    "end_ts_ms": window.end_ts_ms,
+                }
+                for window in plan.windows()
+            },
+            "training_labels_as_of_ts_ms": (plan.training_labels_as_of_ts_ms),
+            "evaluation_labels_as_of_ts_ms": (plan.evaluation_labels_as_of_ts_ms),
+            "encoder_features": raw_dim,
+            "encoder_dropped": list(encoder.dropped),
         },
         "manifest": {
             **trainer.manifest(),
@@ -242,157 +504,489 @@ def _train_one_seed(seed: int, args, snapshot: Path, out: Path, index, plan,
         "degenerate_baselines": [],
     }
 
-    if scores["validation"]:
+    if evaluation_scores["validation"]:
         payload["validation"] = metrics.report(
-            np.concatenate(labels["validation"]), np.concatenate(scores["validation"]),
-            resamples=200)
-    if scores["test"]:
-        y = np.concatenate(labels["test"])
-        s = np.concatenate(scores["test"])
-        payload["test"] = metrics.report(y, s, resamples=400)
+            np.concatenate(evaluation_labels["validation"]),
+            np.concatenate(evaluation_scores["validation"]),
+            resamples=200,
+        )
 
-        test_mask = np.concatenate(ctx["is_test"])
-        st = baselines.Stream(
-            entity=np.concatenate(ctx["card"]),
-            ts_ms=np.concatenate(ctx["ts"]),
-            label=np.concatenate(ctx["y"]).astype(bool),
-            label_available_ts_ms=np.concatenate(ctx["avail"]),
+    if evaluation_scores["test"]:
+        y = np.concatenate(evaluation_labels["test"])
+        model_scores = np.concatenate(evaluation_scores["test"])
+
+        payload["test"] = metrics.report(
+            y,
+            model_scores,
+            resamples=400,
+        )
+
+        test_mask = np.concatenate(context["is_test"])
+
+        baseline_stream = baselines.Stream(
+            entity=np.concatenate(context["card"]),
+            ts_ms=np.concatenate(context["ts"]),
+            label=np.concatenate(context["y"]).astype(bool),
+            label_available_ts_ms=np.concatenate(context["avail"]),
             n_entities=layout.total,
-            shared=np.concatenate(ctx["device"]),
-            counterpart=np.concatenate(ctx["card"]),
+            shared=np.concatenate(context["device"]),
+            counterpart=np.concatenate(context["card"]),
             n_shared=layout.total,
         )
-        best_null, best_null_name, best_null_scores = -1.0, "", None
-        for name, sc_full in baselines.all_baselines(st).items():
-            sc = sc_full[test_mask]
-            r = metrics.report(y, sc, resamples=200)
-            payload["baselines"][name] = r
-            if baselines.is_degenerate(sc):
+
+        best_null_aucpr = -1.0
+        best_null_name = ""
+        best_null_scores: np.ndarray | None = None
+
+        for name, complete_null_scores in baselines.all_baselines(
+            baseline_stream
+        ).items():
+            null_scores = complete_null_scores[test_mask]
+
+            null_report = metrics.report(
+                y,
+                null_scores,
+                resamples=200,
+            )
+
+            payload["baselines"][name] = null_report
+
+            if baselines.is_degenerate(null_scores):
                 payload["degenerate_baselines"].append(name)
                 continue
-            if r["aucpr"] > best_null:
-                best_null, best_null_name, best_null_scores = r["aucpr"], name, sc
+
+            if null_report["aucpr"] > best_null_aucpr:
+                best_null_aucpr = null_report["aucpr"]
+                best_null_name = name
+                best_null_scores = null_scores
+
         if best_null_scores is not None:
-            d = metrics.paired_delta(y, best_null_scores, s, resamples=400)
+            delta = metrics.paired_delta(
+                y,
+                best_null_scores,
+                model_scores,
+                resamples=400,
+            )
+
             payload["delta_vs_best_nondegenerate_null"] = {
-                "baseline": best_null_name, **d}
-            print(f"  test AUC-PR {payload['test']['aucpr']:.4f} vs {best_null_name} "
-                  f"{best_null:.4f}  delta [{d['lower']:+.4f}, {d['upper']:+.4f}]"
-                  f"  -> {'BEATS' if d['lower'] > 0 else 'does NOT beat'} the null")
+                "baseline": best_null_name,
+                **delta,
+            }
+
+            result_word = "BEATS" if delta["lower"] > 0 else "does NOT beat"
+
+            print(
+                f"  test AUC-PR "
+                f"{payload['test']['aucpr']:.4f} "
+                f"vs {best_null_name} "
+                f"{best_null_aucpr:.4f}  "
+                f"delta "
+                f"[{delta['lower']:+.4f}, "
+                f"{delta['upper']:+.4f}]  "
+                f"-> {result_word} the null"
+            )
+
         if payload["degenerate_baselines"]:
-            print(f"  degenerate (constant) nulls, excluded from the delta: "
-                  f"{payload['degenerate_baselines']}")
+            print(
+                "  degenerate constant nulls, "
+                "excluded from the comparison: "
+                f"{payload['degenerate_baselines']}"
+            )
+
     return payload
 
 
-def run(args) -> dict:
-    snapshot = resolve(args.snapshot)
+def _validate_remote_arguments(
+    args: argparse.Namespace,
+) -> None:
+    required = {
+        "--cutoff-seq": args.cutoff_seq,
+        "--labels-as-of-seq": args.labels_as_of_seq,
+        "--labels-as-of-ts-ms": (args.labels_as_of_ts_ms),
+    }
+
+    missing = [flag for flag, value in required.items() if value is None]
+
+    if missing:
+        raise SystemExit(
+            "--source remote is missing required argument(s): " + ", ".join(missing)
+        )
+
+    if args.start_after_seq < 0:
+        raise SystemExit("--start-after-seq cannot be negative")
+
+    effective_stop = (
+        args.cutoff_seq
+        if args.stop_after_seq is None
+        else min(
+            args.cutoff_seq,
+            args.stop_after_seq,
+        )
+    )
+
+    if effective_stop <= args.start_after_seq:
+        raise SystemExit(
+            "the effective stop sequence must be greater than --start-after-seq"
+        )
+
+
+def run(args: argparse.Namespace) -> dict:
+    """Prepare the selected source and run all requested seeds."""
     out = resolve(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-    print("entity index (O(entities), not O(events)):")
-    index = _entity_index(snapshot)
+    dropped_columns = tuple(
+        column.strip() for column in args.drop_columns.split(",") if column.strip()
+    )
 
-    tstab = ds.dataset(snapshot / "transactions", format="parquet").to_table(
-        columns=["event_ts_ms"])
-    ts_all = np.sort(np.asarray(tstab.column("event_ts_ms").to_pylist(), dtype=np.int64))
-    plan = windowed_plan(ts_all)
+    snapshot: Path | None = None
+
+    if args.source == "cached":
+        snapshot = resolve(args.snapshot)
+
+        if not snapshot.is_dir():
+            raise SystemExit(f"cached source does not exist: {snapshot}")
+
+        print("entity index (O(entities), not O(events)):")
+
+        index = _entity_index(snapshot)
+
+        timestamp_table = ds.dataset(
+            snapshot / "transactions",
+            format="parquet",
+        ).to_table(columns=["event_ts_ms"])
+
+        timestamps = np.sort(
+            np.asarray(
+                timestamp_table.column("event_ts_ms").to_pylist(),
+                dtype=np.int64,
+            )
+        )
+
+        plan = windowed_plan(timestamps)
+
+        encoder = _fit_encoder(
+            snapshot,
+            plan.train.end_ts_ms,
+            drop_columns=dropped_columns,
+        )
+
+        def make_source() -> StreamSource:
+            assert snapshot is not None
+
+            return CachedStreamSource(
+                snapshot=snapshot,
+                encoder=encoder,
+                index=index,
+                page_size=args.page_size,
+            )
+
+    else:
+        _validate_remote_arguments(args)
+
+        client = Client()
+
+        bootstrap = bootstrap_remote(
+            client,
+            cutoff_seq=args.cutoff_seq,
+            start_after_seq=args.start_after_seq,
+            stop_after_seq=args.stop_after_seq,
+            page_size=args.page_size,
+            drop_columns=dropped_columns,
+            quantile_sample_size=(args.quantile_sample_size),
+        )
+
+        index = bootstrap.index
+        plan = bootstrap.plan
+        encoder = bootstrap.encoder
+
+        def make_source() -> StreamSource:
+            # cache_dir is deliberately absent. No Parquet cache or snapshot is
+            # created by remote training.
+            return RemoteStreamSource(
+                client=client,
+                encoder=encoder,
+                index=index,
+                cutoff_seq=args.cutoff_seq,
+                labels_as_of_seq=(args.labels_as_of_seq),
+                labels_as_of_ts_ms=(args.labels_as_of_ts_ms),
+                start_after_seq=(args.start_after_seq),
+                stop_after_seq=(args.stop_after_seq),
+                page_size=args.page_size,
+                cache_dir=None,
+            )
+
     print("\nWINDOWED split plan:\n" + plan.describe())
 
-    encoder = _fit_encoder(
-        snapshot, plan.train.end_ts_ms,
-        drop_columns=tuple(c for c in args.drop_columns.split(",") if c.strip()))
+    seeds = [int(value.strip()) for value in args.seeds.split(",") if value.strip()]
 
-    def make_source() -> StreamSource:
-        if args.source == "cached":
-            return CachedStreamSource(snapshot=snapshot, encoder=encoder,
-                                      index=index, page_size=args.page_size)
-        remote_args = {
-            "cutoff_seq": args.cutoff_seq,
-            "labels_as_of_seq": args.labels_as_of_seq,
-            "labels_as_of_ts_ms": args.labels_as_of_ts_ms,
-        }
-        if any(v is None for v in remote_args.values()):
-            raise SystemExit("--source remote needs --cutoff-seq, --labels-as-of-seq, "
-                             "--labels-as-of-ts-ms")
-        return RemoteStreamSource(
-            client=Client(), encoder=encoder, index=index,
-            start_after_seq=args.start_after_seq, stop_after_seq=args.stop_after_seq,
-            page_size=args.page_size,
-            cache_dir=resolve(args.cache) if args.cache else None,
-            **remote_args)
+    if not seeds:
+        raise SystemExit("--seeds must contain at least one integer")
 
-    seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     per_seed = [
-        _train_one_seed(seed, args, snapshot, out, index, plan, encoder, make_source)
+        _train_one_seed(
+            seed=seed,
+            args=args,
+            snapshot=snapshot,
+            out=out,
+            index=index,
+            plan=plan,
+            encoder=encoder,
+            make_source=make_source,
+        )
         for seed in seeds
     ]
 
-    result: dict = {"arm": args.arm, "seeds": seeds, "runs": per_seed}
-    tests = [p["test"]["aucpr"] for p in per_seed if "test" in p]
-    if tests:
-        result["test_aucpr_mean"] = float(np.mean(tests))
-        result["test_aucpr_sd"] = float(np.std(tests, ddof=1)) if len(tests) > 1 else None
-        line = f"\n{args.arm}: test AUC-PR {np.mean(tests):.4f}"
-        if len(tests) > 1:
-            line += f" +/- {np.std(tests, ddof=1):.4f} over {len(tests)} seeds"
+    result: dict = {
+        "arm": args.arm,
+        "seeds": seeds,
+        "runs": per_seed,
+    }
+
+    test_scores = [
+        payload["test"]["aucpr"] for payload in per_seed if "test" in payload
+    ]
+
+    if test_scores:
+        result["test_aucpr_mean"] = float(np.mean(test_scores))
+
+        result["test_aucpr_sd"] = (
+            float(
+                np.std(
+                    test_scores,
+                    ddof=1,
+                )
+            )
+            if len(test_scores) > 1
+            else None
+        )
+
+        summary = f"\n{args.arm}: test AUC-PR {np.mean(test_scores):.4f}"
+
+        if len(test_scores) > 1:
+            summary += (
+                f" +/- {np.std(test_scores, ddof=1):.4f} over {len(test_scores)} seeds"
+            )
         else:
-            line += "  (SINGLE SEED -- no variance estimate, treat as provisional)"
-        print(line)
+            summary += "  (SINGLE SEED -- no variance estimate; treat as provisional)"
+
+        print(summary)
 
     tag = f"{args.arm}_h{args.hops}l{args.layers}"
-    (out / f"metrics_{tag}.json").write_text(json.dumps(result, indent=2, default=str))
-    print(f"wrote {out / f'metrics_{tag}.json'}")
+
+    metrics_path = out / f"metrics_{tag}.json"
+
+    metrics_path.write_text(
+        json.dumps(
+            result,
+            indent=2,
+            default=str,
+        )
+    )
+
+    print(f"wrote {metrics_path}")
+
     return result
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--source", choices=("cached", "remote"), default="cached")
-    p.add_argument("--snapshot", default="data/snapshot")
-    p.add_argument("--out", default="artifacts/stream")
-    p.add_argument("--arm", default="fused", choices=sorted(ARMS))
-    p.add_argument("--seeds", default="0", help="comma-separated, e.g. 0,1,2")
-    p.add_argument("--max-epochs", type=int, default=20)
-    p.add_argument("--patience", type=int, default=4,
-                   help="stop when validation AUC-PR has not improved for this many epochs")
-    p.add_argument("--batch-size", type=int, default=4096)
-    p.add_argument("--page-size", type=int, default=20_000)
-    p.add_argument("--memory-dim", type=int, default=128)
-    p.add_argument("--hidden-dim", type=int, default=128)
-    p.add_argument("--layers", type=int, default=1)
-    p.add_argument("--hops", type=int, default=1)
-    p.add_argument("--fanout", type=int, default=16)
-    p.add_argument("--fanout2", type=int, default=8)
-    p.add_argument("--slots", type=int, default=16)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--pos-weight", type=float, default=50.0)
-    # CPU by default: MPS scatter-add is non-deterministic (a fixed seed does
-    # not reproduce a run) and the memory loop measured 11.9x slower there. On
-    # the CUDA box pass --device cuda.
-    p.add_argument("--device", default="auto",
-                   help="auto = cuda if present, else cpu. MPS must be asked "
-                        "for explicitly (non-deterministic scatter-add).")
-    p.add_argument("--cutoff-seq", type=int)
-    p.add_argument("--start-after-seq", type=int, default=0)
-    p.add_argument("--stop-after-seq", type=int)
-    p.add_argument("--labels-as-of-seq", type=int)
-    p.add_argument("--labels-as-of-ts-ms", type=int)
-    p.add_argument("--cache", default=None)
-    p.add_argument("--drop-columns", default="",
-                   help="comma-separated feature columns to EXCLUDE, e.g. "
-                        "'amount' -- the leak-vs-signature control: if the "
-                        "score survives without the signature channel, "
-                        "something else is carrying it and must be found")
-    args = p.parse_args(argv)
+def main(
+    argv: list[str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+
+    parser.add_argument(
+        "--source",
+        choices=(
+            "cached",
+            "remote",
+        ),
+        default="remote",
+        help=(
+            "remote streams directly from TigerGraph; "
+            "cached is retained only for explicit compatibility runs"
+        ),
+    )
+
+    parser.add_argument(
+        "--snapshot",
+        default="data/snapshot",
+        help=("used only when --source cached"),
+    )
+
+    parser.add_argument(
+        "--out",
+        default="artifacts/stream",
+    )
+
+    parser.add_argument(
+        "--arm",
+        default="fused",
+        choices=sorted(ARMS),
+    )
+
+    parser.add_argument(
+        "--seeds",
+        default="0",
+        help="comma-separated integers, for example 0,1,2",
+    )
+
+    parser.add_argument(
+        "--max-epochs",
+        type=int,
+        default=20,
+    )
+
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=4,
+        help=("stop when validation AUC-PR has not improved for this many epochs"),
+    )
+
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=4096,
+    )
+
+    parser.add_argument(
+        "--page-size",
+        type=int,
+        default=10_000,
+    )
+
+    parser.add_argument(
+        "--memory-dim",
+        type=int,
+        default=128,
+    )
+
+    parser.add_argument(
+        "--hidden-dim",
+        type=int,
+        default=128,
+    )
+
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=1,
+    )
+
+    parser.add_argument(
+        "--hops",
+        type=int,
+        default=1,
+    )
+
+    parser.add_argument(
+        "--fanout",
+        type=int,
+        default=16,
+    )
+
+    parser.add_argument(
+        "--fanout2",
+        type=int,
+        default=8,
+    )
+
+    parser.add_argument(
+        "--slots",
+        type=int,
+        default=16,
+    )
+
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=1e-3,
+    )
+
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=50.0,
+    )
+
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help=("auto selects CUDA when available and CPU otherwise"),
+    )
+
+    parser.add_argument(
+        "--cutoff-seq",
+        type=int,
+    )
+
+    parser.add_argument(
+        "--start-after-seq",
+        type=int,
+        default=0,
+    )
+
+    parser.add_argument(
+        "--stop-after-seq",
+        type=int,
+    )
+
+    parser.add_argument(
+        "--labels-as-of-seq",
+        type=int,
+    )
+
+    parser.add_argument(
+        "--labels-as-of-ts-ms",
+        type=int,
+    )
+
+    parser.add_argument(
+        "--quantile-sample-size",
+        type=int,
+        default=250_000,
+        help=(
+            "bounded number of training rows retained in memory "
+            "for the amount quantile encoding"
+        ),
+    )
+
+    parser.add_argument(
+        "--drop-columns",
+        default="",
+        help=("comma-separated model feature columns to exclude, for example amount"),
+    )
+
+    args = parser.parse_args(argv)
 
     args.device = str(pick_device(args.device))
+
     if args.layers >= 2 and args.hops < 2:
-        p.error("--layers >= 2 needs --hops 2: without hop-2 edges the extra "
-                "layers see no incoming messages for intermediate nodes and "
-                "silently degrade to self-transforms")
+        parser.error(
+            "--layers >= 2 requires --hops 2; otherwise the "
+            "additional layers receive no hop-2 messages"
+        )
+
+    if args.page_size < 1:
+        parser.error("--page-size must be at least 1")
+
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1")
+
+    if args.max_epochs < 1:
+        parser.error("--max-epochs must be at least 1")
+
+    if args.patience < 1:
+        parser.error("--patience must be at least 1")
+
+    if args.quantile_sample_size < 1:
+        parser.error("--quantile-sample-size must be at least 1")
 
     run(args)
+
     return 0
 
 

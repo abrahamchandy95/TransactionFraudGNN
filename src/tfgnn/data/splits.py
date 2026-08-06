@@ -133,7 +133,7 @@ class SplitPlan:
 
 def default_plan(
     corpus_start_ts_ms: int = 1_640_995_200_000,  # 2022-01-01T00:00:00Z, MEASURED
-    corpus_end_ts_ms: int = 1_735_689_593_000,    # 2024-12-31T23:59:53Z, MEASURED
+    corpus_end_ts_ms: int = 1_735_689_593_000,  # 2024-12-31T23:59:53Z, MEASURED
 ) -> SplitPlan:
     """The proposed geometry from `docs/CORPUS_PROFILE.md` section 7.
 
@@ -143,7 +143,7 @@ def default_plan(
     """
     usable_end = corpus_end_ts_ms - MATURITY_MS
 
-    warmup_end = corpus_start_ts_ms + 181 * MS_PER_DAY   # 2022-07-01
+    warmup_end = corpus_start_ts_ms + 181 * MS_PER_DAY  # 2022-07-01
     test_start = usable_end - 93 * MS_PER_DAY
     val_start = test_start - 92 * MS_PER_DAY
 
@@ -210,13 +210,31 @@ def windowed_plan(
         if cuts[i] <= cuts[i - 1]:
             cuts[i] = cuts[i - 1] + 1
 
+    return windowed_plan_from_cuts(cuts)
+
+
+def windowed_plan_from_cuts(
+    cuts: list[int] | tuple[int, int, int, int, int],
+) -> SplitPlan:
+    """Build the same windowed plan from five already-measured timestamp cuts.
+
+    The remote bootstrap records only the timestamps at the required row
+    quantiles; it does not retain the stream merely to call :func:`windowed_plan`.
+    """
+    if len(cuts) != 5:
+        raise SplitError(f"expected five window cuts, got {len(cuts)}")
+    normalized = [int(v) for v in cuts]
+    for i in range(1, len(normalized)):
+        if normalized[i] <= normalized[i - 1]:
+            normalized[i] = normalized[i - 1] + 1
+
     plan = SplitPlan(
-        warmup=Window("warmup", cuts[0], cuts[1]),
-        train=Window("train", cuts[1], cuts[2]),
-        validation=Window("validation", cuts[2], cuts[3]),
-        test=Window("test", cuts[3], cuts[4]),
-        training_labels_as_of_ts_ms=cuts[2],
-        evaluation_labels_as_of_ts_ms=cuts[4] + MATURITY_MS,
+        warmup=Window("warmup", normalized[0], normalized[1]),
+        train=Window("train", normalized[1], normalized[2]),
+        validation=Window("validation", normalized[2], normalized[3]),
+        test=Window("test", normalized[3], normalized[4]),
+        training_labels_as_of_ts_ms=normalized[2],
+        evaluation_labels_as_of_ts_ms=normalized[4] + MATURITY_MS,
     )
     plan.validate()
     return plan
@@ -233,7 +251,11 @@ def supervised_mask(
     after the cutoff; the timestamp alone admits an immature row whose
     `label_available_ts_ms` defaults to 0 and therefore compares as "long ago".
     """
-    return label_known & (label_available_ts_ms > 0) & (label_available_ts_ms <= as_of_ts_ms)
+    return (
+        label_known
+        & (label_available_ts_ms > 0)
+        & (label_available_ts_ms <= as_of_ts_ms)
+    )
 
 
 def batch_boundaries(
