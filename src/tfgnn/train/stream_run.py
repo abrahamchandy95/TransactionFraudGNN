@@ -51,7 +51,7 @@ from tfgnn.contract import (
     model_feature_columns,
 )
 from tfgnn.data.load import Encoder
-from tfgnn.data.splits import windowed_plan
+from tfgnn.data.splits import MATURITY_MS, MS_PER_DAY, windowed_plan
 from tfgnn.model.fused import FusedFraudModel, ModelConfig
 from tfgnn.model.memory import MemoryLayout
 from tfgnn.stream.batching import StreamBatcher
@@ -159,8 +159,7 @@ def _step(
     split: str,
     eval_only: bool,
     collect: bool,
-    training_labels_as_of_ts_ms: int,
-    labels_pre_filtered: bool,
+    training_as_of_ts_ms: int | None,
 ):
     """Process one batch while preserving read-before-write ordering."""
     training = split in {"warmup", "train"} and not eval_only
@@ -175,18 +174,22 @@ def _step(
     with torch.set_grad_enabled(training):
         logits = model(batch)
 
-        # A label returned under the later evaluation clock must not enter
-        # training merely because the label exists by evaluation time -- BUT
-        # only when the fit clock is a real instant outside the window. On a
-        # windowed export it is an in-window row quantile and every
-        # `label_available_ts_ms` is 30-120 days past the window's end, so the
-        # comparison admits nothing and training becomes a silent no-op. See
-        # SplitPlan.labels_pre_filtered for the measurement.
-        training_label_known = batch.y_known & (batch.label_available_ts_ms > 0)
-        if not labels_pre_filtered:
+        # `y_known` is `label_available_ts_ms > 0` by construction
+        # (batching.py), so the existence test is stated once.
+        training_label_known = batch.label_available_ts_ms > 0
+
+        if training_as_of_ts_ms is not None:
+            # MATURITY-COMPLETE, not merely adjudicated-by-now. The weaker test
+            # -- `label_available_ts_ms <= cutoff` on its own -- admits every
+            # fraud (30-day delay) and no legitimate row (120-day delay) on any
+            # training window between those two constants, producing an
+            # all-positive supervised set and a model that predicts fraud
+            # everywhere while the loss looks fine. Requiring the whole horizon
+            # to have elapsed keeps the supervised subsample class-unbiased.
+            # See SplitPlan.supervised_days.
             training_label_known &= (
-                batch.label_available_ts_ms <= training_labels_as_of_ts_ms
-            )
+                batch.t_ms + MATURITY_MS
+            ) <= training_as_of_ts_ms
 
         if split == "warmup" or eval_only:
             loss = logits.sum() * 0.0
@@ -237,6 +240,7 @@ def _epoch_pass(
     epoch: int = 0,
     seed: int = 0,
     reset_state: bool = True,
+    training_as_of_ts_ms: int | None = None,
 ):
     """Perform one ordered pass over the selected remote or cached stream.
 
@@ -328,8 +332,7 @@ def _epoch_pass(
                 split=split,
                 eval_only=eval_only,
                 collect=split in collect_splits,
-                training_labels_as_of_ts_ms=(plan.training_labels_as_of_ts_ms),
-                labels_pre_filtered=plan.labels_pre_filtered,
+                training_as_of_ts_ms=training_as_of_ts_ms,
             )
 
             supervised_rows += supervised
@@ -404,6 +407,8 @@ def _train_one_seed(
     """Run the complete protocol for one random seed."""
     torch.manual_seed(seed)
     np.random.seed(seed)
+
+    training_as_of_ts_ms = plan.supervised_cutoff(args.supervision == "causal")
 
     counts = {node_type: len(index[node_type]) for node_type in MEMORY_NODE_TYPES}
 
@@ -532,6 +537,7 @@ def _train_one_seed(
             collect_splits=("validation",),
             epoch=epoch,
             seed=seed,
+            training_as_of_ts_ms=training_as_of_ts_ms,
         )
 
         epochs_run = epoch
@@ -668,6 +674,7 @@ def _train_one_seed(
             "test",
         ),
         grab_test_context=True,
+        training_as_of_ts_ms=training_as_of_ts_ms,
     )
     _report_straddles(straddles)
 
@@ -724,7 +731,10 @@ def _train_one_seed(
             # causal system could have fitted this model at that instant. It is
             # recorded rather than left to prose in splits.py.
             "labels_pre_filtered": plan.labels_pre_filtered,
-            "causal_train_supervision": not plan.labels_pre_filtered,
+            "supervision": args.supervision,
+            "causal_train_supervision": args.supervision == "causal",
+            "supervised_train_days": round(plan.supervised_days(), 1),
+            "maturity_days": MATURITY_MS // MS_PER_DAY,
             # Rows that a batch carried across a split boundary and which were
             # therefore handled as though they belonged to the earlier split.
             # Bounded by one batch per seam; recorded because it is otherwise
@@ -1153,6 +1163,63 @@ def run(args: argparse.Namespace) -> dict:
 
     print("\nWINDOWED split plan:\n" + plan.describe())
 
+    # PRE-FLIGHT. Whether a causal run is possible at all is arithmetic on the
+    # window, known before a single row is paged, so it is settled here rather
+    # than four hours in when the supervised set turns out to be empty.
+    supervised_days = plan.supervised_days()
+    maturity_days = MATURITY_MS // MS_PER_DAY
+    if args.supervision == "causal":
+        if supervised_days <= 0:
+            train_days = plan.train.days
+            total_days = plan.test.end_ts_ms - plan.warmup.start_ts_ms
+            total_days /= MS_PER_DAY
+            # `windowed_plan` cuts by row quantile, so train is a fixed share
+            # of the window; solve for the window that makes train exceed the
+            # maturity horizon with room to spare.
+            needed = total_days * (maturity_days + 60.0) / max(train_days, 1e-9)
+            raise SystemExit(
+                "\nCAUSAL SUPERVISION IS IMPOSSIBLE ON THIS WINDOW.\n\n"
+                f"  training window     {train_days:8.1f} days\n"
+                f"  maturity horizon    {maturity_days:8.1f} days  "
+                "(legitimate outcomes confirm this late)\n"
+                f"  supervised days     {supervised_days:8.1f}  <-- must be positive\n\n"
+                "A row may only train the model once its whole outcome horizon "
+                "has elapsed by the end of\ntraining. On this geometry no row "
+                "qualifies, so the loss would see nothing.\n\n"
+                "This is a property of the export window, not of the code, and "
+                "it cannot be fixed by\nweakening the predicate: a cutoff that "
+                "admits fraud (30-day delay) but not legitimate rows\n(120-day "
+                "delay) yields an all-positive supervised set and a model that "
+                "predicts fraud\neverywhere while the loss curve looks healthy.\n\n"
+                "Two ways forward:\n"
+                f"  1. Widen the export window to roughly {needed:,.0f} days "
+                "and rerun. At the measured\n     density this is the run that "
+                "also lengthens the test window past the 30-day\n     "
+                "confirmation delay, so the null baselines stop being "
+                "degenerate.\n"
+                "  2. --supervision as-of-corpus reproduces the previous "
+                "behaviour for a smoke run.\n     It is NOT deployable "
+                "evidence: training would see outcomes adjudicated after\n"
+                "     the training window closed.\n"
+            )
+        print(
+            f"  causal supervision: {supervised_days:.1f} training days are "
+            f"fully adjudicated by the fit clock\n"
+            f"  (the trailing {maturity_days} days of the training window "
+            "stream and update memory, but carry no gradient)"
+        )
+    else:
+        print(
+            "  !! supervision=as-of-corpus: training labels are adjudicated "
+            f"up to {maturity_days} days AFTER the\n"
+            "     training window closes. No test label reaches training, so "
+            "the score is not\n"
+            "     contaminated -- but no live system could have fitted this "
+            "model at this cutoff.\n"
+            "     Not deployable evidence. Recorded as "
+            "causal_train_supervision=false."
+        )
+
     seeds = [int(value.strip()) for value in args.seeds.split(",") if value.strip()]
 
     if not seeds:
@@ -1470,6 +1537,21 @@ def main(
         type=float,
         default=0.05,
         help="cosine floor as a fraction of --lr",
+    )
+
+    parser.add_argument(
+        "--supervision",
+        choices=("causal", "as-of-corpus"),
+        default="causal",
+        help=(
+            "which training labels the loss may see. 'causal' admits a row "
+            "only once its FULL maturity horizon has elapsed by the end of "
+            "training, which is what a live system at that cutoff would have "
+            "had. 'as-of-corpus' keeps only the export's server-side clock, so "
+            "training sees outcomes adjudicated 30-120 days after the training "
+            "window closed -- not a leak into test, but not deployable "
+            "evidence either. Use it for short-window smoke runs only"
+        ),
     )
 
     parser.add_argument(

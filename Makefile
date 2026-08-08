@@ -55,7 +55,9 @@
 PYTHON   ?= .venv/bin/python
 SNAPSHOT ?= data/snapshot
 ARM      ?= fused
-SEEDS    ?= 0,1
+# Five, not two. Two seeds give one degree of freedom, so the +/- printed
+# beside the mean is not a variance estimate and cannot support a claim.
+SEEDS    ?= 0,1,2,3,4
 DEVICE   ?= auto
 # A CEILING, not the stopping rule -- PATIENCE is. These must agree with the
 # argparse defaults in stream_run.py, because TRAIN_FLAGS passes them
@@ -77,6 +79,12 @@ OUT      ?= artifacts/train
 # Ablation controls, run on the SAME stream -- they cost one extra pass over
 # RAM, not another bootstrap, so the headline never ships without its control.
 CONTROLS ?= amount
+# 'causal' admits a training row only once its full outcome horizon has elapsed
+# by the end of training -- what a live system at that cutoff would have had.
+# It REFUSES to run when the window is too short to support it, which is the
+# point. 'as-of-corpus' is the short-window smoke setting and is not deployable
+# evidence.
+SUPERVISION ?= causal
 ARGS     ?=
 
 # The export window behind the published snapshot (docs/INSTALL_AND_EXPORT.md).
@@ -86,6 +94,10 @@ STOP_AFTER_SEQ     ?= 38779423
 LABELS_AS_OF_SEQ   ?= 43798919
 LABELS_AS_OF_TS_MS ?= 1735689593000
 PAGE_SIZE          ?= 10000
+# Rows the replay source may hold in RAM. MUST exceed the window or every epoch
+# re-pages the whole thing over REST -- at the measured 367 rows/s that turns a
+# 20-minute epoch into a 10-hour one, silently. ~172 B/row, so 20M ~ 3.5 GB.
+MAX_REPLAY_ROWS    ?= 20000000
 
 # Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
 RUN := PYTHONPATH=src $(PYTHON) -m
@@ -97,6 +109,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
+              --max-replay-rows $(MAX_REPLAY_ROWS) --supervision $(SUPERVISION) \
               --controls "$(CONTROLS)"
 
 # `set -o pipefail`, so a training failure is not masked by `tee` succeeding.
@@ -140,9 +153,12 @@ train:
 
 # 30,001 live rows, one seed, two epochs. Proves the connection, encoder,
 # sampler, memory pass and metrics before the full selected window.
+# SUPERVISION=as-of-corpus because 30k rows span hours, not the 120 days a
+# causal fit clock needs. A smoke test proves the wiring, never the science.
 smoke:
 	$(MAKE) train START_AFTER_SEQ=38749422 STOP_AFTER_SEQ=38779423 \
-	  SEEDS=0 EPOCHS=2 PATIENCE=2 OUT=artifacts/smoke ARGS="$(ARGS)"
+	  SEEDS=0 EPOCHS=2 PATIENCE=2 SUPERVISION=as-of-corpus \
+	  OUT=artifacts/smoke ARGS="$(ARGS)"
 
 # The validity control is now part of `make` -- CONTROLS defaults to `amount`,
 # and it runs on the stream already in RAM. This target only exists for running

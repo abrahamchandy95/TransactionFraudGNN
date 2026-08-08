@@ -96,6 +96,45 @@ class SplitPlan:
     def windows(self) -> tuple[Window, ...]:
         return (self.warmup, self.train, self.validation, self.test)
 
+    # -- causal supervision ------------------------------------------------
+
+    def supervised_days(self) -> float:
+        """Training days whose outcomes were FULLY adjudicated by the fit clock.
+
+        The number that decides whether a causal run is possible at all, and it
+        is arithmetic rather than a modelling choice.
+
+        A row is safely supervisable only when its whole maturity horizon has
+        elapsed by the fit cutoff. Testing `label_available_ts_ms <= cutoff`
+        alone is not enough and fails in the most dangerous direction: outcomes
+        in this corpus arrive at two CONSTANTS -- fraud at 30 days, legitimate
+        at 120 (`docs/CORPUS_PROFILE.md` section 2.2). So on a training window
+        between 30 and 120 days long, that weaker test admits every fraud and
+        NO legitimate row. The supervised set becomes 100% positive, `_bce`
+        sees only y=1, and the model collapses to predicting fraud everywhere
+        while the loss curve looks perfectly healthy. Requiring the full
+        horizon keeps the supervised subsample class-unbiased at every event
+        time, at the cost of dropping the last `MATURITY_MS` of training.
+
+        Negative means no causal run is possible on this geometry: widen the
+        export window, do not weaken the predicate.
+        """
+        span = self.training_labels_as_of_ts_ms - MATURITY_MS - self.train.start_ts_ms
+        return span / MS_PER_DAY
+
+    def supervised_cutoff(self, causal: bool) -> int | None:
+        """The fit clock `_step` should apply, or None for no client-side gate.
+
+        `causal=False` reproduces the historical behaviour on a windowed
+        export: the server-side export clock is the only maturity gate, and it
+        sits at the corpus end, so training sees outcomes adjudicated 30-120
+        days AFTER the training window closed. Not a leak into test -- but not
+        a model any live system could have fitted at that instant either.
+        """
+        if not causal:
+            return None
+        return self.training_labels_as_of_ts_ms
+
     def validate(self) -> None:
         ws = self.windows()
         for a, b in zip(ws, ws[1:]):
