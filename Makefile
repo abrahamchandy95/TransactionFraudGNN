@@ -97,7 +97,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
-              --controls $(CONTROLS)
+              --controls "$(CONTROLS)"
 
 # `set -o pipefail`, so a training failure is not masked by `tee` succeeding.
 # dash (Ubuntu's /bin/sh) has no pipefail, so the shell is named explicitly.
