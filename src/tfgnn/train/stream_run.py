@@ -1675,10 +1675,16 @@ def main(
         parser.error("--min-epochs must be at least 1")
 
     if args.min_epochs > args.max_epochs:
-        parser.error(
-            f"--min-epochs ({args.min_epochs}) exceeds --max-epochs "
-            f"({args.max_epochs}), so early stopping could never fire"
+        # Clamp rather than refuse. --min-epochs is a floor whose default is
+        # tuned for a full run, and a deliberately small budget (`make smoke`
+        # is EPOCHS=2) is a legitimate use, not a misconfiguration. Erroring
+        # here would make the smoke target -- the first thing anyone runs
+        # against a new instance -- fail on argument parsing.
+        print(
+            f"  note: --min-epochs {args.min_epochs} exceeds --max-epochs "
+            f"{args.max_epochs}; clamping the floor to {args.max_epochs}"
         )
+        args.min_epochs = args.max_epochs
 
     if args.quantile_sample_size < 1:
         parser.error("--quantile-sample-size must be at least 1")
