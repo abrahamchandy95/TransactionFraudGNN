@@ -198,11 +198,26 @@ research risk in §4 — not a solved problem being resold.
    timeline in §3.
 3. **Whether `event_seq` or an equivalent is dense.** Range-parallel backfill
    depends on it.
-4. **Label latency distribution.** Ours is **measured** at exactly 30.0 days for
-   fraud and exactly 120.0 for legitimate, which is what makes the honest causal
-   bracket `[0.127, 0.655]` and makes a 7.4-day test protocol undeployable by
-   this project's own admission. A network with same-day chargebacks has a
-   different problem and a different evaluation design.
+4. **Label latency distribution.** Ask this early; it constrains the evaluation
+   design more than anything else on this list. Ours is **measured** at exactly
+   30.0 days for fraud and exactly 120.0 for legitimate — two constants, not
+   distributions — and those two numbers set three separate floors:
+
+   | floor | why | ours |
+   |---|---|---|
+   | training window > 120 days | else a causal fit clock selects **zero** rows | needs ≥ 200-day export |
+   | test window > 30 days | else every label-based null degenerates to prevalence and no margin is reportable | 8.9 days failed; 65 needed |
+   | evaluation clock ≥ test end + 120 days | else the test set is partially unadjudicated | enforced in `SplitPlan.validate` |
+
+   The middle floor has a trap worth stating: a fit clock that admits *any*
+   adjudicated label rather than requiring the **full** horizon lets in every
+   fraud (30 days) and no legitimate row (120 days), producing a 100%-positive
+   supervised set and a model that predicts fraud everywhere while the loss
+   curve looks healthy. `splits.supervised_mask` is the single definition that
+   both the model and the reference tree call, precisely so they cannot drift.
+
+   A network with same-day chargebacks has a different problem and a different
+   evaluation design — and, notably, none of these three floors.
 5. **Authorization latency budget.** See below.
 
 ---
@@ -211,21 +226,96 @@ research risk in §4 — not a solved problem being resold.
 
 State these before being asked.
 
-- **Inference latency is unmeasured.** `gsql/serve/temporal_context.gsql`
-  compiles and has **zero Python callers**. It has never been benchmarked, and
-  its cost is O(anchor degree) against an unindexed `event_seq` with a
-  power-law merchant distribution. Against a 100 ms budget this is scoped work
-  with a named risk, not delivered work.
+- **Model-side inference latency is measured; end-to-end serving latency is
+  not.** The distinction matters and both halves should be quoted together.
+
+  **Measured**, `FusedFraudModel.forward` with the entity state already in hand,
+  no gradient, one CPU (4 threads), fanout 16 per relation:
+
+  | batch | median | p99 | throughput |
+  |---:|---:|---:|---:|
+  | 1 | **0.86 ms** | 1.04 ms | 1,163/s |
+  | 32 | 3.16 ms | 3.78 ms | 10,122/s |
+  | 4096 | 163 ms | 168 ms | 25,074/s |
+
+  Against a 100 ms authorization budget the scoring step is not the risk.
+
+  **Unmeasured, and this is the risk:** fetching that state. `gsql/serve/
+  temporal_context.gsql` compiles and has **zero Python callers**. Its cost is
+  O(anchor degree) against an unindexed `event_seq` with a power-law merchant
+  distribution. A production path would not use it — it would read a resident
+  memory table — but that service does not exist either (next bullet). Quote
+  the 0.86 ms only alongside the sentence that it excludes state retrieval.
 - **Serving has no memory-maintenance service.** The checkpoint now carries both
   the memory table and the neighbor ring buffers (`StreamBatcher.state_dict`),
   so warm start is *possible*; nothing operates it. That is the central serving
   work item.
-- **The corpus is synthetic**, and its strongest signal is a generator artifact
-  — a zero-parameter device fan-out counter reaches 100% precision (96/96) at
-  threshold ≥ 5. No detection rate here transfers.
+- **The corpus is synthetic.** No absolute detection rate here transfers; the
+  transferable claim is the margin over a reference model on identical inputs,
+  not the AUC-PR.
+
+  The earlier and stronger version of this bullet — "its strongest signal is a
+  generator artifact, a zero-parameter device fan-out counter reaching 100%
+  precision (96/96) at threshold ≥ 5" — was true of the corpus at prevalence
+  **0.12566%** and has since been **fixed at the source**: the corpus was
+  regenerated so device fan-out no longer predicts fraud. **Measured** on the
+  regenerated corpus (prevalence **0.10433%**, 313 fraud in 300,001 test rows):
+
+  | | AUC-PR | ROC-AUC | verdict |
+  |---|---:|---:|---|
+  | device fan-out, old corpus | 0.3083 | 0.608 | near-deterministic signature |
+  | device fan-out, regenerated | **0.00096** | **0.414** | below prevalence — dead |
+
+  Identify the two corpora by **prevalence**, never by the `--start-after-seq` /
+  `--stop-after-seq` bounds: both were exported with the same flags.
+
+  Every other null is dead on that window too (all five at or below prevalence),
+  which is why `train/tabular.py` exists — see §7.1.
+
+- **Absolute numbers are dominated by one column.** The `amount`-drop control
+  takes the model from 0.5685 to 0.0763 (13% retained) and the reference tree
+  from 0.1771 to 0.0020 (1%). Both collapse, so this is a property of the data
+  rather than of the architecture — but it means the AUC-PR would not survive
+  transplanting to a corpus without that structure. Note the *ratio* between
+  model and tree widens from 3.2x to 38x without `amount`, which is the part
+  that argues for the architecture.
 - **The whole-graph point-in-time verifier OOMs** at 43.8M vertices, and exports
   currently run `--skip-gates`. The leak evidence that exists is code-execution
   audit plus a positive control on a 300k-row window — real, but not a
   whole-graph proof.
-- **Which number to quote:** see the box at the top of
-  [`RESULTS.md`](RESULTS.md). 0.4279 is audited; 0.8532 is not.
+- **Which number to quote:** read [`RESULTS.md`](RESULTS.md) §4 first — it
+  records what later runs changed about how to read the rest of that file. The
+  quotable claim is no longer an AUC-PR on its own but the **paired margin over
+  the reference model**, because on a test window shorter than the 30-day
+  confirmation delay every null baseline degenerates and a bare AUC-PR is
+  uncompared. See §7.1.
+
+---
+
+## 7.1 The comparison that replaced the null baselines
+
+**Measured** on the regenerated corpus, 2 seeds, test window 8.9 days:
+
+| | AUC-PR | recall @ 0.1% FPR | precision @ 1k |
+|---|---:|---:|---:|
+| `fused` (memory + R-GCN) | **0.5685** ± 0.0158 | 0.735 | 23.8% |
+| `hgb_raw` (gradient-boosted trees, same 33 columns) | 0.1771 | 0.232 | 9.1% |
+| every null baseline | ≤ 0.00104 | — | — |
+
+Paired bootstrap on identical test rows: `[+0.3228, +0.4392]` and
+`[+0.3392, +0.4721]`. Both exclude zero.
+
+Two caveats that travel with those numbers and must not be dropped:
+
+1. **Two seeds is one degree of freedom.** The ± is not a variance estimate.
+2. **`causal_train_supervision` was false.** Training labels were taken as-of
+   the corpus end rather than as-of the end of the training window, because the
+   27.5-day training window is shorter than the 120-day outcome horizon — so no
+   row qualified under a causal clock. No test-period label reached training, so
+   the score is not contaminated, but no live system could have fitted this
+   model at that cutoff.
+
+Both are addressed by the 397-day re-run (5 seeds, `--supervision causal`,
+~119 supervised training days, ~65-day test window). **Expect the margin to
+narrow**: the stricter label clock roughly halves the labelled data available
+to both arms. Replace this table when that run lands; do not quote both.
