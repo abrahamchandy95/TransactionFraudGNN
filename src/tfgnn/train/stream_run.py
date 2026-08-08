@@ -46,6 +46,7 @@ from tfgnn.accel import (
 )
 from tfgnn.config import resolve
 from tfgnn.contract import (
+    MEASURED,
     MEMORY_NODE_TYPES,
     NODE_TYPES,
     model_feature_columns,
@@ -1085,6 +1086,54 @@ def run(args: argparse.Namespace) -> dict:
 
     else:
         _validate_remote_arguments(args)
+
+        # PROJECTED pre-flight, before a single row is paged.
+        #
+        # The real check needs the split plan, and the plan is derived from the
+        # DOWNLOADED timestamps -- so it cannot run until the bootstrap has
+        # finished, which on a large window is hours. That is far too late to
+        # discover the window cannot support a causal fit at all. This estimate
+        # uses the corpus density recorded in `contract.MEASURED`, so it is a
+        # projection rather than a measurement and it only ever WARNS; the
+        # authoritative check still runs on the real plan below.
+        if args.supervision == "causal" and args.stop_after_seq:
+            corpus_days = (
+                MEASURED["event_ts_ms_max"] - MEASURED["event_ts_ms_min"]
+            ) / MS_PER_DAY
+            per_day = MEASURED["transactions"] / corpus_days
+            rows = args.stop_after_seq - args.start_after_seq
+            window_days = rows / per_day
+            projected_train = window_days * 0.55
+            projected_supervised = projected_train - MATURITY_MS / MS_PER_DAY
+            projected_test = window_days * 0.15
+            print(
+                f"\nprojected geometry (from the recorded corpus density, "
+                f"{per_day:,.0f} rows/day):\n"
+                f"  window {window_days:.0f}d, train ~{projected_train:.0f}d, "
+                f"supervised ~{projected_supervised:.0f}d, "
+                f"test ~{projected_test:.0f}d"
+            )
+            if projected_supervised <= 0:
+                raise SystemExit(
+                    f"\nREFUSING TO PAGE {rows:,} ROWS.\n\n"
+                    f"  projected training window   {projected_train:8.0f} days\n"
+                    f"  maturity horizon            "
+                    f"{MATURITY_MS / MS_PER_DAY:8.0f} days\n"
+                    f"  projected supervised days   "
+                    f"{projected_supervised:8.0f}  <-- must be positive\n\n"
+                    "Causal supervision would select no rows on a window this "
+                    "short, and the download alone\nwould take hours before "
+                    "anything said so. Widen --start-after-seq, or pass\n"
+                    "--supervision as-of-corpus for a deliberately "
+                    "non-deployable smoke run.\n"
+                )
+            if projected_test <= 30:
+                print(
+                    f"  NOTE: a ~{projected_test:.0f}-day test window is "
+                    "shorter than the 30-day fraud-confirmation delay, so the "
+                    "label-based\n  nulls will degenerate to prevalence and no "
+                    "margin against them can be reported."
+                )
 
         client = Client()
 
