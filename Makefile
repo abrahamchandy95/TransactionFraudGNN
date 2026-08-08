@@ -89,7 +89,13 @@ ARGS     ?=
 
 # The export window behind the published snapshot (docs/INSTALL_AND_EXPORT.md).
 CUTOFF_SEQ         ?= 38779423
-START_AFTER_SEQ    ?= 36779423
+# 397 days of history ending at the maturity boundary: 17.4M rows. Sized so
+# the TRAINING window (~239 days) exceeds the 120-day outcome horizon, which is
+# what makes causal supervision possible at all, and so the TEST window (~77
+# days) exceeds the 30-day fraud-confirmation delay, which is what stops the
+# label-based nulls from degenerating. The old value, 36779423, gave a 27.5-day
+# training window: -92.5 supervised days, i.e. no causal run at any quality.
+START_AFTER_SEQ    ?= 21379423
 STOP_AFTER_SEQ     ?= 38779423
 LABELS_AS_OF_SEQ   ?= 43798919
 LABELS_AS_OF_TS_MS ?= 1735689593000

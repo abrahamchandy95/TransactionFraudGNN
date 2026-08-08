@@ -1220,6 +1220,8 @@ def run(args: argparse.Namespace) -> dict:
             "causal_train_supervision=false."
         )
 
+    training_as_of_ts_ms = plan.supervised_cutoff(args.supervision == "causal")
+
     seeds = [int(value.strip()) for value in args.seeds.split(",") if value.strip()]
 
     if not seeds:
@@ -1242,7 +1244,7 @@ def run(args: argparse.Namespace) -> dict:
         tabular = None
         if not args.no_tabular:
             started = time.monotonic()
-            tabular = fit_hgb(source_factory(), plan)
+            tabular = fit_hgb(source_factory(), plan, training_as_of_ts_ms)
             print(
                 f"  reference model hgb_raw: fit {tabular.n_fit_rows:,} train "
                 f"rows ({tabular.n_fit_positives} positives, "

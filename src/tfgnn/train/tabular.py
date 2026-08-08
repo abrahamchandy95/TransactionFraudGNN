@@ -85,6 +85,7 @@ def _row_split(
 def fit_hgb(
     source,
     plan,
+    training_as_of_ts_ms: int | None,
     *,
     keep: npt.NDArray[np.bool_] | None = None,
     random_state: int = 0,
@@ -132,12 +133,17 @@ def fit_hgb(
     # `_step`'s supervision rule, expressed through the same function that
     # defines it, so the tree and the GNN cannot drift onto different notions
     # of "this label was knowable".
-    as_of = None if plan.labels_pre_filtered else plan.training_labels_as_of_ts_ms
-    fit_mask = (split == "train") & supervised_mask(available, as_of)
+    # The cutoff is passed IN, not re-derived. Deriving it here from the plan
+    # was a real defect: the runner resolves it from --supervision, so a tree
+    # that consulted `plan.labels_pre_filtered` instead trained on a more
+    # generous label rule than the model it is the control for.
+    fit_mask = (split == "train") & supervised_mask(
+        ts_ms, available, training_as_of_ts_ms
+    )
     predicate = "split=='train' & " + (
         "label_available_ts_ms>0"
-        if as_of is None
-        else "label_available_ts_ms in (0, training_labels_as_of_ts_ms]"
+        if training_as_of_ts_ms is None
+        else "label_available_ts_ms>0 & event_ts_ms+MATURITY_MS<=training_as_of"
     )
 
     validation_mask = split == "validation"

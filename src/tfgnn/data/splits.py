@@ -298,30 +298,36 @@ def windowed_plan_from_cuts(
 
 
 def supervised_mask(
+    ts_ms: npt.NDArray[np.int64],
     label_available_ts_ms: npt.NDArray[np.int64],
     as_of_ts_ms: int | None,
 ) -> npt.NDArray[np.bool_]:
-    """Rows whose label both exists and was available by `as_of_ts_ms`.
+    """Rows whose outcome was FULLY adjudicated by `as_of_ts_ms`.
 
-    Both conditions, not either. Existence alone admits a row adjudicated after
-    the cutoff; the timestamp alone admits an immature row whose
-    `label_available_ts_ms` defaults to 0 and therefore compares as "long ago".
+    THE ONE DEFINITION. `stream_run._step` applies this rule to torch tensors
+    and this function applies it to numpy, and `train/tabular.py` calls it so
+    the reference model and the GNN cannot end up training on different rows.
+    They must not: the entire claim is a paired comparison on identical data,
+    and a tree quietly given a more generous label rule than the model is not
+    a control, it is a different experiment.
 
-    `as_of_ts_ms=None` means the stream was already filtered server-side (see
-    `SplitPlan.labels_pre_filtered`) and only the existence test applies.
-    Passing a real cutoff in that case is not merely redundant: on a windowed
-    export every `label_available_ts_ms` lands 30-120 days past the window's
-    end, so the comparison admits nothing and supervision silently empties.
+    `as_of_ts_ms=None` keeps only the existence test -- the stream was filtered
+    server-side and no client-side clock applies.
 
-    The `label_known` argument this used to take was dropped: every array this
-    pipeline builds defines it as `label_available_ts_ms > 0`, so it was a
-    second name for the first conjunct and an invitation to pass the two
-    inconsistently.
+    Otherwise the test is `ts_ms + MATURITY_MS <= as_of_ts_ms`, NOT
+    `label_available_ts_ms <= as_of_ts_ms`. The distinction is the whole
+    correctness argument and it is easy to get backwards. Outcomes here arrive
+    at two constants -- fraud at 30 days, legitimate at 120 -- so the weaker
+    test admits every fraud and no legitimate row on any window between them,
+    yielding a 100%-positive supervised set and a model that predicts fraud
+    everywhere while the loss curve looks healthy. Requiring the full horizon
+    costs the trailing `MATURITY_MS` of the window and keeps the surviving
+    sample class-unbiased at every event time.
     """
     exists = label_available_ts_ms > 0
     if as_of_ts_ms is None:
         return exists
-    return exists & (label_available_ts_ms <= as_of_ts_ms)
+    return exists & ((ts_ms + MATURITY_MS) <= as_of_ts_ms)
 
 
 def batch_boundaries(
