@@ -123,7 +123,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control check results report client ping env install-queries probe export help
+.PHONY: all train smoke control check results report client digest ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -209,6 +209,12 @@ report:
 # on them -- it rests on delta_vs_hgb_raw, which is on the chart.
 client:
 	$(RUN) tfgnn.report $(OUT) --client
+
+# A compact, paste-able summary of a finished run: did the protocol hold, did
+# it scale, did it converge, did it win, and did the null baselines wake up.
+# `make results` is the full listing; this is the subset worth sending someone.
+digest:
+	@$(RUN) tfgnn.digest $(OUT)
 
 # Is the instance alive? Issues NO installed query -- echo and getVer are REST
 # endpoints that never touch the graph -- so this is safe to run in a second
@@ -322,6 +328,7 @@ help:
 	@echo "make results    re-summarize the metrics JSON already in $(OUT)"
 	@echo "make report     re-chart the metrics JSON already in $(OUT)"
 	@echo "make client     external-audience chart: vs the reference model, no nulls"
+	@echo "make digest     compact paste-able summary of the run in $(OUT)"
 	@echo "make env        create .venv and install requirements"
 	@echo "make export     OPTIONAL archival/debug Parquet export"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"
