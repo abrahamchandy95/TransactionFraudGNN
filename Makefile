@@ -104,7 +104,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control check results report ping env install-queries probe export help
+.PHONY: all train smoke control check results report client ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -174,6 +174,19 @@ check:
 # renders headless (Agg), so it is safe over SSH and safe to re-run.
 report:
 	$(RUN) tfgnn.report $(OUT)
+
+# The external-audience chart. Compares against the reference model instead of
+# the null baselines, shows both arms at every operating point, and carries the
+# two caveats a model-risk reviewer will ask about.
+#
+# The nulls come OUT rather than being relabelled, and the reason is not
+# cosmetic: they are a validity control on the WINDOW, not on the model. On a
+# test window shorter than the corpus's label-confirmation delay they are
+# uninformative by construction, so a reader who has not been walked through
+# why reads flat bars as a weakness of the model. The claim was never resting
+# on them -- it rests on delta_vs_hgb_raw, which is on the chart.
+client:
+	$(RUN) tfgnn.report $(OUT) --client
 
 # Is the instance alive? Issues NO installed query -- echo and getVer are REST
 # endpoints that never touch the graph -- so this is safe to run in a second
@@ -286,6 +299,7 @@ help:
 	@echo "make check      interpreter, deps, CUDA and TigerGraph auth"
 	@echo "make results    re-summarize the metrics JSON already in $(OUT)"
 	@echo "make report     re-chart the metrics JSON already in $(OUT)"
+	@echo "make client     external-audience chart: vs the reference model, no nulls"
 	@echo "make env        create .venv and install requirements"
 	@echo "make export     OPTIONAL archival/debug Parquet export"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"

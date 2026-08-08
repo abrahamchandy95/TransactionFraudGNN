@@ -32,6 +32,8 @@ import json
 from pathlib import Path
 import shutil
 
+import numpy as np
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -192,6 +194,107 @@ def _panel_precision_at_k(ax, payload: dict) -> None:
     ax.grid(axis="y", alpha=0.25)
 
 
+def _reference(payload: dict) -> tuple[str, dict] | None:
+    """The strongest reference model, or None. Client charts compare to this."""
+    refs = payload["runs"][0].get("reference_models") or {}
+    live = {k: v for k, v in refs.items() if isinstance(v.get("aucpr"), float)}
+    if not live:
+        return None
+    name = max(live, key=lambda k: live[k]["aucpr"])
+    return name, live[name]
+
+
+def _panel_client_aucpr(ax, payload: dict) -> None:
+    """Model vs reference model. No nulls.
+
+    The null baselines are an internal validity control: they answer "is this
+    window capable of supporting a margin at all". On a test window shorter
+    than the corpus's label-confirmation delay they are all uninformative by
+    construction, and a reader who has not been walked through why will read
+    the flat bars as a weakness of the model rather than a property of the
+    window. The comparison that carries the claim is against a trained model on
+    the same rows, and that is what this panel shows.
+    """
+    ref = _reference(payload)
+    labels = [f"{payload.get('arm')} (graph + memory)"]
+    values = [payload.get("test_aucpr_mean", float("nan"))]
+    colors = [MODEL_COLOR]
+    if ref is not None:
+        labels.append("gradient-boosted trees\n(same columns, no graph)")
+        values.append(ref[1]["aucpr"])
+        colors.append(REFERENCE_COLOR)
+
+    bars = ax.barh(labels, values, color=colors, height=0.5)
+    ax.invert_yaxis()
+
+    interval = (payload["runs"][0].get("test") or {}).get("aucpr_interval") or {}
+    # The label must clear the whisker, not sit on it -- `right` tracks the
+    # rightmost ink per bar rather than the bar length.
+    right = list(values)
+    if "lower" in interval:
+        mean = values[0]
+        ax.errorbar(
+            mean,
+            0,
+            xerr=[[mean - interval["lower"]], [interval["upper"] - mean]],
+            fmt="none",
+            ecolor="black",
+            capsize=4,
+            lw=1.2,
+        )
+        right[0] = interval["upper"]
+    span = max(right) if right else 1.0
+    for bar, v, edge in zip(bars, values, right):
+        ax.text(
+            edge + span * 0.03,
+            bar.get_y() + bar.get_height() / 2,
+            f"{v:.3f}",
+            va="center",
+            fontsize=9,
+        )
+    ax.set_xlim(0, span * 1.30)
+    ax.set_xlabel("AUC-PR on held-out future transactions")
+    title = "Detection quality"
+    if ref is not None and ref[1]["aucpr"]:
+        title += f"  —  {values[0] / ref[1]['aucpr']:.1f}x the tree"
+    ax.set_title(title, fontsize=10)
+    ax.grid(axis="x", alpha=0.25)
+
+
+def _grouped(ax, payload: dict, field: str, xlabel: str, title: str) -> None:
+    """Model vs reference across the operating points a fraud team buys."""
+    run = payload["runs"][0]
+    model = (run.get("test") or {}).get(field) or {}
+    if not model:
+        ax.set_visible(False)
+        return
+    ref = _reference(payload)
+    keys = list(model)
+    idx = np.arange(len(keys))
+    width = 0.38 if ref is not None else 0.6
+
+    ax.bar(idx - (width / 2 if ref else 0), [model[k] for k in keys],
+           width, color=MODEL_COLOR, label="graph + memory")
+    for i, k in enumerate(keys):
+        ax.text(i - (width / 2 if ref else 0), model[k], f"{model[k]:.3f}",
+                ha="center", va="bottom", fontsize=8)
+
+    if ref is not None:
+        other = ref[1].get(field) or {}
+        ax.bar(idx + width / 2, [other.get(k, 0.0) for k in keys],
+               width, color=REFERENCE_COLOR, label="trees, no graph")
+        for i, k in enumerate(keys):
+            ax.text(i + width / 2, other.get(k, 0.0), f"{other.get(k, 0.0):.3f}",
+                    ha="center", va="bottom", fontsize=8)
+        ax.legend(fontsize=8, frameon=False)
+
+    ax.set_xticks(idx)
+    ax.set_xticklabels(keys)
+    ax.set_xlabel(xlabel)
+    ax.set_title(title, fontsize=10)
+    ax.grid(axis="y", alpha=0.25)
+
+
 def _panel_learning_curve(ax, payload: dict) -> None:
     drawn = False
     for run in payload.get("runs", []):
@@ -268,14 +371,22 @@ def _panel_learning_curve(ax, payload: dict) -> None:
     ax.grid(alpha=0.25)
 
 
-def build(directory: Path) -> list[Path]:
+def build(directory: Path, client: bool = False) -> list[Path]:
     """Chart EVERY metrics file in `directory`, not just the first.
 
     This used to render `loaded[0]` and print "N metrics files; charting X" for
     the rest -- so the ablation control, the one artifact whose whole job is to
     be looked at beside the headline, never got a chart at all.
+
+    `client=True` renders the external-audience variant: compared against the
+    reference model rather than the nulls, with both arms shown at each
+    operating point. See `_panel_client_aucpr` for why the nulls come out
+    rather than being relabelled.
     """
     loaded = _load(directory)
+    if client:
+        return [_build_client(directory, path, payload) for path, payload in loaded]
+
     written = [_build_one(directory, path, payload) for path, payload in loaded]
 
     # `report.png` stays the headline chart's name: it is referenced by the
@@ -283,6 +394,70 @@ def build(directory: Path) -> list[Path]:
     headline = directory / "report.png"
     shutil.copyfile(written[0], headline)
     return [headline, *written]
+
+
+def _build_client(directory: Path, path: Path, payload: dict) -> Path:
+    """The external-audience chart: model vs reference model, no nulls."""
+    run = payload["runs"][0]
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    _panel_client_aucpr(axes[0][0], payload)
+    _grouped(
+        axes[0][1],
+        payload,
+        "recall_at_fpr",
+        "false-alarm budget (share of legitimate transactions declined)",
+        "Fraud caught at a fixed false-alarm budget",
+    )
+    _grouped(
+        axes[1][0],
+        payload,
+        "precision_at_k",
+        "alerts reviewed",
+        "Review-queue quality (share of alerts that are fraud)",
+    )
+    _panel_learning_curve(axes[1][1], payload)
+
+    test = run.get("test") or {}
+    sd = payload.get("test_aucpr_sd")
+    spread = f" ± {sd:.4f}" if sd else ""
+    fig.suptitle(
+        f"Temporal graph neural network — held-out future transactions\n"
+        f"{test.get('rows', 0):,} transactions, {test.get('positives', 0)} fraud "
+        f"({test.get('prevalence', 0):.3%})   |   AUC-PR "
+        f"{payload.get('test_aucpr_mean', float('nan')):.4f}{spread} over "
+        f"{len(payload.get('seeds') or [])} seeds",
+        fontsize=11,
+    )
+    # A client chart still has to carry the two facts that bound the claim, or
+    # it is a sales asset rather than a result. Both are stated in the language
+    # a model-risk reviewer uses, not in this repo's internal vocabulary.
+    caveats = [
+        "Evaluated on a strictly forward-in-time split: the model is trained on "
+        "earlier transactions and scored on later ones it has never seen.",
+    ]
+    if run.get("config", {}).get("causal_train_supervision") is False:
+        caveats.append(
+            "Training labels were taken as-of the end of the corpus, not as-of "
+            "the end of the training window — outcomes mature 30–120 days after "
+            "the event. No test-period label reached training, so the score is "
+            "not contaminated, but a live system at this cutoff would have had "
+            "fewer confirmed labels to learn from."
+        )
+    fig.text(
+        0.5,
+        0.005,
+        "\n".join(caveats),
+        ha="center",
+        fontsize=7.5,
+        color=NULL_COLOR,
+        wrap=True,
+    )
+    fig.tight_layout(rect=(0, 0.06, 1, 0.93))
+
+    out = directory / f"client_{path.stem.removeprefix('metrics_')}.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
 
 
 def _build_one(directory: Path, path: Path, payload: dict) -> Path:
@@ -332,8 +507,17 @@ def main(argv: list[str] | None = None) -> int:
         default="artifacts/train",
         help="directory holding metrics_*.json",
     )
+    parser.add_argument(
+        "--client",
+        action="store_true",
+        help=(
+            "external-audience chart: compares against the reference model "
+            "instead of the null baselines, shows both arms at each operating "
+            "point, and states the two caveats that bound the claim"
+        ),
+    )
     args = parser.parse_args(argv)
-    for out in build(Path(args.directory)):
+    for out in build(Path(args.directory), client=args.client):
         print(f"wrote {out}")
     return 0
 
