@@ -30,6 +30,7 @@ Usage::
 import argparse
 import json
 from pathlib import Path
+import shutil
 
 import matplotlib
 
@@ -267,12 +268,24 @@ def _panel_learning_curve(ax, payload: dict) -> None:
     ax.grid(alpha=0.25)
 
 
-def build(directory: Path) -> Path:
-    loaded = _load(directory)
-    path, payload = loaded[0]
-    if len(loaded) > 1:
-        print(f"  {len(loaded)} metrics files; charting {path.name}")
+def build(directory: Path) -> list[Path]:
+    """Chart EVERY metrics file in `directory`, not just the first.
 
+    This used to render `loaded[0]` and print "N metrics files; charting X" for
+    the rest -- so the ablation control, the one artifact whose whole job is to
+    be looked at beside the headline, never got a chart at all.
+    """
+    loaded = _load(directory)
+    written = [_build_one(directory, path, payload) for path, payload in loaded]
+
+    # `report.png` stays the headline chart's name: it is referenced by the
+    # docs and by anyone's muscle memory.
+    headline = directory / "report.png"
+    shutil.copyfile(written[0], headline)
+    return [headline, *written]
+
+
+def _build_one(directory: Path, path: Path, payload: dict) -> Path:
     run = payload["runs"][0]
     fig, axes = plt.subplots(2, 2, figsize=(12, 8.5))
     _panel_vs_nulls(axes[0][0], payload)
@@ -303,7 +316,9 @@ def build(directory: Path) -> Path:
     )
     fig.tight_layout(rect=(0, 0.02, 1, 0.96))
 
-    out = directory / "report.png"
+    # metrics_fused_h1l1.json -> report_fused_h1l1.png, so the control's chart
+    # sits beside the headline's under a name that says which is which.
+    out = directory / f"report_{path.stem.removeprefix('metrics_')}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     return out
@@ -318,8 +333,8 @@ def main(argv: list[str] | None = None) -> int:
         help="directory holding metrics_*.json",
     )
     args = parser.parse_args(argv)
-    out = build(Path(args.directory))
-    print(f"wrote {out}")
+    for out in build(Path(args.directory)):
+        print(f"wrote {out}")
     return 0
 
 

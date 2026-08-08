@@ -99,17 +99,37 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
               --controls $(CONTROLS)
 
-.DEFAULT_GOAL := train
-.PHONY: train smoke control check results report ping env install-queries probe export help
+# `set -o pipefail`, so a training failure is not masked by `tee` succeeding.
+# dash (Ubuntu's /bin/sh) has no pipefail, so the shell is named explicitly.
+SHELL := /bin/bash
+
+.DEFAULT_GOAL := all
+.PHONY: all train smoke control check results report ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
 # ----------------------------------------------------------------------
 
-# The default. Writes $(OUT)/metrics_$(ARM)_h1l1.json and one checkpoint per
-# seed. The printed line to read is the test AUC-PR and its delta against the
-# strongest non-degenerate null -- an AUC-PR alone is not interpretable at
-# 0.135% prevalence.
+# THE DEFAULT. Train, then summarize, then chart -- one command, every
+# artifact, nothing left in a scrollback buffer.
+#
+# `train` alone leaves the console output nowhere: endpoint coverage, the
+# UNCONVERGED notice, the control's attribution line and the null-refusal
+# diagnosis are all printed and only some of them reach the JSON. run.log keeps
+# the lot, which matters when the run is hours long over SSH.
+all:
+	@mkdir -p $(OUT)
+	@set -o pipefail; $(RUN) tfgnn.train.stream_run $(TRAIN_FLAGS) $(ARGS) 2>&1 \
+	  | tee $(OUT)/run.log
+	@echo ""
+	@$(MAKE) --no-print-directory results OUT=$(OUT)
+	@$(MAKE) --no-print-directory report OUT=$(OUT)
+	@echo ""
+	@echo "artifacts in $(OUT)/:"
+	@ls -1 $(OUT) | sed 's/^/  /'
+
+# Training only, no summary and no chart. Use when you are scripting around it
+# or re-running just the model; `make` is what you want otherwise.
 train:
 	$(RUN) tfgnn.train.stream_run $(TRAIN_FLAGS) $(ARGS)
 
@@ -249,15 +269,23 @@ export:
 	  --out $(SNAPSHOT) $(ARGS)
 
 help:
-	@echo "make            stream from TigerGraph and train the fused model (default)"
+	@echo "make            DEFAULT. Train + summarize + chart, everything into $(OUT)/:"
+	@echo "                  run.log                        full console output"
+	@echo "                  metrics_<arm>_h1l1.json        headline run"
+	@echo "                  metrics_<arm>_h1l1_no_*.json   the ablation control"
+	@echo "                  report.png + report_*.png      one chart per run"
+	@echo "                  <arm>_h1l1.s<seed>.pt          checkpoints"
+	@echo "make train      training only -- no summary, no charts"
 	@echo "make smoke      30k-row live-stream wiring check"
 	@echo "make control    same run with 'amount' dropped -- must collapse"
 	@echo "make check      interpreter, deps, CUDA and TigerGraph auth"
-	@echo "make results    summarize the metrics JSON in $(OUT)"
+	@echo "make results    re-summarize the metrics JSON already in $(OUT)"
+	@echo "make report     re-chart the metrics JSON already in $(OUT)"
 	@echo "make env        create .venv and install requirements"
 	@echo "make export     OPTIONAL archival/debug Parquet export"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"
 	@echo "make probe      re-measure the live corpus (needs .env)"
 	@echo
-	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE START_AFTER_SEQ STOP_AFTER_SEQ OUT ARGS"
+	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE LR_DECAY_EPOCHS"
+	@echo "           START_AFTER_SEQ STOP_AFTER_SEQ OUT CONTROLS ARGS"
 	@echo "e.g. make ARM=raw_relational SEEDS=0,1,2 DEVICE=cuda"

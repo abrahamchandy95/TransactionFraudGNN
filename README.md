@@ -162,20 +162,33 @@ dataset. It picks CUDA automatically on a machine that has it:
 make
 ```
 
-That is the `fused` arm over the selected window. **On which number it
-produces, read [`docs/RESULTS.md`](docs/RESULTS.md) first** — this repository
-holds two unreconciled headline results (0.4279 audited, 0.8532 unaudited), and
-the quotable one is 0.4279. The rest:
+That is the `fused` arm over the selected window, its ablation control, the
+text summary and the charts — one command, and everything lands in
+`artifacts/train/`:
+
+| file | what it is |
+|---|---|
+| `run.log` | the full console output, including the lines that never reach the JSON |
+| `metrics_fused_h1l1.json` | the headline run, both seeds |
+| `metrics_fused_h1l1_no_amount.json` | the ablation control |
+| `report.png`, `report_*.png` | one chart per run — headline **and** control |
+| `fused_h1l1.s*.pt` | one checkpoint per seed |
+
+**On which number it produces, read [`docs/RESULTS.md`](docs/RESULTS.md)
+first** — start with §4, which records what later runs changed about how to
+read the rest of that file. The comparison that bounds the claim is
+`test AUC-PR vs hgb_raw`, not the margin over a null. The rest:
 
 ```bash
 make help
 ```
 
 `make smoke` is a 30,001-row live-stream wiring check; `make check` verifies
-the interpreter, CUDA and TigerGraph auth without paging; `make control` re-runs with
-`amount` dropped, which must collapse the score; `make results` summarizes the
-metrics JSON. Anything else goes through variables rather than new targets —
-`make ARM=raw_relational SEEDS=0,1,2`, `make ARGS="--hops 2 --layers 2"`.
+the interpreter, CUDA and TigerGraph auth without paging; `make train` is
+training with no summary or charts; `make results` and `make report` re-read
+artifacts that already exist. Anything else goes through variables rather than
+new targets — `make ARM=raw_relational SEEDS=0,1,2`,
+`make ARGS="--hops 2 --layers 2"`.
 
 The steps below are the ones `make` does *not* do, because they need `.env` and
 a reachable instance. Nothing pip-installs this project; entry points need
