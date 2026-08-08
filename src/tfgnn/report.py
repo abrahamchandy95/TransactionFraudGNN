@@ -38,6 +38,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 MODEL_COLOR = "#1f77b4"
 NULL_COLOR = "#7f7f7f"
+#: Reference models sit between nulls and the model: they are trained, so they
+#: are not nulls, but they are not arms either.
+REFERENCE_COLOR = "#9467bd"
 ACCENT = "#d62728"
 
 
@@ -57,22 +60,45 @@ def _load(directory: Path) -> list[tuple[Path, dict]]:
 
 def _panel_vs_nulls(ax, payload: dict) -> None:
     run = payload["runs"][0]
-    degenerate = set(run.get("degenerate_baselines", []))
+    # `uninformative` is the superset that matters: it contains every null the
+    # runner refused to compare against, including the merely-constant ones.
+    # Reading only `degenerate_baselines` would still draw a null that scored
+    # at prevalence as though it were a live competitor.
+    excluded = dict(run.get("uninformative_baselines", {}))
+    for name in run.get("degenerate_baselines", []):
+        excluded.setdefault(name, "constant")
+
     nulls = {
         name: b["aucpr"]
         for name, b in run.get("baselines", {}).items()
         if isinstance(b, dict) and isinstance(b.get("aucpr"), float)
     }
+    references = {
+        name: r["aucpr"]
+        for name, r in run.get("reference_models", {}).items()
+        if isinstance(r, dict) and isinstance(r.get("aucpr"), float)
+    }
+
     order = sorted(nulls, key=lambda n: nulls[n])
-    # A degenerate null scores ~prevalence, so its bar has no visible length and
+    ref_order = sorted(references, key=lambda n: references[n])
+
+    # An excluded null scores ~prevalence, so its bar has no visible length and
     # any outline styling is invisible. Say it in the label instead.
-    names = [
-        f"{n}  (degenerate)" if n in degenerate else n for n in order
-    ] + [f"model ({payload.get('arm')})"]
-    values = [*(nulls[n] for n in order), payload.get("test_aucpr_mean", float("nan"))]
-    colors = [
-        "#c7c7c7" if n in degenerate else NULL_COLOR for n in order
-    ] + [MODEL_COLOR]
+    names = (
+        [f"{n}  (not a competitor)" if n in excluded else n for n in order]
+        + [f"{n}  [reference model]" for n in ref_order]
+        + [f"model ({payload.get('arm')})"]
+    )
+    values = [
+        *(nulls[n] for n in order),
+        *(references[n] for n in ref_order),
+        payload.get("test_aucpr_mean", float("nan")),
+    ]
+    colors = (
+        ["#c7c7c7" if n in excluded else NULL_COLOR for n in order]
+        + [REFERENCE_COLOR] * len(ref_order)
+        + [MODEL_COLOR]
+    )
     ax.barh(names, values, color=colors)
 
     # The model's bootstrap interval, when the run recorded one. Drawn before
@@ -113,12 +139,22 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         )
 
     ax.set_xlabel("test AUC-PR")
-    ax.set_title(
-        "Model vs null baselines\n"
-        "(a degenerate null is constant -- it scores prevalence, so beating it\n"
-        "means nothing and it is excluded from the delta)",
-        fontsize=9,
-    )
+    if (run.get("null_comparison") or {}).get("status") == "NO_INFORMATIVE_NULL":
+        # The most important thing this chart can say. Without it a reader sees
+        # a tall model bar beside flat null bars and reads a margin that the
+        # runner explicitly refused to compute.
+        title = (
+            "Model vs null baselines -- NO INFORMATIVE NULL ON THIS WINDOW\n"
+            "every null scored at or below prevalence, so the model bar is\n"
+            "UNCOMPARED, not a margin"
+        )
+    else:
+        title = (
+            "Model vs reference model vs null baselines\n"
+            "(a null at or below prevalence carries no ranking information,\n"
+            "so beating it means nothing and it is excluded from the delta)"
+        )
+    ax.set_title(title, fontsize=9)
     ax.grid(axis="x", alpha=0.25)
 
 
@@ -158,13 +194,32 @@ def _panel_precision_at_k(ax, payload: dict) -> None:
 def _panel_learning_curve(ax, payload: dict) -> None:
     drawn = False
     for run in payload.get("runs", []):
-        history = [h for h in run.get("history", []) if h.get("validation_aucpr")]
+        # `is not None`, not truthiness: an epoch scoring exactly 0.0 is a real
+        # measurement and dropping it silently breaks the epoch axis.
+        history = [
+            h for h in run.get("history", []) if h.get("validation_aucpr") is not None
+        ]
         if not history:
             continue
         drawn = True
         epochs = [h["epoch"] for h in history]
         values = [h["validation_aucpr"] for h in history]
-        ax.plot(epochs, values, marker="o", ms=3, label=f"seed {run.get('seed')}")
+        seed = run.get("seed")
+        (line,) = ax.plot(
+            epochs, values, marker="o", ms=3, alpha=0.45, label=f"seed {seed} (raw)"
+        )
+        # The smoothed series is what selection actually reads, so plotting only
+        # the raw one shows a curve whose argmax is not the circled point.
+        smoothed = [h.get("validation_aucpr_smoothed") for h in history]
+        if any(s is not None for s in smoothed):
+            window = run.get("config", {}).get("select_window")
+            ax.plot(
+                [e for e, s in zip(epochs, smoothed) if s is not None],
+                [s for s in smoothed if s is not None],
+                color=line.get_color(),
+                lw=2.0,
+                label=f"seed {seed} (mean{window}, selected on)",
+            )
         best = run.get("config", {}).get("best_epoch")
         if best:
             match = next((h for h in history if h["epoch"] == best), None)
@@ -177,6 +232,17 @@ def _panel_learning_curve(ax, payload: dict) -> None:
                     edgecolors=ACCENT,
                     zorder=5,
                 )
+        if run.get("config", {}).get("ceiling_bound") and epochs:
+            # A run cut off by the ceiling was still inside its improvement
+            # window; without this the last point reads as convergence.
+            ax.annotate(
+                "ceiling",
+                (epochs[-1], values[-1]),
+                textcoords="offset points",
+                xytext=(4, -10),
+                fontsize=7,
+                color=ACCENT,
+            )
     if not drawn:
         ax.text(
             0.5,

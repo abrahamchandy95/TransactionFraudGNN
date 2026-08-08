@@ -259,21 +259,30 @@ def windowed_plan_from_cuts(
 
 
 def supervised_mask(
-    label_known: npt.NDArray[np.bool_],
     label_available_ts_ms: npt.NDArray[np.int64],
-    as_of_ts_ms: int,
+    as_of_ts_ms: int | None,
 ) -> npt.NDArray[np.bool_]:
     """Rows whose label both exists and was available by `as_of_ts_ms`.
 
-    Both conditions, not either. `label_known` alone admits a row adjudicated
-    after the cutoff; the timestamp alone admits an immature row whose
+    Both conditions, not either. Existence alone admits a row adjudicated after
+    the cutoff; the timestamp alone admits an immature row whose
     `label_available_ts_ms` defaults to 0 and therefore compares as "long ago".
+
+    `as_of_ts_ms=None` means the stream was already filtered server-side (see
+    `SplitPlan.labels_pre_filtered`) and only the existence test applies.
+    Passing a real cutoff in that case is not merely redundant: on a windowed
+    export every `label_available_ts_ms` lands 30-120 days past the window's
+    end, so the comparison admits nothing and supervision silently empties.
+
+    The `label_known` argument this used to take was dropped: every array this
+    pipeline builds defines it as `label_available_ts_ms > 0`, so it was a
+    second name for the first conjunct and an invitation to pass the two
+    inconsistently.
     """
-    return (
-        label_known
-        & (label_available_ts_ms > 0)
-        & (label_available_ts_ms <= as_of_ts_ms)
-    )
+    exists = label_available_ts_ms > 0
+    if as_of_ts_ms is None:
+        return exists
+    return exists & (label_available_ts_ms <= as_of_ts_ms)
 
 
 def batch_boundaries(

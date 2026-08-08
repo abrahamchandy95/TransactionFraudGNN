@@ -23,13 +23,19 @@ cannot be ablated cannot answer it.
 """
 
 from dataclasses import dataclass, field
+import math
 
 import torch
 from torch import Tensor, nn
 
 from tfgnn.model.memory import EventMemory, MemoryLayout
 from tfgnn.model.relational import RelationalEncoder, RelationKey
-from tfgnn.model.time_encoder import TimeEncoder
+from tfgnn.model.time_encoder import MAX_AGE_MS, TimeEncoder
+
+#: `log1p(MAX_AGE_MS)` = 24.2659, the upper bound of the head's age slots.
+#: A compile-time constant derived from the clamp, not a statistic of the
+#: stream, so dividing by it cannot leak anything.
+_LOG_MAX_AGE: float = math.log1p(MAX_AGE_MS)
 
 
 @dataclass(slots=True)
@@ -52,6 +58,15 @@ class ModelConfig:
     #: graph-embedding formulation). When false it is a learned type embedding,
     #: which isolates *structure* from *state* and is the fifth ablation cell.
     relational_reads_memory: bool = True
+
+    #: Initial value of the output bias, i.e. where the head's opinion starts
+    #: before it has learned anything. `None` keeps PyTorch's default, which
+    #: opens at p ~= 0.5 against a base rate near 0.1% and spends the first
+    #: epochs doing nothing but relocating the output level. Set it to
+    #: `loop.prior_logit(prevalence, pos_weight)` and the head starts at the
+    #: base rate instead. It MUST be derived from the training window only --
+    #: reading it off the test prevalence would be a small but real leak.
+    prior_logit: float | None = None
 
     memory_node_types: tuple[str, ...] = ("Card", "Merchant", "Device")
     relation_keys: tuple[RelationKey, ...] = field(
@@ -163,6 +178,16 @@ class FusedFraudModel(nn.Module):
         )
         self.head_in = head_in
 
+        if config.prior_logit is not None:
+            # Zero the final weight as well as setting the bias: with a
+            # non-zero weight the initial logit is `prior + noise`, and at this
+            # base rate the noise term is the larger of the two, so the head
+            # would not actually start at the prior it was told to start at.
+            final = self.head[-1]
+            with torch.no_grad():
+                final.weight.zero_()
+                final.bias.fill_(config.prior_logit)
+
     # -- the ordered step --------------------------------------------------
 
     def forward(self, batch: Batch) -> Tensor:
@@ -186,7 +211,18 @@ class FusedFraudModel(nn.Module):
                 torch.cat(
                     [
                         state * present.unsqueeze(-1),
-                        (age * present).unsqueeze(-1),
+                        # SCALED to [0, 1], to sit on the same footing as the
+                        # `seen` and `present` bits beside it. `age` is
+                        # log1p(ms) spanning [0, 24.27] and used to be
+                        # concatenated raw, next to standardized row features
+                        # (~N(0,1)) and LayerNorm'd relational output. Three
+                        # coordinates therefore entered the head at ~20x the
+                        # scale of the other 807, giving them ~20x the
+                        # functional leverage per Adam step -- a conditioning
+                        # defect, and one that time_encoder.py:19 already
+                        # states the rule against ("bounded before it meets a
+                        # linear layer") for the encoder's own input.
+                        ((age / _LOG_MAX_AGE) * present).unsqueeze(-1),
                         (seen * present).unsqueeze(-1),
                         present.unsqueeze(-1),
                     ],
@@ -248,8 +284,22 @@ class FusedFraudModel(nn.Module):
         Every ordered pair of present endpoints in the batch is an event edge.
         The card-merchant pair is the payment itself; card-device is the same
         event observed through its device. Both update state.
+
+        `use_raw` IS APPLIED HERE TOO, and it was not before. The gate at the
+        head input zeroed the raw block on the way into `self.head`, but
+        `batch.raw` went ungated into the GRU message below -- so the
+        `memory_only`, `relational_only` and `structure_only` arms all still
+        consumed `amount` through memory, and their scores could not be read as
+        "without row features". That is an ablation-interpretability defect
+        rather than a leak: memory holds only committed past events either way.
+
+        The multiply happens INSIDE `commit` rather than being stashed from
+        `forward`, because `commit` is an independent no-grad entry point with
+        two call sites; a cached attribute would make the write depend on a
+        prior `forward` over the identical batch, and fail silently otherwise.
         """
         cfg = self.config
+        raw_eff = batch.raw * float(cfg.use_raw)
         pairs = [("Card", "Merchant"), ("Card", "Device")]
         for a, b_type in pairs:
             if a not in batch.endpoints or b_type not in batch.endpoints:
@@ -261,7 +311,7 @@ class FusedFraudModel(nn.Module):
                 src=batch.endpoints[a][mask],
                 dst=batch.endpoints[b_type][mask],
                 t_ms=batch.t_ms[mask],
-                raw=batch.raw[mask],
+                raw=raw_eff[mask],
                 order=batch.event_seq[mask],
             )
 

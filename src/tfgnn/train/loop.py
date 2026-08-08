@@ -27,6 +27,7 @@ protects that, and `assert_no_forbidden` is its enforcing reader.
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+import math
 import time
 
 import numpy as np
@@ -45,8 +46,18 @@ class OrderingViolation(RuntimeError):
 class StreamGuard:
     """Enforces non-decreasing event order ACROSS batch seams, not just within.
 
-    `stream_seam_violations` is the gate name; it must read zero in the run
-    manifest for any reported number to mean anything.
+    `stream_seam_violations` READING ZERO PROVES NOTHING BY ITSELF, and the
+    manifest used to present it as though it did. Every branch in `check`
+    increments the counter and then immediately raises, so a run that completes
+    at all necessarily reports zero: the field is a tautology, not a passed
+    test. What actually enforces ordering is that the exception is fatal.
+
+    That is a strictly stronger guarantee than a counter would be -- an
+    out-of-order stream cannot produce a number at all -- but it has to be
+    described accurately, because a reader auditing the manifest for evidence
+    that the ordering held will otherwise find a green light that was wired to
+    always be green. The manifest therefore reports
+    `ordering_enforcement: "raise"` alongside the count.
     """
 
     last_seq: int = -1
@@ -129,6 +140,47 @@ class TrainConfig:
     pos_weight: float = 50.0
     device: str = "cpu"
 
+    # -- learning-rate schedule -------------------------------------------
+    # There was none: a flat 1e-3 for every step of every epoch. At ~270
+    # optimizer steps per epoch that leaves the weights at each epoch boundary
+    # sitting wherever an undamped random walk happened to end, which is one
+    # reason the validation curve moves more between adjacent epochs than the
+    # epochs differ in quality.
+    #
+    # Warmup is justified by Adam's second-moment estimate, which is badly
+    # conditioned over its first few hundred steps -- NOT by cold memory, which
+    # resets every epoch and would be unaffected by the learning rate anyway.
+    lr_warmup_steps: int = 200
+    #: Floor as a fraction of `lr`, reached at `lr_decay_epochs`.
+    lr_final_frac: float = 0.05
+    #: Cosine horizon, in EPOCHS. Epoch granularity is deliberate: steps per
+    #: epoch cannot be known in advance because `batches()` cuts inside pages
+    #: and `reschedule` jitters the first chunk each epoch.
+    lr_decay_epochs: int = 20
+
+
+def prior_logit(prevalence: float, pos_weight: float) -> float:
+    """Where the output bias should start: `log(w * pi / (1 - pi))`.
+
+    The head opens at whatever `nn.Linear`'s default bias says, which is
+    p ~= 0.5. Against a base rate near 0.1% that is off by roughly seven
+    logits, and the first epochs are spent relocating the output level rather
+    than learning anything about fraud -- visible in every trace here as a first
+    epoch far below the second.
+
+    `pos_weight` BELONGS IN THIS FORMULA and omitting it is the easy mistake.
+    Weighted BCE does not converge to the data prevalence; at the population
+    optimum it converges to `w*pi / (w*pi + 1 - pi)`. Initializing at the
+    unweighted logit would just relocate the error rather than remove it. At
+    pi = 0.001353 and w = 50 the correct value is -2.694, not -6.605.
+
+    `prevalence` MUST come from the training window. Passing the test
+    prevalence would be a small leak, and one no metric here would catch.
+    """
+    prevalence = min(max(prevalence, 1e-12), 1.0 - 1e-12)
+    odds = pos_weight * prevalence / (1.0 - prevalence)
+    return float(math.log(odds))
+
 
 def _bce(logits: Tensor, y: Tensor, mask: Tensor, pos_weight: float) -> Tensor:
     """Weighted BCE over supervised rows only.
@@ -156,12 +208,20 @@ def run_split(
     optimizer: torch.optim.Optimizer | None = None,
     collect_scores: bool = False,
     on_commit: "Callable[[Batch], None] | None" = None,
+    step_fn: "Callable[[], Tensor] | None" = None,
 ) -> EpochResult:
     """Consume one split in order.
 
     `optimizer is None` means no gradient: memory still updates (that is what
     warm-up is for, and what keeps validation from being scored cold), but no
     parameter moves.
+
+    `step_fn` is `Trainer.step` -- clip, set the scheduled learning rate, apply.
+    It is threaded through rather than reached for directly so that this path
+    and `stream_run`'s cannot drift into applying different schedules; when it
+    is None the behaviour falls back to a bare clip-and-step at a flat rate.
+    Its return value (the pre-clip gradient norm) is a device tensor and is
+    deliberately not read here -- doing so would sync the host every step.
     """
     training = optimizer is not None
     model.train(training)
@@ -187,8 +247,11 @@ def run_split(
         if training and split != "warmup":
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
-            optimizer.step()
+            if step_fn is not None:
+                step_fn()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+                optimizer.step()
 
         # WRITE, strictly after scoring. The neighbor buffers are written in
         # the same place as memory and for the same reason: an event must not
@@ -223,6 +286,10 @@ class Trainer:
     config: TrainConfig
     optimizer: torch.optim.Optimizer = field(init=False)
     guard: StreamGuard = field(default_factory=StreamGuard)
+    #: Declared fields, not attributes assigned in `__post_init__` -- this
+    #: dataclass is `slots=True` and would reject the latter.
+    global_step: int = 0
+    epoch_index: int = 0
 
     def __post_init__(self) -> None:
         self.optimizer = torch.optim.Adam(
@@ -230,6 +297,54 @@ class Trainer:
             lr=self.config.lr,
             weight_decay=self.config.weight_decay,
         )
+
+    # -- learning rate ----------------------------------------------------
+
+    def begin_epoch(self, epoch: int) -> None:
+        """Advance the cosine. Call once per epoch, before the first batch."""
+        self.epoch_index = max(epoch - 1, 0)
+
+    def current_lr(self) -> float:
+        """Warmup (per step) composed with cosine decay (per epoch).
+
+        Both live here rather than in a `torch.optim.lr_scheduler`, because a
+        scheduler stepped at two different granularities is the classic way to
+        emit the ordering warning and then silently apply the wrong rate.
+        """
+        cfg = self.config
+        scale = 1.0
+        if cfg.lr_warmup_steps > 0 and self.global_step < cfg.lr_warmup_steps:
+            # +1 so step 0 gets a non-zero rate rather than freezing the model.
+            scale = (self.global_step + 1) / cfg.lr_warmup_steps
+        horizon = max(cfg.lr_decay_epochs, 1)
+        progress = min(self.epoch_index / horizon, 1.0)
+        cosine = cfg.lr_final_frac + (1.0 - cfg.lr_final_frac) * 0.5 * (
+            1.0 + math.cos(math.pi * progress)
+        )
+        return cfg.lr * scale * cosine
+
+    def step(self) -> Tensor:
+        """Clip, set the rate, and apply. Returns the pre-clip gradient norm.
+
+        The return value is the only way to tell "clipping fires occasionally"
+        from "clipping fires every step", and the second case means the clip
+        threshold -- not the learning rate -- is the real step size.
+
+        It is returned as a TENSOR, still on the device, deliberately.
+        `float()` on it would be a `.item()`, i.e. a host sync on every
+        optimizer step -- roughly 270 forced stalls per epoch on CUDA, paid
+        whether or not any caller reads the value. Callers that want the number
+        convert it themselves, outside the hot path.
+        """
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            self.model.parameters(), self.config.grad_clip
+        )
+        lr = self.current_lr()
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+        self.optimizer.step()
+        self.global_step += 1
+        return grad_norm
 
     def epoch(
         self,
@@ -243,20 +358,23 @@ class Trainer:
         """
         self.model.reset_memory()
         self.guard.reset()
+        self.begin_epoch(self.epoch_index + 1)
 
         results: dict[str, EpochResult] = {}
         for name in ("warmup", "train", "validation", "test"):
             if name not in splits:
                 continue
+            training = name in {"warmup", "train"}
             results[name] = run_split(
                 self.model,
                 splits[name],
                 split=name,
                 guard=self.guard,
                 config=self.config,
-                optimizer=self.optimizer if name in {"warmup", "train"} else None,
+                optimizer=self.optimizer if training else None,
                 collect_scores=name in evaluate,
                 on_commit=on_commit,
+                step_fn=self.step if training else None,
             )
         return results
 
@@ -264,6 +382,15 @@ class Trainer:
         """The provenance a reported number must be accompanied by."""
         return {
             "stream_seam_violations": self.guard.violations,
+            # How ordering is actually enforced. Without this the zero above
+            # reads as a passed check rather than as a consequence of the run
+            # having completed -- see StreamGuard's docstring.
+            "ordering_enforcement": "raise",
+            # CUMULATIVE across every pass, not row counts: `events_consumed`
+            # on an N-epoch run is roughly N x the window size, and has been
+            # misread as a corpus size.
+            "batches_consumed_cumulative": self.guard.batches,
+            "events_consumed_cumulative": self.guard.events,
             "batches_consumed": self.guard.batches,
             "events_consumed": self.guard.events,
             "memory_bytes": self.model.memory.bytes_held(),

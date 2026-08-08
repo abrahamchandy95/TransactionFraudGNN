@@ -96,6 +96,24 @@ class StreamBatcher:
     def __post_init__(self) -> None:
         if self.hops not in (1, 2):
             raise ValueError(f"hops must be 1 or 2, got {self.hops}")
+        # `--fanout` IS INERT AT OR ABOVE `--slots`, and silently so.
+        # `TemporalNeighborStore.sample` takes `[:, :fanout]` out of a row that
+        # is only `slots` wide, so at the shipped defaults (fanout=16,
+        # slots=16) the knob caps nothing at all -- every sweep over it was
+        # measuring the same configuration. Refuse the combination rather than
+        # letting an experiment silently not run.
+        if self.fanout > self.slots:
+            raise ValueError(
+                f"fanout ({self.fanout}) exceeds slots ({self.slots}), so it "
+                "caps nothing: the sampler slices `fanout` entries out of a "
+                "`slots`-wide ring. Raise --slots (the resident-memory knob) "
+                "to make a larger --fanout meaningful."
+            )
+        if self.hops == 2 and self.fanout2 > self.slots:
+            raise ValueError(
+                f"fanout2 ({self.fanout2}) exceeds slots ({self.slots}); same "
+                "reason as --fanout"
+            )
         if not self.stores:
             total = self.layout.total
             self.stores = {

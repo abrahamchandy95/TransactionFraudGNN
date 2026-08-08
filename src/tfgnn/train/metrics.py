@@ -200,6 +200,13 @@ def report(
         raise ValueError(f"labels {y.shape} and scores {s.shape} disagree")
 
     positives = int(y.sum())
+    # The guard runs HERE rather than being left for a caller to remember. It
+    # existed but had no call site anywhere in the repo, so the hand-rolled
+    # average precision -- the number every reported result is expressed in --
+    # was unverified against the reference implementation on every real run.
+    # One call here covers every reporting path, including the nulls.
+    if positives:
+        verify_against_sklearn(y, s)
     return Report(
         rows=int(y.size),
         positives=positives,

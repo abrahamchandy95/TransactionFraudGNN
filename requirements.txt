@@ -1,9 +1,12 @@
 # Every dependency, one file.
 #
-# There is no XGBoost, no LightGBM and no tabular baseline in this project --
-# that is a deliberate decision, not an omission. The comparison the fused model
-# has to win is against the null baselines in src/tfgnn/train/baselines.py, which
-# are pure NumPy and need nothing installed.
+# There is no XGBoost and no LightGBM. There IS a tabular reference model, and
+# it needs no new package: scikit-learn's HistGradientBoostingClassifier, which
+# ships with the scikit-learn already pinned below. An earlier revision of this
+# file said no tabular baseline existed "by deliberate decision" on the grounds
+# that the null baselines were harder to beat; that premise was measured wrong
+# (see the header of src/tfgnn/train/baselines.py), so the reference model is
+# now part of the protocol rather than an omission defended in prose.
 
 # -- TigerGraph boundary -------------------------------------------------
 pyTigerGraph>=2.0
@@ -21,9 +24,9 @@ pyarrow>=15
 torch>=2.9
 torch-geometric>=2.8
 
-# scikit-learn is used ONLY to verify the fast AUC-PR against a reference
-# implementation (train/metrics.verify_against_sklearn) and for roc_auc_score.
-# No model is fitted with it.
+# scikit-learn verifies the fast AUC-PR against a reference implementation
+# (train/metrics.verify_against_sklearn), supplies roc_auc_score, AND fits the
+# hgb_raw reference model in train/tabular.py.
 scikit-learn>=1.4
 
 # -- plots ---------------------------------------------------------------

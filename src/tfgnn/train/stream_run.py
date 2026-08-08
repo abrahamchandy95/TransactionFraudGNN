@@ -66,7 +66,8 @@ from tfgnn.stream.source import (
 )
 from tfgnn.tigergraph.client import Client
 from tfgnn.train import baselines, metrics
-from tfgnn.train.loop import Trainer, TrainConfig, _bce
+from tfgnn.train.loop import Trainer, TrainConfig, _bce, prior_logit
+from tfgnn.train.tabular import TabularFit, fit_hgb
 from tfgnn.train.run import ARMS
 
 
@@ -202,12 +203,10 @@ def _step(
 
         loss.backward()
 
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(),
-            trainer.config.grad_clip,
-        )
-
-        trainer.optimizer.step()
+        # Clip, set the scheduled rate, apply -- one call, shared with
+        # `loop.run_split`, so the two training paths cannot drift onto
+        # different learning-rate schedules.
+        trainer.step()
 
     # The transaction is scored before its effects become visible.
     model.commit(batch)
@@ -273,6 +272,9 @@ def _epoch_pass(
 
     seen = {name: 0 for name in split_names}
 
+    #: seam -> rows on the wrong side of it, e.g. "train->validation".
+    straddles: dict[str, int] = {}
+
     supervised_rows = 0
 
     scores: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
@@ -281,9 +283,14 @@ def _epoch_pass(
 
     # Baselines need the full chronological history. The test mask is applied
     # after constructing that history.
+    # The presence masks are collected alongside the ids and never folded into
+    # them: `card` doubles as `Stream.entity`, which the label-based scorers use
+    # as a raw index, where a -1 wraps silently instead of raising.
     context: dict[str, list[np.ndarray]] = {
         "card": [],
+        "card_present": [],
         "device": [],
+        "device_present": [],
         "ts": [],
         "avail": [],
         "y": [],
@@ -295,10 +302,23 @@ def _epoch_pass(
             page,
             batch_size,
         ):
+            # A batch is assigned to ONE split by its first row, so a batch
+            # straddling a window edge is treated as belonging entirely to the
+            # earlier split. At the train/validation seam that means the tail
+            # rows -- genuinely validation rows -- contribute gradient, and at
+            # the validation/test seam it means test rows are scored into the
+            # validation vector. The effect is bounded by one batch per seam,
+            # but it is silent, and "silent and small" is how a number stops
+            # meaning what its name says.
             split = _split_of(
                 int(batch.t_ms[0]),
                 plan,
             )
+            tail_split = _split_of(int(batch.t_ms[-1]), plan)
+            if tail_split != split:
+                straddles[f"{split}->{tail_split}"] = (
+                    straddles.get(f"{split}->{tail_split}", 0) + int(batch.size())
+                )
 
             output, supervised = _step(
                 trainer=trainer,
@@ -324,7 +344,13 @@ def _epoch_pass(
 
             if grab_test_context:
                 context["card"].append(batch.endpoints["Card"].cpu().numpy())
+                context["card_present"].append(
+                    batch.endpoint_present["Card"].cpu().numpy()
+                )
                 context["device"].append(batch.endpoints["Device"].cpu().numpy())
+                context["device_present"].append(
+                    batch.endpoint_present["Device"].cpu().numpy()
+                )
                 context["ts"].append(batch.t_ms.cpu().numpy())
                 context["avail"].append(batch.label_available_ts_ms.cpu().numpy())
                 context["y"].append(batch.y.cpu().numpy())
@@ -347,7 +373,7 @@ def _epoch_pass(
             "returned nothing for this window."
         )
 
-    return seen, scores, labels, context
+    return seen, scores, labels, context, straddles
 
 
 def _dropped_width(encoder: Encoder, drop: tuple[str, ...]) -> list[str]:
@@ -373,6 +399,7 @@ def _train_one_seed(
     make_source,
     tag: str = "",
     dropped_columns: tuple[str, ...] = (),
+    tabular: TabularFit | None = None,
 ) -> dict:
     """Run the complete protocol for one random seed."""
     torch.manual_seed(seed)
@@ -387,6 +414,14 @@ def _train_one_seed(
         memory_dim=args.memory_dim,
         hidden_dim=args.hidden_dim,
         layers=args.layers,
+        # An ASSUMED base rate, not a measured one -- it is a hyperparameter
+        # supplied before the stream is read, which is what keeps it causal.
+        # 0 disables and restores PyTorch's default bias.
+        prior_logit=(
+            prior_logit(args.prior_prevalence, args.pos_weight)
+            if args.prior_prevalence > 0
+            else None
+        ),
         **ARMS[args.arm],
     )
 
@@ -411,6 +446,11 @@ def _train_one_seed(
             lr=args.lr,
             pos_weight=args.pos_weight,
             device=args.device,
+            grad_clip=args.grad_clip,
+            weight_decay=args.weight_decay,
+            lr_warmup_steps=args.lr_warmup_steps,
+            lr_final_frac=args.lr_final_frac,
+            lr_decay_epochs=args.lr_decay_epochs or args.max_epochs,
         ),
     )
 
@@ -427,9 +467,49 @@ def _train_one_seed(
         f"params={parameter_count:,}"
     )
 
-    best_val = -1.0
+    # The schedule, stated. A cosine horizon shorter than the run anneals the
+    # rate away before the model has converged; one much longer than the run is
+    # a flat rate wearing a schedule's name. Neither is visible from the loss
+    # curve alone, so both are printed.
+    horizon = trainer.config.lr_decay_epochs
+    print(
+        f"  lr {args.lr:g}: warmup {trainer.config.lr_warmup_steps} steps, "
+        f"cosine to {trainer.config.lr_final_frac:.0%} over {horizon} epochs"
+        + (
+            f"  [NOTE: horizon {horizon} exceeds the ceiling {args.max_epochs}; "
+            "the rate will barely move]"
+            if horizon > args.max_epochs
+            else ""
+        )
+        + (
+            f"  [NOTE: --patience {args.patience} will usually stop this run "
+            f"well before epoch {horizon}, so most of the decay never happens; "
+            "set --lr-decay-epochs to the length you expect]"
+            if horizon >= args.max_epochs and args.max_epochs > 3 * args.patience
+            else ""
+        )
+    )
+
+    # SELECTION RUNS ON A SMOOTHED CURVE, NOT THE RAW ONE
+    # ---------------------------------------------------
+    # `best_val` is a trailing mean of the last `--select-window` validation
+    # scores, NOT a validation AUC-PR, and printing it as one would create a new
+    # wrong number -- so both are carried and both are printed.
+    #
+    # Why: the per-epoch validation AUC-PR moves by more between adjacent epochs
+    # than the epochs differ in quality. A measured trace from this pipeline
+    # went .6238 -> .5148 -> .6128 on consecutive epochs; nothing about the
+    # model changed by 0.11 in one pass. A strict argmax over ~20 such draws
+    # therefore selects the luckiest epoch rather than the best one, which
+    # inflates the reported `best_val` (the winner's curse) and picks a
+    # checkpoint on noise. Averaging a short window costs a little responsiveness
+    # and removes most of that.
+    best_val = -1.0  # best SMOOTHED value
+    best_raw = float("nan")  # the raw val AUC-PR at the selected epoch
     best_epoch = 0
+    best_window_end = 0
     epochs_run = 0
+    recent: list[float] = []
 
     history: list[dict] = []
     stopped_early = False
@@ -439,8 +519,9 @@ def _train_one_seed(
         args.max_epochs + 1,
     ):
         started = time.time()
+        trainer.begin_epoch(epoch)
 
-        _, epoch_scores, epoch_labels, _ = _epoch_pass(
+        _, epoch_scores, epoch_labels, _, _ = _epoch_pass(
             trainer=trainer,
             model=model,
             batcher=batcher,
@@ -466,6 +547,14 @@ def _train_one_seed(
             validation_aucpr if validation_aucpr is not None else float("nan")
         )
 
+        smoothed: float | None = None
+        if validation_aucpr is not None:
+            recent.append(validation_aucpr)
+            del recent[: -args.select_window]
+            # Mean over however many epochs exist, so epochs 1..K-1 are
+            # selectable rather than being skipped while the window fills.
+            smoothed = float(np.mean(recent))
+
         seconds = time.time() - started
         # Recorded so `make report` can draw the learning curve. Without it the
         # only trace of training dynamics is stdout, which no artifact keeps.
@@ -473,48 +562,54 @@ def _train_one_seed(
             {
                 "epoch": epoch,
                 "validation_aucpr": validation_aucpr,
+                "validation_aucpr_smoothed": smoothed,
+                "selection_window": len(recent),
+                "lr": trainer.current_lr(),
                 "seconds": round(seconds, 1),
             }
         )
 
         print(
             f"  epoch {epoch:>2}  "
-            f"val AUC-PR {displayed_aucpr:.4f}  "
-            f"[{seconds:.0f}s]",
+            f"val AUC-PR {displayed_aucpr:.4f}"
+            + (
+                f"  (mean{len(recent)} {smoothed:.4f})"
+                if smoothed is not None and args.select_window > 1
+                else ""
+            )
+            + f"  [{seconds:.0f}s]",
             flush=True,
         )
 
-        if validation_aucpr is not None and validation_aucpr > best_val:
-            best_val = validation_aucpr
+        # Acceptance and patience are deliberately SEPARATE tests. Chaining them
+        # (the `elif` this replaces) makes the +1e-4 tie margin double as an
+        # early-stop trigger, so a run drifting inside the margin would be cut
+        # off as though it had stopped improving.
+        improved = smoothed is not None and smoothed > best_val + 1e-4
+        first = best_epoch == 0 and smoothed is not None
+
+        if improved or first:
+            best_val = smoothed
+            best_raw = validation_aucpr
             best_epoch = epoch
+            best_window_end = epoch
 
             torch.save(
                 model.state_dict(),
                 checkpoint,
             )
 
-        elif best_epoch > 0 and epoch - best_epoch >= args.patience:
+        if (
+            not improved
+            and best_epoch > 0
+            and epoch >= args.min_epochs
+            # Counted from the window END, not its centre: measuring from the
+            # centre silently hands out `select_window // 2` extra epochs.
+            and epoch - best_window_end >= args.patience
+        ):
             print(f"  early stop: no validation improvement in {args.patience} epochs")
             stopped_early = True
             break
-
-    # --max-epochs is a CEILING, not the stopping rule -- `--patience` is. But a
-    # run that hits the ceiling was still improving when it was cut off, and
-    # that is invisible unless it is said. artifacts/tuned ran 17 of 20 with
-    # best at 13, i.e. three epochs short of binding, so this is not
-    # hypothetical on this data.
-    if not stopped_early:
-        print(
-            f"  NOTE: stopped at the --max-epochs ceiling ({args.max_epochs}), "
-            f"not by early stopping. Best epoch was {best_epoch}"
-            + (
-                "; validation was still improving, so raise --max-epochs and "
-                "rerun before treating this as converged."
-                if best_epoch == epochs_run
-                else f", {epochs_run - best_epoch} epoch(s) before the ceiling, "
-                "so more budget would probably not have helped."
-            )
-        )
 
     if best_epoch == 0 or not checkpoint.is_file():
         raise RuntimeError(
@@ -523,7 +618,34 @@ def _train_one_seed(
             "and mature-label availability."
         )
 
-    print(f"  eval pass from best checkpoint (epoch {best_epoch}, val {best_val:.4f})")
+    # --max-epochs is a CEILING, not the stopping rule -- `--patience` is.
+    #
+    # This NOTE used to have a second branch saying that a best epoch a few
+    # short of the ceiling meant "more budget would probably not have helped".
+    # That was never sound. Reaching the ceiling means the patience rule DID NOT
+    # FIRE, i.e. the run was still inside its improvement window at the moment
+    # it was cut off -- which is the definition of unconverged, whichever epoch
+    # happened to be best. There is only one honest message here.
+    ceiling_bound = not stopped_early
+    if ceiling_bound:
+        print(
+            f"  UNCONVERGED: stopped at the --max-epochs ceiling "
+            f"({args.max_epochs}), not by early stopping, so the patience rule "
+            f"({args.patience} epochs) never fired and this run was still "
+            f"inside its improvement window. Best epoch {best_epoch} of "
+            f"{epochs_run}. Raise --max-epochs and rerun before treating this "
+            "number as converged."
+        )
+
+    print(
+        f"  eval pass from best checkpoint (epoch {best_epoch}, "
+        f"select mean{args.select_window} {best_val:.4f}, raw val {best_raw:.4f})"
+    )
+
+    def _report_straddles(counts: dict[str, int]) -> None:
+        if counts:
+            detail = ", ".join(f"{k} {v:,} rows" for k, v in sorted(counts.items()))
+            print(f"  split-seam straddles (assigned to the earlier split): {detail}")
 
     model.load_state_dict(
         torch.load(
@@ -533,7 +655,7 @@ def _train_one_seed(
         )
     )
 
-    _, evaluation_scores, evaluation_labels, context = _epoch_pass(
+    _, evaluation_scores, evaluation_labels, context, straddles = _epoch_pass(
         trainer=trainer,
         model=model,
         batcher=batcher,
@@ -547,6 +669,7 @@ def _train_one_seed(
         ),
         grab_test_context=True,
     )
+    _report_straddles(straddles)
 
     remote_window = None
 
@@ -573,11 +696,40 @@ def _train_one_seed(
             "batch_size": args.batch_size,
             "page_size": args.page_size,
             "lr": args.lr,
+            "grad_clip": args.grad_clip,
+            "weight_decay": args.weight_decay,
+            "lr_warmup_steps": args.lr_warmup_steps,
+            "lr_decay_epochs": args.lr_decay_epochs or args.max_epochs,
+            "lr_final_frac": args.lr_final_frac,
             "pos_weight": args.pos_weight,
             "max_epochs": args.max_epochs,
             "patience": args.patience,
+            "select_window": args.select_window,
+            "min_epochs": args.min_epochs,
             "epochs_run": epochs_run,
             "best_epoch": best_epoch,
+            "best_selection_score": best_val,
+            "best_validation_aucpr": best_raw,
+            # Convergence state, so a reader of the JSON does not have to infer
+            # it from stdout. `ceiling_bound` true means the patience rule never
+            # fired and the number is a function of the budget.
+            "stopped_early": stopped_early,
+            "ceiling_bound": ceiling_bound,
+            # The training label clock as it actually behaved. On a windowed
+            # export `labels_pre_filtered` is True, which DISABLES the per-row
+            # fit cutoff in `_step`, leaving only the server-side clock -- set
+            # to the corpus end. Training labels are then adjudicated 30-120
+            # days after the training window closes. No test label reaches
+            # training, so the score is not arithmetically contaminated, but no
+            # causal system could have fitted this model at that instant. It is
+            # recorded rather than left to prose in splits.py.
+            "labels_pre_filtered": plan.labels_pre_filtered,
+            "causal_train_supervision": not plan.labels_pre_filtered,
+            # Rows that a batch carried across a split boundary and which were
+            # therefore handled as though they belonged to the earlier split.
+            # Bounded by one batch per seam; recorded because it is otherwise
+            # invisible, and "train->validation" is the entry that matters.
+            "split_seam_straddles": straddles,
             "device": args.device,
             "source": args.source,
             "snapshot": (str(snapshot) if snapshot is not None else None),
@@ -602,6 +754,8 @@ def _train_one_seed(
         },
         "baselines": {},
         "degenerate_baselines": [],
+        "uninformative_baselines": {},
+        "reference_models": {},
     }
 
     if evaluation_scores["validation"]:
@@ -623,6 +777,9 @@ def _train_one_seed(
 
         test_mask = np.concatenate(context["is_test"])
 
+        card_present = np.concatenate(context["card_present"])
+        device_present = np.concatenate(context["device_present"])
+
         baseline_stream = baselines.Stream(
             entity=np.concatenate(context["card"]),
             ts_ms=np.concatenate(context["ts"]),
@@ -632,7 +789,66 @@ def _train_one_seed(
             shared=np.concatenate(context["device"]),
             counterpart=np.concatenate(context["card"]),
             n_shared=layout.total,
+            entity_present=card_present,
+            shared_present=device_present,
+            counterpart_present=card_present,
         )
+
+        # Measured coverage, printed rather than assumed. If Device reads
+        # 1.0000 the absent-endpoint aliasing never fires on this corpus and a
+        # weak structural null needs a different explanation; below 1.0 it was
+        # corrupting the only null the headline was measured against. The
+        # fraud-conditional figure is the one that carries sign information --
+        # device-less rows being fraud-enriched or fraud-depleted pushes the
+        # counter in opposite directions.
+        y_window = np.concatenate(context["y"]).astype(bool)
+        test_fraud = test_mask & y_window
+        payload["endpoint_coverage"] = {
+            "device_window": float(device_present.mean()),
+            "device_test": float(device_present[test_mask].mean()),
+            "device_test_fraud": (
+                float(device_present[test_fraud].mean()) if test_fraud.any() else None
+            ),
+            "card_window": float(card_present.mean()),
+            "card_test": float(card_present[test_mask].mean()),
+        }
+        _coverage = payload["endpoint_coverage"]
+        print(
+            f"  endpoint coverage: Device {_coverage['device_window']:.4f} window"
+            f" / {_coverage['device_test']:.4f} test"
+            f" / {_coverage['device_test_fraud']} test-fraud"
+            f"; Card {_coverage['card_window']:.4f} window"
+        )
+
+        # ---- the reference model, reported BEFORE the nulls ---------------
+        #
+        # This is the comparison that bounds the claim. The nulls answer "is
+        # the model better than nothing"; the tree answers "is the graph and
+        # the memory worth anything over the same columns without them", which
+        # is the question the architecture exists to make a case for.
+        if tabular is not None:
+            hgb_test = tabular.scores[test_mask]
+            payload["reference_models"]["hgb_raw"] = {
+                **metrics.report(y, hgb_test, resamples=400),
+                "best_iter": tabular.best_iter,
+                "selection_grid": list(tabular.grid),
+                "validation_aucpr": tabular.validation_aucpr,
+                "n_fit_rows": tabular.n_fit_rows,
+                "n_fit_positives": tabular.n_fit_positives,
+                "n_features": tabular.n_features,
+                "random_state": tabular.random_state,
+                "fit_predicate": tabular.fit_predicate,
+            }
+            hgb_delta = metrics.paired_delta(y, hgb_test, model_scores, resamples=400)
+            payload["delta_vs_hgb_raw"] = hgb_delta
+            hgb_aucpr = payload["reference_models"]["hgb_raw"]["aucpr"]
+            verdict = "BEATS" if hgb_delta["lower"] > 0 else "does NOT beat"
+            print(
+                f"  test AUC-PR {payload['test']['aucpr']:.4f} "
+                f"vs hgb_raw {hgb_aucpr:.4f}  "
+                f"delta [{hgb_delta['lower']:+.4f}, {hgb_delta['upper']:+.4f}]  "
+                f"-> {verdict} the tree on the same columns"
+            )
 
         best_null_aucpr = -1.0
         best_null_name = ""
@@ -653,14 +869,78 @@ def _train_one_seed(
 
             if baselines.is_degenerate(null_scores):
                 payload["degenerate_baselines"].append(name)
+                payload["uninformative_baselines"][name] = "constant"
                 continue
 
+            if baselines.is_uninformative(
+                null_report["aucpr"], null_report["prevalence"]
+            ):
+                payload["uninformative_baselines"][name] = (
+                    f"aucpr {null_report['aucpr']:.7f} <= prevalence "
+                    f"{null_report['prevalence']:.7f}"
+                )
+                continue
+
+            # Rank survivors by AUC-PR -- the metric the delta is reported in.
+            # Deliberately choosing a weaker competitor would inflate the
+            # margin, which is the error this whole block exists to prevent.
             if null_report["aucpr"] > best_null_aucpr:
                 best_null_aucpr = null_report["aucpr"]
                 best_null_name = name
                 best_null_scores = null_scores
 
-        if best_null_scores is not None:
+        if best_null_scores is None:
+            # REFUSE, rather than print a margin against prevalence. Every
+            # candidate scored at or below the constant scorer, so any delta
+            # here would be `model - prevalence` -- an identity, not a
+            # comparison. The diagnosis is computed from this window's own
+            # rows, never hardcoded, because the whole failure being corrected
+            # was prose asserting a number the data no longer supported.
+            confirmed = y_window & (np.concatenate(context["avail"]) > 0)
+            delay_days = None
+            if confirmed.any():
+                delay = (
+                    np.concatenate(context["avail"])[confirmed]
+                    - np.concatenate(context["ts"])[confirmed]
+                )
+                delay_days = float(np.median(delay)) / 86_400_000.0
+            test_ts = np.concatenate(context["ts"])[test_mask]
+            span_days = float(test_ts.max() - test_ts.min()) / 86_400_000.0
+
+            payload["null_comparison"] = {
+                "status": "NO_INFORMATIVE_NULL",
+                "prevalence": payload["test"]["prevalence"],
+                "test_window_days": span_days,
+                "median_confirmation_delay_days": delay_days,
+                "candidates": {
+                    name: {
+                        "aucpr": rep["aucpr"],
+                        "roc_auc": rep["roc_auc"],
+                        "lift_over_prevalence": rep["aucpr"] - rep["prevalence"],
+                    }
+                    for name, rep in payload["baselines"].items()
+                },
+            }
+            print(
+                "  NO INFORMATIVE NULL SURVIVED on this window: every null "
+                f"scored at or below the test prevalence "
+                f"({payload['test']['prevalence']:.7f}), so any margin would be "
+                "model minus prevalence, which is an identity rather than a "
+                "comparison. NO DELTA IS REPORTED."
+            )
+            if delay_days is not None:
+                print(
+                    f"    test window spans {span_days:.1f} days against a "
+                    f"median confirmation delay of {delay_days:.1f} days -- the "
+                    "label-based nulls cannot see a confirmation inside it."
+                )
+            print(
+                f"    test AUC-PR {payload['test']['aucpr']:.4f} stands on its "
+                "own and is UNCOMPARED. To earn a margin: lengthen the test "
+                "window past the confirmation delay, or compare against "
+                "reference_models (a trained model on the same rows)."
+            )
+        else:
             delta = metrics.paired_delta(
                 y,
                 best_null_scores,
@@ -671,6 +951,16 @@ def _train_one_seed(
             payload["delta_vs_best_nondegenerate_null"] = {
                 "baseline": best_null_name,
                 **delta,
+                # How far the SURVIVOR itself clears the constant scorer. A null
+                # at 1.01x prevalence passes the point-estimate gate and is
+                # still nearly circular; this makes that visible without letting
+                # a noisy gate delete a strong competitor.
+                "null_vs_constant": metrics.paired_delta(
+                    y,
+                    np.zeros_like(best_null_scores),
+                    best_null_scores,
+                    resamples=200,
+                ),
             }
 
             result_word = "BEATS" if delta["lower"] > 0 else "does NOT beat"
@@ -686,11 +976,10 @@ def _train_one_seed(
                 f"-> {result_word} the null"
             )
 
-        if payload["degenerate_baselines"]:
+        if payload["uninformative_baselines"]:
             print(
-                "  degenerate constant nulls, "
-                "excluded from the comparison: "
-                f"{payload['degenerate_baselines']}"
+                "  nulls carrying no ranking information, excluded from the "
+                f"comparison: {payload['uninformative_baselines']}"
             )
 
     return payload
@@ -872,6 +1161,29 @@ def run(args: argparse.Namespace) -> dict:
     def _run_config(
         source_factory, tag: str, drop: tuple[str, ...] = ()
     ) -> dict:
+        # PER CONFIG, not per seed and not once globally. Per seed would refit
+        # an identical tree N times; globally would score an ablated GNN
+        # against a full-column tree, which strengthens the comparator exactly
+        # where the control is trying to measure a weakening -- and can flip a
+        # HELD UP verdict to COLLAPSED for a reason that has nothing to do with
+        # the model.
+        #
+        # No column mask is passed: `source_factory` for a control already
+        # returns a `MaskedStreamSource`, so the pages arrive ablated and the
+        # tree is ablated by construction. Passing `keep` here as well would
+        # apply the 33-wide mask to an 18-wide page.
+        tabular = None
+        if not args.no_tabular:
+            started = time.monotonic()
+            tabular = fit_hgb(source_factory(), plan)
+            print(
+                f"  reference model hgb_raw: fit {tabular.n_fit_rows:,} train "
+                f"rows ({tabular.n_fit_positives} positives, "
+                f"{tabular.n_features} features), stage {tabular.best_iter} of "
+                f"{tabular.grid[-1] if tabular.grid else 0}, val AUC-PR "
+                f"{tabular.validation_aucpr:.4f}  [{time.monotonic() - started:.0f}s]"
+            )
+
         runs = [
             _train_one_seed(
                 seed=seed,
@@ -884,10 +1196,27 @@ def run(args: argparse.Namespace) -> dict:
                 make_source=source_factory,
                 tag=tag,
                 dropped_columns=drop,
+                tabular=tabular,
             )
             for seed in seeds
         ]
-        return {"arm": args.arm, "seeds": seeds, "runs": runs, "dropped_columns": list(drop)}
+        config_result = {
+            "arm": args.arm,
+            "seeds": seeds,
+            "runs": runs,
+            "dropped_columns": list(drop),
+        }
+        hgb = [
+            payload["reference_models"]["hgb_raw"]["aucpr"]
+            for payload in runs
+            if "hgb_raw" in payload.get("reference_models", {})
+        ]
+        if hgb:
+            # Seed-invariant by construction (one fit per config), so this is a
+            # single number rather than a mean -- recorded per config so the
+            # control loop can compute the tree's own retention ratio.
+            config_result["hgb_raw_aucpr"] = hgb[0]
+        return config_result
 
     result: dict = _run_config(make_source, f"{args.arm}_h{args.hops}l{args.layers}")
     per_seed = result["runs"]
@@ -982,8 +1311,53 @@ def run(args: argparse.Namespace) -> dict:
                 f"  control without {column}: {got:.4f} vs {base:.4f} "
                 f"({got / base:.0%} of headline) -> {verdict}"
             )
+
+            # ATTRIBUTION. A collapse alone cannot distinguish "this column is
+            # where the signal is in this corpus" from "the model learned
+            # nothing but this column". Running the same ablation on the tree
+            # separates them, because the tree has no memory and no graph to
+            # fall back on:
+            #
+            #   both collapse       -> a fact about the DATA
+            #   tree holds, GNN collapses -> a MODEL DEFECT, and the actionable
+            #                                case: the structure was available
+            #                                and the GNN did not use it
+            #   GNN holds, tree collapses -> the relational path is doing real
+            #                                work
+            tree_base = result.get("hgb_raw_aucpr")
+            tree_got = control.get("hgb_raw_aucpr")
+            if tree_base and tree_got is not None:
+                gnn_retained = got / base
+                tree_retained = tree_got / tree_base
+                if gnn_retained < 0.6 and tree_retained < 0.6:
+                    reading = (
+                        "both collapse -> this is a property of the DATA, not "
+                        "of the architecture"
+                    )
+                elif tree_retained >= 0.6 > gnn_retained:
+                    reading = (
+                        "the tree held up where the GNN did not -> MODEL "
+                        "DEFECT: the remaining columns carry signal the GNN "
+                        "failed to use"
+                    )
+                elif gnn_retained >= 0.6 > tree_retained:
+                    reading = (
+                        "the GNN held up where the tree did not -> the "
+                        "memory/relational path is contributing beyond the row"
+                    )
+                else:
+                    reading = "both held up -> this column was not load-bearing"
+                print(
+                    f"    attribution: GNN retains {gnn_retained:.0%}, "
+                    f"hgb_raw retains {tree_retained:.0%} "
+                    f"({tree_got:.4f} vs {tree_base:.4f}) -- {reading}"
+                )
+
         print(f"wrote {control_path}")
-        result.setdefault("controls", {})[column] = got
+        result.setdefault("controls", {})[column] = {
+            "gnn": got,
+            "hgb_raw": control.get("hgb_raw_aucpr"),
+        }
 
     return result
 
@@ -1032,14 +1406,109 @@ def main(
     parser.add_argument(
         "--max-epochs",
         type=int,
-        default=20,
+        default=60,
+        help=(
+            "CEILING, not the stopping rule -- --patience is. Raised from 20 "
+            "because 20 was binding: runs were reaching it with the patience "
+            "rule never having fired, which means they were cut off while "
+            "still improving. A ceiling that binds turns the reported number "
+            "into a function of the budget."
+        ),
     )
 
     parser.add_argument(
         "--patience",
         type=int,
-        default=4,
-        help=("stop when validation AUC-PR has not improved for this many epochs"),
+        default=8,
+        help=(
+            "stop when the SMOOTHED validation AUC-PR has not improved for "
+            "this many epochs. Raised with --max-epochs: patience is counted "
+            "in epochs against a metric that moves ~0.10 between adjacent "
+            "epochs, so 4 was short enough to end a run inside ordinary noise"
+        ),
+    )
+
+    parser.add_argument(
+        "--select-window",
+        type=int,
+        default=3,
+        help=(
+            "epochs in the trailing mean used to pick the checkpoint. 1 "
+            "restores strict argmax over the raw per-epoch value, which "
+            "selects the luckiest epoch rather than the best one"
+        ),
+    )
+
+    parser.add_argument(
+        "--min-epochs",
+        type=int,
+        default=8,
+        help="never early-stop before this epoch, whatever patience says",
+    )
+
+    parser.add_argument(
+        "--lr-warmup-steps",
+        type=int,
+        default=200,
+        help="linear LR warmup, in optimizer steps (0 disables)",
+    )
+
+    parser.add_argument(
+        "--lr-decay-epochs",
+        type=int,
+        default=0,
+        help=(
+            "cosine decay horizon in epochs; 0 means follow --max-epochs. Do "
+            "not hard-tie it: with a raised ceiling and patience stopping "
+            "early, a horizon of --max-epochs leaves the cosine nearly flat "
+            "over the epochs actually run"
+        ),
+    )
+
+    parser.add_argument(
+        "--lr-final-frac",
+        type=float,
+        default=0.05,
+        help="cosine floor as a fraction of --lr",
+    )
+
+    parser.add_argument(
+        "--no-tabular",
+        action="store_true",
+        help=(
+            "skip the hgb_raw reference model. It costs one extra pass over "
+            "the stream, which is free when --max-replay-rows covers the "
+            "window and a full REST re-paging when it does not"
+        ),
+    )
+
+    parser.add_argument(
+        "--prior-prevalence",
+        type=float,
+        default=0.001353,
+        help=(
+            "assumed fraud base rate used to initialize the output bias to "
+            "log(pos_weight * p / (1-p)). The corpus-wide mature-row rate from "
+            "docs/CORPUS_PROFILE.md section 2, supplied as a hyperparameter "
+            "rather than measured from the stream, so it stays causal. 0 "
+            "restores PyTorch's default bias (p ~= 0.5 on a 0.1% stream)"
+        ),
+    )
+
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help=(
+            "gradient-norm clip. Was a dataclass default the CLI could not "
+            "reach, so the artifact recorded a value that was never used"
+        ),
+    )
+
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=1e-5,
     )
 
     parser.add_argument(
@@ -1198,6 +1667,18 @@ def main(
 
     if args.patience < 1:
         parser.error("--patience must be at least 1")
+
+    if args.select_window < 1:
+        parser.error("--select-window must be at least 1 (1 = strict argmax)")
+
+    if args.min_epochs < 1:
+        parser.error("--min-epochs must be at least 1")
+
+    if args.min_epochs > args.max_epochs:
+        parser.error(
+            f"--min-epochs ({args.min_epochs}) exceeds --max-epochs "
+            f"({args.max_epochs}), so early stopping could never fire"
+        )
 
     if args.quantile_sample_size < 1:
         parser.error("--quantile-sample-size must be at least 1")

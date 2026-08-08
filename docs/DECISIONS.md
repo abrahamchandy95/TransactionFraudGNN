@@ -1089,3 +1089,74 @@ is `t` up to a shift and an uncapped age would be monotone in calendar time.
   capped card age carries more than ~5% of gain there, the column is reading the
   plan and is deleted.
 - *Who pays*: one ablation, plus the `D7.1` run that is required anyway.
+
+---
+
+## Amendments after the streaming era's first full runs
+
+### D-A1. `hgb_raw`: a tabular reference model, and why it is not `D-R4` returning
+
+`D-R4` retired XGBoost as an **arm**: one of eight competitors in a comparison
+harness, scored after it, and used as a consumer of GNN embeddings. That
+retirement stands. Nothing here reinstates an arm table, an embedding consumer,
+or target encoding (`D-R6`).
+
+What is added is narrower and answers a question `D-R4` never had to face,
+because it only became live once the null baselines were measured rather than
+argued about:
+
+> **`baselines.is_uninformative` can reject every null at once.**
+
+A constant scorer's average precision is exactly the prevalence. On a test
+window shorter than the corpus's 30-day confirmation delay, the label-based
+nulls degenerate to constants, and a run has been observed in which all five
+nulls — including the label-free fan-out counter — landed at or below
+prevalence. The runner now correctly refuses to report a margin in that case.
+But refusing leaves the model's AUC-PR compared against *nothing at all*, which
+is a worse reporting position than the circular margin it replaced.
+
+`src/tfgnn/train/tabular.py` fits a `HistGradientBoostingClassifier` on the same
+encoder columns, the same causal split, and the same label clock — sharing
+`splits.supervised_mask` with `_step` so the two cannot drift. It is recorded
+under `reference_models`, never in `ARMS`.
+
+Constraints that keep this from becoming `D-R4` again:
+
+- **Never an arm.** It does not appear in `ARMS`, is never checkpoint-selected
+  against, and never enters the ablation grid.
+- **Never fed an embedding.** Raw encoder columns only. That is the whole point:
+  it is the no-graph, no-memory, no-sequence lower bound.
+- **No new dependency.** `scikit-learn` was already pinned for
+  `verify_against_sklearn` and `roc_auc_score`.
+- **Fitted per config, not globally.** An ablation control compares an ablated
+  GNN against an equally ablated tree. A single global fit would score every
+  control against a full-column reference, which strengthens the comparator
+  exactly where the control is trying to detect a weakening.
+- **No target encoding.** `D-R6` is untouched; the tree sees the same 33 columns
+  the model's head sees.
+
+- *Evidence*: `delta_vs_hgb_raw`, a paired bootstrap on the same test rows. If
+  its interval includes zero, the memory and the R-GCN did not pay for
+  themselves on that window, and that is the finding.
+- *Who pays*: one extra pass over the stream, free when `--max-replay-rows`
+  covers the window. `--no-tabular` opts out.
+
+### D-A2. Ablation controls are read against the tree, not in isolation
+
+A control that drops a column and watches the score collapse cannot, on its own,
+distinguish "this column is where the signal is **in this corpus**" from "the
+model learned **nothing but** this column". Those call for opposite responses
+and the same number is reported for both.
+
+Running the identical ablation on `hgb_raw` separates them, because the tree has
+no memory or graph to fall back on:
+
+| GNN | tree | reading |
+|---|---|---|
+| collapses | collapses | a property of the **data** |
+| collapses | holds | **model defect** — signal was available and the GNN did not use it |
+| holds | collapses | the relational path is contributing beyond the row |
+| holds | holds | the column was not load-bearing |
+
+The runner prints this attribution automatically. It is the actionable case in
+row two that justifies the extra fit.

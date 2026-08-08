@@ -186,3 +186,71 @@ Ranked.
 - The model scores **0.4279 against a label-free counter's 0.3083**. That is a
   real but modest margin, on a synthetic corpus with a near-deterministic
   structural fraud signature, from a single unreplicated run.
+
+---
+
+## 4. Amendments — what later runs changed about how to read this file
+
+### 4.1 `is_degenerate` was necessary but not sufficient
+
+Section 2.1 records that the label-based nulls returned constants and that
+`baselines.is_degenerate` was added so a caller could refuse to report one.
+That guard tests **constancy**. It does not catch a null that varies across rows
+while still carrying no ranking information, and a later run produced exactly
+that: `recency_7d` was non-constant, passed the guard, was selected as "best
+non-degenerate null" at an AUC-PR of 0.0010433298555671481 against a prevalence
+of 0.0010433298555671481 — equal to sixteen digits, ROC-AUC 0.4995 — and the
+runner printed a margin of +0.49 with the word BEATS attached.
+
+`baselines.is_uninformative` closes it: a null must clear the prevalence to be a
+competitor, because a constant scorer's average precision *is* the prevalence.
+When nothing clears it, the runner emits no delta and prints a refusal, and
+`make report` retitles the chart so the model bar reads as UNCOMPARED rather
+than as a margin.
+
+### 4.2 The fan-out number in section 2.2 is a property of the window
+
+0.3083 was measured on the corpus at prevalence **0.12566%** and is reproducible
+there. On a later window at prevalence **0.10433%** the same counter scored
+**0.00096 at ROC-AUC 0.414** — below chance — and every other null was at or
+below prevalence too. Both runs used the same `--start-after-seq` /
+`--stop-after-seq` flags, so **identify the corpus by prevalence, not by the
+sequence bounds.**
+
+Two consequences for reading section 2.2:
+
+- "the honest null is a zero-parameter counter" is not a general claim. It is
+  what that corpus's generator happened to make true.
+- the second measurement predates the endpoint-presence fix. `StreamBatcher`
+  rewrites an absent endpoint from `-1` to the type's memory offset, which is a
+  **real node**, so device-less rows were all accumulating into one bucket whose
+  distinct-card count grows monotonically over the stream. Part of that collapse
+  may be the bug rather than the corpus. Runs now print measured
+  `endpoint_coverage`, which settles it per window.
+
+### 4.3 There is now a reference model, and it is the comparison that bounds the claim
+
+Because every null can degenerate at once, the nulls alone cannot bound what the
+architecture adds. `reference_models.hgb_raw` — a gradient-boosted tree on the
+same encoder columns, the same causal split, the same label clock, no graph, no
+memory, no sequence — is reported alongside them, with `delta_vs_hgb_raw` as a
+paired bootstrap on the same test rows. See `docs/DECISIONS.md` D-A1 for why
+this is not `D-R4` returning.
+
+**If the model does not clear the tree with an interval excluding zero, the
+graph did not pay for itself on that window.**
+
+### 4.4 Numbers in this file predate several defect fixes
+
+Not comparable across the fix boundary, so do not diff them against a new run:
+
+| fix | effect |
+|---|---|
+| endpoint presence masks | changes every structural null's value where coverage < 1 |
+| trailing-mean checkpoint selection | selects a different epoch than strict argmax |
+| `--max-epochs` 20 → 60, `--patience` 4 → 8 | runs that were ceiling-bound now continue |
+| LR warmup + cosine decay | different optimization trajectory |
+| time-encoder frequency ladder | the old default init aliased log-age (1 minute encoded as *less* similar to 1 day than to 30 days) |
+| head age slot scaled to [0, 1] | three coordinates no longer enter the head at ~20× every other |
+| output bias init at the prior | first-epoch score no longer starts at p ≈ 0.5 on a 0.1% stream |
+| `use_raw` now gates the memory message | changes `memory_only`, `relational_only`, `structure_only` only |

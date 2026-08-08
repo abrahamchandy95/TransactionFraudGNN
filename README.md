@@ -80,18 +80,38 @@ differ from another by an accidental code difference.
 
 ### The baselines that matter
 
-There is no XGBoost in this repository and no tabular baseline — a deliberate
-project decision. What replaces it is harder to beat and needs no training:
 `src/tfgnn/train/baselines.py` implements a decayed recency counter, TGB's
-moving-average persistence, and EdgeBank memorization, all strictly causal under
-the label-availability clock.
+moving-average persistence, EdgeBank memorization and a label-free device
+fan-out counter, all strictly causal under the label-availability clock.
 
-**If the fused model does not clear all three on AUC-PR with a non-overlapping
-paired interval *and* on recall@0.1%FPR, the graph added nothing.** Given that
-93.2% of card fraud completes within seven days, and given TGB's finding that a
-moving average beats TGN by 15–35 NDCG points on node-level tasks, that is the
-outcome the literature predicts. The pipeline is built to detect it rather than
-to avoid it.
+**A null only counts as a competitor if it carries ranking information.** A
+constant scorer's average precision is exactly the prevalence, so a null scoring
+at or below prevalence makes `model − null` an identity rather than a
+comparison. `baselines.is_uninformative` enforces that, and when no null clears
+the bar the runner prints a refusal and emits no delta at all. This is not
+hypothetical: on a test window shorter than the corpus's 30-day confirmation
+delay, every label-based null degenerates, and a run has already been observed
+where all five landed at or below prevalence.
+
+### The reference model
+
+Because the nulls above *can* all degenerate, they are not sufficient on their
+own. `src/tfgnn/train/tabular.py` fits a `HistGradientBoostingClassifier` on the
+same encoder columns, the same causal split and the same label clock, reported
+as `reference_models.hgb_raw`.
+
+**This supersedes an earlier claim in this file that a tabular baseline was
+deliberately absent because the nulls were "harder to beat".** That premise was
+measured and found wrong — see the header of `baselines.py`. The tree is not an
+arm, never receives a GNN embedding, and never competes for the checkpoint; it
+exists to answer the one question the nulls cannot: how much do the temporal
+memory and the R-GCN add over the same columns with no graph and no sequence?
+
+**If the fused model does not clear the tree on AUC-PR with a paired interval
+excluding zero, the graph added nothing.** Given that 93.2% of card fraud
+completes within seven days, and given TGB's finding that a moving average beats
+TGN by 15–35 NDCG points on node-level tasks, that is the outcome the literature
+predicts. The pipeline is built to detect it rather than to avoid it.
 
 ---
 
@@ -103,9 +123,9 @@ Temporal correctness is **structural** here, not a predicate someone can forget:
 |---|---|
 | a transaction cannot enter the state that scores it | `EventMemory` stores a message at commit and consumes it at the *next* batch touching that node |
 | no future edge enters a neighborhood | `TemporalNeighborStore.sample` compares each slot's own stored `ts_ms` — a strict `<` (`TimedCSR.sample_last` does the same on the materializing path) |
-| batches never run out of order | `StreamGuard.check` compares batch *N* to batch *N−1*, not just within the batch |
+| batches never run out of order | `StreamGuard.check` raises on batch *N* starting before batch *N−1* ended. Note the manifest's `stream_seam_violations: 0` is a *consequence* of the run completing, not an independent check — the enforcement is the exception |
 | an equal-millisecond group is never split across batches | `splits.batch_boundaries` extends each batch to the end of its group |
-| immature labels never reach the loss | `splits.supervised_mask` requires `label_known` **and** availability by the as-of clock |
+| immature labels never reach the loss | the mask in `stream_run._step`, plus the `supervised_rows == 0` raise. `splits.supervised_mask` is the shared definition, used by `train/tabular.py` so the reference model and the GNN cannot disagree about which labels were knowable. **On a windowed export the per-row as-of cutoff is disabled** (`labels_pre_filtered`) and only the server-side clock applies — every run records `causal_train_supervision` so this is visible in the artifact rather than only here |
 | refused columns never reach a tensor | `contract.assert_no_forbidden`, called by every tensor-building path |
 
 Two of these fix defects that were live in the previous pipeline and produced

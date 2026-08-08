@@ -57,8 +57,22 @@ SNAPSHOT ?= data/snapshot
 ARM      ?= fused
 SEEDS    ?= 0,1
 DEVICE   ?= auto
-EPOCHS   ?= 20
-PATIENCE ?= 4
+# A CEILING, not the stopping rule -- PATIENCE is. These must agree with the
+# argparse defaults in stream_run.py, because TRAIN_FLAGS passes them
+# explicitly and the Makefile therefore wins silently when they drift.
+# Raised from 20/4: runs were reaching 20 with the patience rule never having
+# fired, which means they were cut off while still improving, and a bound
+# ceiling makes the reported number a function of the budget rather than of
+# the model.
+EPOCHS   ?= 60
+PATIENCE ?= 8
+# Cosine LR horizon in EPOCHS. 0 means "follow EPOCHS", which at EPOCHS=60 and
+# PATIENCE=8 means most runs early-stop long before the rate has decayed --
+# i.e. effectively the flat 1e-3 this project has always used. That is the
+# conservative default on purpose: a horizon SHORTER than the run anneals the
+# rate away before convergence, which is the failure that actually costs you.
+# Set it to roughly the epoch count you expect (e.g. 30) to turn decay on.
+LR_DECAY_EPOCHS ?= 0
 OUT      ?= artifacts/train
 # Ablation controls, run on the SAME stream -- they cost one extra pass over
 # RAM, not another bootstrap, so the headline never ships without its control.
@@ -78,6 +92,7 @@ RUN := PYTHONPATH=src $(PYTHON) -m
 
 TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
               --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
+              --lr-decay-epochs $(LR_DECAY_EPOCHS) \
               --page-size $(PAGE_SIZE) --cutoff-seq $(CUTOFF_SEQ) \
               --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
@@ -165,16 +180,36 @@ for p in paths:
               % (r.get("seed"), t.get("aucpr", float("nan")),
                  "%.3f" % rec if isinstance(rec, float) else "?",
                  cfg.get("best_epoch"), cfg.get("epochs_run")))
-        degenerate = set(r.get("degenerate_baselines", []))
+        if cfg.get("ceiling_bound"):
+            print("      UNCONVERGED: hit the --max-epochs ceiling; patience never fired")
+        for name, ref in sorted(r.get("reference_models", {}).items()):
+            print("      REFERENCE %-16s %.4f  (no graph, no memory, same columns)"
+                  % (name, ref.get("aucpr", float("nan"))))
+        hgb = r.get("delta_vs_hgb_raw") or {}
+        if "lower" in hgb:
+            print("      paired delta vs hgb_raw: [%.4f, %.4f]" % (hgb["lower"], hgb["upper"]))
+        excluded = r.get("uninformative_baselines", {})
         for name, b in sorted(r.get("baselines", {}).items()):
             if isinstance(b, dict) and isinstance(b.get("aucpr"), float):
-                mark = "  (degenerate, not a competitor)" if name in degenerate else ""
+                mark = "  (%s -- not a competitor)" % excluded[name] if name in excluded else ""
                 print("      null  %-20s %.4f%s" % (name, b["aucpr"], mark))
+        nc = r.get("null_comparison") or {}
+        if nc.get("status") == "NO_INFORMATIVE_NULL":
+            print("      NO INFORMATIVE NULL: every null scored at or below prevalence")
+            print("      (%.1f-day test window vs %s-day median confirmation delay)"
+                  % (nc.get("test_window_days", float("nan")),
+                     "%.1f" % nc["median_confirmation_delay_days"]
+                     if nc.get("median_confirmation_delay_days") else "?"))
+            print("      -> the model AUC-PR above is UNCOMPARED, not a margin")
         delta = r.get("delta_vs_best_nondegenerate_null") or {}
         if "lower" in delta:
             print("      paired delta vs %s: [%.4f, %.4f] at %s"
                   % (delta.get("baseline"), delta["lower"], delta["upper"],
                      delta.get("level")))
+            nvc = delta.get("null_vs_constant") or {}
+            if "lower" in nvc:
+                print("        (that null clears the constant scorer by [%.5f, %.5f])"
+                      % (nvc["lower"], nvc["upper"]))
         if "WARNING" in delta:
             print("      WARNING: " + delta["WARNING"])
 endef

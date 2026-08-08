@@ -190,16 +190,39 @@ def run(
         )
         y = test_result.labels
         print("\nnull baselines on the same test rows:")
+        # SAME ADMISSION RULE AS THE STREAMING PATH. This loop used to rank by
+        # bare argmax with no degeneracy or informativeness test at all, so it
+        # could select a literally constant null and publish `model - prevalence`
+        # as `delta_vs_best_baseline`. Two paths disagreeing about what counts
+        # as a control is how a retracted number comes back.
+        payload.setdefault("uninformative_baselines", {})
         strongest, strongest_name, strongest_scores = -1.0, "", None
         for name, scores in baselines.all_baselines(st).items():
             r = metrics.report(y, scores, resamples=200)
             payload["baselines"][name] = r
             print(f"  {name:<20} AUC-PR {r['aucpr']:.4f}  "
                   f"recall@0.1%FPR {r['recall_at_fpr']['0.1%']:.4f}")
+            if baselines.is_degenerate(scores):
+                payload["uninformative_baselines"][name] = "constant"
+                continue
+            if baselines.is_uninformative(r["aucpr"], r["prevalence"]):
+                payload["uninformative_baselines"][name] = (
+                    f"aucpr {r['aucpr']:.7f} <= prevalence {r['prevalence']:.7f}"
+                )
+                continue
             if r["aucpr"] > strongest:
                 strongest, strongest_name, strongest_scores = r["aucpr"], name, scores
 
-        if test and strongest_scores is not None:
+        if payload["uninformative_baselines"]:
+            print("  not competitors (no ranking information): "
+                  f"{payload['uninformative_baselines']}")
+
+        if test and strongest_scores is None:
+            payload["null_comparison"] = {"status": "NO_INFORMATIVE_NULL"}
+            print("\n  NO INFORMATIVE NULL SURVIVED: every null scored at or "
+                  "below prevalence, so a margin would be model minus "
+                  "prevalence. No delta is reported.")
+        elif test and strongest_scores is not None:
             delta = metrics.paired_delta(y, strongest_scores, test_result.scores,
                                          resamples=400)
             payload["delta_vs_best_baseline"] = {"baseline": strongest_name, **delta}
