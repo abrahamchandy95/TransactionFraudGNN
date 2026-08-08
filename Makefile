@@ -119,8 +119,13 @@ SHELL := /bin/bash
 # the lot, which matters when the run is hours long over SSH.
 all:
 	@mkdir -p $(OUT)
-	@set -o pipefail; $(RUN) tfgnn.train.stream_run $(TRAIN_FLAGS) $(ARGS) 2>&1 \
-	  | tee $(OUT)/run.log
+	@# PYTHONUNBUFFERED because stdout is a PIPE here, not a tty, so Python
+	@# block-buffers it. The paging ticker and the epoch line flush explicitly,
+	@# so the log never goes truly silent -- but everything between them would
+	@# sit in an 8 KB buffer, and `tail -f run.log` should show the split plan
+	@# and the endpoint coverage when they happen, not when the buffer fills.
+	@set -o pipefail; PYTHONUNBUFFERED=1 $(RUN) tfgnn.train.stream_run \
+	  $(TRAIN_FLAGS) $(ARGS) 2>&1 | tee $(OUT)/run.log
 	@echo ""
 	@$(MAKE) --no-print-directory results OUT=$(OUT)
 	@$(MAKE) --no-print-directory report OUT=$(OUT)
