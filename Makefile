@@ -328,6 +328,7 @@ check:
 	  || { echo "torch missing -- run 'make env'"; exit 1; }
 	@$(PYTHON) -c "import torch_geometric as g; print('pyg        ', g.__version__)"
 	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.accel.device import describe_device, pick_device; print('device     ', describe_device(pick_device('$(DEVICE)')))"
+	@PYTHONPATH=src $(PYTHON) -m tfgnn.tigergraph.catalog_check
 	@PYTHONPATH=src $(PYTHON) -c "from tfgnn.tigergraph.client import Client; c=Client(); print('TigerGraph ', c.settings.host, '/', c.graphname)"
 
 # Charts from the metrics a run wrote: model vs nulls with its bootstrap

@@ -154,6 +154,42 @@ _REGISTRY: Final[tuple[Query, ...]] = (
         Role.TOPOLOGY,
         "bootstrap_stats.gsql:167",
     ),
+    # -- range-bounded variants, for the parallel fill reader -------------
+    #
+    # Same rows as the `_page` queries above, different PREDICATE SHAPE. The
+    # keyset form is a disjunction across two attributes --
+    #   (event_seq > after OR (event_seq == after AND transaction_id > after_id))
+    # -- which is not a shape an attribute index applies to. These take a
+    # two-term conjunction on `event_seq` alone, so with
+    # `gsql/schema/schema_v2_event_seq_index.gsql` installed the per-page full
+    # scan of 43,798,919 vertices can be skipped.
+    #
+    # No `cursor` and no `page_size`: the RANGE is the page. The caller sizes
+    # the range, the query returns all of it, and the parallel reader's density
+    # check verifies the count. `sort_keys` still matter -- the server may
+    # return a range in any order and the reader requires stream order.
+    #
+    # Optional at runtime. `ParallelRemoteSource` probes `installed_queries()`
+    # and falls back to the keyset pair when these are absent, so pulling this
+    # code without running `make install-queries` changes nothing.
+    Query(
+        "tfgnn_export_transactions_range",
+        ("after_event_seq", "through_event_seq"),
+        Role.TOPOLOGY,
+        "exports_range.gsql:179",
+        rows_key="transaction_rows",
+        end_field="rows_returned",
+        sort_keys=("event_seq", "transaction_id"),
+    ),
+    Query(
+        "tfgnn_export_memory_relations_range",
+        ("after_event_seq", "through_event_seq"),
+        Role.TOPOLOGY,
+        "exports_range.gsql:294",
+        rows_key="event_relation_rows",
+        end_field="relation_rows_returned",
+        sort_keys=("event_seq",),
+    ),
     # -- transactions and supervision ------------------------------------
     Query(
         "tfgnn_export_transactions_page",

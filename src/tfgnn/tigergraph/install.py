@@ -38,6 +38,11 @@ QUERY_FILES: tuple[str, ...] = (
     "gsql/export/exports_transactions.gsql",
     "gsql/export/exports_nodes.gsql",
     "gsql/export/exports_relations.gsql",
+    # Range-bounded variants of the two heavy page queries. Optional at
+    # runtime -- ParallelRemoteSource probes for them and falls back to the
+    # keyset pair -- but they must be CREATED here or the probe can never
+    # find them, which is the state this file was in when the reader shipped.
+    "gsql/export/exports_range.gsql",
     "gsql/serve/temporal_context.gsql",
     "gsql/install/install_queries.gsql",
 )

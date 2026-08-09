@@ -135,6 +135,41 @@ from tfgnn.tigergraph.client import Client
 #: limit, not from a benchmark: the instance OOMed once under ONE heavy query.
 SAFE_READERS = 4
 
+#: Widest range `gsql/export/exports_range.gsql` will serve. Above this it
+#: returns an EMPTY result rather than clamping, so the caller must not exceed
+#: it. Mirrors the literal in that file; if one moves, both move.
+RANGE_MAX_WIDTH = 10_000
+
+
+
+def _bind_chunk(
+    q: queries.Query, cursor: Cursor, chunk_low: int, chunk_high: int, size: int
+) -> dict:
+    """Bind one chunk for either predicate shape.
+
+    The two shapes are not interchangeable and `Query.bind` refuses a missing or
+    unknown name on purpose, so the caller cannot paper over the difference:
+
+      keyset  after_event_seq + after_transaction_id, export_through_event_seq,
+              page_size -- a disjunction across two attributes, cursor-advanced
+      range   after_event_seq, through_event_seq -- a conjunction on one
+              attribute, the whole range in one call, no cursor
+
+    `after_event_seq` means the same thing in both: EXCLUSIVE in the range form,
+    and inclusive-in-practice in the keyset form only because
+    `after_transaction_id` starts at "". The range GSQL therefore takes
+    `chunk_low - 1` so the two return the identical row set -- get this wrong and
+    every chunk silently drops its first row, which `_verify_dense` would catch
+    at delivery, but as a confusing gap rather than an off-by-one.
+    """
+    if "through_event_seq" in q.params:
+        return q.bind(after_event_seq=chunk_low - 1, through_event_seq=chunk_high)
+    return q.bind(
+        **cursor.values,
+        export_through_event_seq=chunk_high,
+        page_size=size,
+    )
+
 
 def _verify_dense(
     page: EventPage,
@@ -331,9 +366,23 @@ class ParallelRemoteStreamSource(StreamSource):
         if self.readers < 1:
             raise StreamError(f"readers must be >= 1, got {self.readers}")
 
+        lab_q = queries.get("tfgnn_export_labels_page")
+        # RANGE-BOUNDED VARIANTS IF THEY ARE INSTALLED, keyset pair otherwise.
+        #
+        # Probed, not flagged. The keyset predicate is a disjunction across two
+        # attributes and no attribute index applies to it; the range pair is a
+        # two-term conjunction on `event_seq` alone, so it is what makes
+        # `schema_v2_event_seq_index.gsql` worth having. Both return the same
+        # rows -- this changes which predicate the server evaluates, nothing the
+        # reader delivers.
+        #
+        # Absent means fall back silently and keep working, so pulling this
+        # code without running `make install-queries` is a no-op. There is no
+        # labels range variant, so that third query stays keyset either way; it
+        # is already bounded by `export_through_event_seq = chunk_high`.
+        self._ranged = False
         tx_q = queries.get("tfgnn_export_transactions_page")
         rel_q = queries.get("tfgnn_export_event_relations_page")
-        lab_q = queries.get("tfgnn_export_labels_page")
 
         effective_stop = _effective_stop(inner.cutoff_seq, inner.stop_after_seq)
         size = min(
@@ -359,7 +408,36 @@ class ParallelRemoteStreamSource(StreamSource):
         # (~3-4 s, the fixed scan) buys exact alignment; `fast_bootstrap`
         # already uses the same probe shape for its split cuts.
         probe = self._new_client()
-        origin = self._first_seq(probe, tx_q, effective_stop)
+
+        try:
+            installed = probe.installed_queries()
+            if {"tfgnn_export_transactions_range",
+                "tfgnn_export_memory_relations_range"} <= installed:
+                # The range GSQL REFUSES a width above RANGE_MAX_WIDTH by
+                # returning nothing -- deliberately, so an impossible window is
+                # not clamped into something plausible. That refusal reaches
+                # this reader as `rows_returned == 0`, which `_fetch` reads as
+                # "chunk exhausted", so the chunk would be delivered short and
+                # `_verify_dense` would raise a confusing GAP rather than name
+                # the real cause. Refuse here instead, where the cause is known.
+                if size > RANGE_MAX_WIDTH:
+                    print(
+                        f"  parallel fill: --page-size {size:,} exceeds the "
+                        f"{RANGE_MAX_WIDTH:,}-sequence cap the range queries "
+                        "enforce, so the keyset pair is used instead. Lower "
+                        "--page-size to pick up the indexed predicate.",
+                        flush=True,
+                    )
+                else:
+                    tx_q = queries.get("tfgnn_export_transactions_range")
+                    rel_q = queries.get("tfgnn_export_memory_relations_range")
+                    self._ranged = True
+        except Exception as exc:  # noqa: BLE001 -- a probe failure must not be fatal
+            print(f"  parallel fill: could not probe installed queries ({exc}); "
+                  "using the keyset pair", flush=True)
+
+        origin = self._first_seq(probe, queries.get("tfgnn_export_transactions_page"),
+                                 effective_stop)
         if origin is None:
             print(
                 f"  parallel fill: window ({inner.start_after_seq:,}, "
@@ -389,7 +467,8 @@ class ParallelRemoteStreamSource(StreamSource):
             f"  parallel fill: {workers} reader(s) over {total:,} ranges of "
             f"{size:,} sequences from event_seq {origin:,}, reorder ceiling "
             f"{capacity} page(s) (~{capacity * 3.3:.0f} MB); delivery is "
-            "ordered and verified",
+            "ordered and verified; predicate "
+            + ("RANGE (indexable)" if self._ranged else "keyset (no index)"),
             flush=True,
         )
 
@@ -562,11 +641,7 @@ class ParallelRemoteStreamSource(StreamSource):
         while seen < wanted:
             tx = client.run(
                 tx_q.name,
-                tx_q.bind(
-                    **tx_cur.values,
-                    export_through_event_seq=chunk_high,
-                    page_size=size,
-                ),
+                _bind_chunk(tx_q, tx_cur, chunk_low, chunk_high, size),
             )
             if int(_control(tx, "rows_returned")) == 0:
                 break
@@ -577,11 +652,7 @@ class ParallelRemoteStreamSource(StreamSource):
 
             rel = client.run(
                 rel_q.name,
-                rel_q.bind(
-                    **rel_cur.values,
-                    export_through_event_seq=chunk_high,
-                    page_size=size,
-                ),
+                _bind_chunk(rel_q, rel_cur, chunk_low, chunk_high, size),
             )
             rel_rows = sort_page(
                 _rows(rel, "event_relation_rows"),

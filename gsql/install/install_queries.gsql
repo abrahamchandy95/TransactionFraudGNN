@@ -8,6 +8,7 @@ Run only after creating the query bodies in this order:
   export/exports_transactions.gsql
   export/exports_nodes.gsql
   export/exports_relations.gsql
+  export/exports_range.gsql
   serve/temporal_context.gsql
 */
 
@@ -39,6 +40,9 @@ INSTALL QUERY -force
   tfgnn_export_phones_page,
   tfgnn_export_addresses_page,
   tfgnn_export_identity_documents_page,
+
+  tfgnn_export_transactions_range,
+  tfgnn_export_memory_relations_range,
 
   tfgnn_export_event_relations_page,
   tfgnn_export_party_relations_page,
