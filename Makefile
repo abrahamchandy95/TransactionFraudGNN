@@ -54,6 +54,16 @@
 
 PYTHON   ?= .venv/bin/python
 SNAPSHOT ?= data/snapshot
+# 'remote' streams from TigerGraph and holds the window in RAM -- which means
+# paging TWICE (bootstrap to fit the encoder, then the replay fill) and losing
+# everything if the connection drops.
+#
+# 'cached' reads a snapshot `make export` already wrote to disk. Export pages
+# ONCE, resumes after an interruption, and survives a crash, so for any window
+# large enough to need causal supervision it is both faster and safer:
+#     make export START_AFTER_SEQ=...      # once, resumable, ~8h for 12M rows
+#     make SOURCE=cached                   # training only, no network at all
+SOURCE   ?= remote
 ARM      ?= fused
 # Five, not two. Two seeds give one degree of freedom, so the +/- printed
 # beside the mean is not a variance estimate and cannot support a claim.
@@ -108,7 +118,8 @@ MAX_REPLAY_ROWS    ?= 20000000
 # Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
 RUN := PYTHONPATH=src $(PYTHON) -m
 
-TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
+TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
+              --arm $(ARM) --seeds $(SEEDS) \
               --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
               --lr-decay-epochs $(LR_DECAY_EPOCHS) \
               --page-size $(PAGE_SIZE) --cutoff-seq $(CUTOFF_SEQ) \
