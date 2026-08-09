@@ -1164,20 +1164,48 @@ def run(args: argparse.Namespace) -> dict:
         passes = seed_count * (args.max_epochs + 1)
         # The bootstrap walks 2 queries per page; a training pass walks 3.
         pass_seconds = bootstrap_seconds * 1.5
-        print(
-            f"\nremote budget (no cache -- every pass re-reads the window):\n"
-            f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
-            f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages\n"
-            f"  per training pass ~{pass_seconds / 60:.1f} min, "
-            f"{pages_per_pass * 3:,} REST calls\n"
-            f"  {passes} passes ({seed_count} seed(s) x {args.max_epochs} epochs "
-            f"+ 1 eval each) -> ~{passes * pass_seconds / 3600:.1f} hours worst case\n"
-            f"  early stopping (--patience {args.patience}) usually cuts this."
-        )
-        if args.max_replay_rows >= bootstrap.rows:
+        # LEAD WITH THE ESTIMATE THAT APPLIES.
+        #
+        # This block used to print the no-cache worst case as its headline and
+        # mention the replay cache as a trailing afterthought. On a 17.4M-row
+        # window that headline reads "~4768 hours", which is both true of a
+        # configuration nobody is running and terrifying enough to make someone
+        # kill a healthy job. The applicable number goes first; the worst case
+        # is kept, because it is what you would pay with --max-replay-rows 0,
+        # but it is labelled as the branch not taken.
+        replay_covers = args.max_replay_rows >= bootstrap.rows
+        worst_case_hours = passes * pass_seconds / 3600
+        if replay_covers:
             print(
-                "  ...but --max-replay-rows covers this window, so only the "
-                "FIRST pass hits the API; the rest replay from RAM."
+                f"\nremote budget:\n"
+                f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
+                f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages "
+                f"-- ALREADY PAID, once\n"
+                f"  --max-replay-rows ({args.max_replay_rows:,}) covers this "
+                f"window, so the {bootstrap.rows:,} rows are now held in RAM.\n"
+                f"  EVERY REMAINING PASS MAKES ZERO REST CALLS. Epoch time from "
+                f"here is GPU-bound,\n"
+                f"  typically seconds to a few minutes -- not the paging rate "
+                f"above.\n"
+                f"  (Had you passed --max-replay-rows 0, the same run would "
+                f"re-page every pass: ~{worst_case_hours:.0f} hours. That is "
+                f"the branch NOT taken.)"
+            )
+        else:
+            print(
+                f"\nremote budget -- NO CACHE, so every pass re-reads the "
+                f"window over REST:\n"
+                f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
+                f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages\n"
+                f"  per training pass ~{pass_seconds / 60:.1f} min, "
+                f"{pages_per_pass * 3:,} REST calls\n"
+                f"  {passes} passes ({seed_count} seed(s) x {args.max_epochs} "
+                f"epochs + 1 eval each) -> ~{worst_case_hours:.0f} hours worst "
+                f"case\n"
+                f"  early stopping (--patience {args.patience}) usually cuts "
+                f"this, but the fix is\n"
+                f"  --max-replay-rows >= {bootstrap.rows:,}, which pays the "
+                f"paging cost exactly once."
             )
 
         remote_source = None
