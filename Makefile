@@ -68,6 +68,12 @@ ARM      ?= fused
 # Five, not two. Two seeds give one degree of freedom, so the +/- printed
 # beside the mean is not a variance estimate and cannot support a claim.
 SEEDS    ?= 0,1,2,3,4
+# 1 = the untouched sequential seed loop. N>1 forks N workers that share the
+# warmed replay copy-on-write; results are byte-identical to sequential (each
+# seed reseeds its RNGs from a constant), so the ~15h seed block becomes the
+# slowest single seed. REHEARSE once on a short window before a long run:
+# same window, sequential then PARALLEL_SEEDS=2, diff the metrics JSONs.
+PARALLEL_SEEDS ?= 1
 DEVICE   ?= auto
 # A CEILING, not the stopping rule -- PATIENCE is. These must agree with the
 # argparse defaults in stream_run.py, because TRAIN_FLAGS passes them
@@ -194,7 +200,7 @@ VERIFY_FLAGS = --cutoff-seq $(CUTOFF_SEQ) \
 RUN := PYTHONPATH=src $(PYTHON) -m
 
 TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
-              --arm $(ARM) --seeds $(SEEDS) \
+              --arm $(ARM) --seeds $(SEEDS) --parallel-seeds $(PARALLEL_SEEDS) \
               --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
               --lr-decay-epochs $(LR_DECAY_EPOCHS) \
               --page-size $(PAGE_SIZE) --readers $(READERS) \
@@ -212,7 +218,7 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control verify-bootstrap verify-bootstrap-full verify-readers check results report client digest serve-latency ping env install-queries probe export help
+.PHONY: all train smoke control verify-bootstrap verify-bootstrap-full verify-readers verify-batcher check results report client digest serve-latency ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -301,6 +307,13 @@ verify-bootstrap:
 # prints a metric. This is what catches it. ~10 seconds.
 verify-readers:
 	$(RUN) tfgnn.stream.verify_parallel_reader
+
+# THE GATE ON THE VECTORIZED BATCHER. The dict/set numbering that
+# StreamBatcher.build replaced lives on verbatim inside this verifier, and
+# every produced Batch is compared tensor by tensor -- duplicated-seed stress
+# included, at hops=1 and 2. Offline; touches no server and no artifacts.
+verify-batcher:
+	$(RUN) tfgnn.stream.verify_batcher
 
 # The real 397-day window. The reference side is a ~10-hour walk, so it is
 # cached: the first run pays it, later runs reuse it via REFERENCE_CACHE and

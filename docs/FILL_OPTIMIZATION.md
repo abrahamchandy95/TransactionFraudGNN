@@ -397,3 +397,92 @@ agreement before a long run depends on it. Nothing here touches the model, the
 supervision, or the delivered stream order — `_verify_dense` and `StreamGuard`
 remain the arbiters, and any variant that cannot pass them is wrong by
 definition, however fast.
+
+---
+
+## 7. The second audit: beyond the fill
+
+A five-lens audit (client hot path, training loop, replay RAM, ops tooling,
+GSQL surface) with adversarial verification of every finding — 8/8 confirmed,
+several by the verifiers re-running their own micro-benchmarks. Everything
+implemented below is gated on the same rule as the fill work: no change to
+delivered stream bytes, no change to training numerics, nothing runs against
+the server.
+
+### Implemented
+
+1. **The client parsed every page TWICE.** Stock pyTigerGraph 2.0.x sniffs
+   every 2xx response body for an auth-failure JSON with a full
+   `json.loads(res.content)` — ~76–97 ms per 22 MB page, measured — then
+   parses the same bytes again for real. `Client` now declares its token
+   user-supplied, which skips the sniff branch (`client.py,
+   _disable_auth_sniff_reparse`; the 401-auto-refresh trade is documented
+   there). Verified stock-vs-PyPI, so the fix is in our repo, portable.
+2. **orjson was dormant.** Stock 2.0.4 prefers orjson when importable and
+   nobody had installed it; every parse ran stdlib-under-the-GIL (measured:
+   4 reader threads parse at 3.98× one thread's wall — zero overlap). Now in
+   `requirements.txt`. Caveat recorded there: orjson refuses bare
+   NaN/Infinity literals — fails loudly, rehearse one short window.
+3. **`StreamBatcher.build` spent ~15 ms of every ~27 ms batch on per-edge
+   Python** (dict-genexpr global→local mapping, set/sorted numbering),
+   5,220 batches per epoch per seed. Replaced with a stamp array +
+   `np.setdiff1d` — **bit-identical**: NumPy fancy assignment and dict
+   insertion share last-occurrence-wins semantics for duplicated seeds.
+   `make verify-batcher` keeps the old dict path alive as the reference and
+   compares every tensor of every batch (225 batches / 5,850 fields, hops 1
+   and 2, duplicated-seed stress). ~1 h per 15 h training block on CPU, and
+   it shrinks the host-side floor a future GPU will wait on.
+4. **The null landscape was recomputed identically five times per config.**
+   The eval pass runs on the fixed grid, so the baselines, their bootstrap
+   reports, the informativeness gate, the best-null choice and the tree's
+   report are seed-invariant; they are now computed once per config and
+   reused, guarded by a fingerprint assertion that refuses if seeds ever
+   disagree. Safe because `metrics` resamplers use locally-seeded RNGs, never
+   the global stream. ~20 min per 5-seed block, certain.
+5. **`fit_hgb` held the run's two largest allocations**: a redundant 2.30 GB
+   full-stream concat (a second copy of pages already resident in the replay)
+   and sklearn's 4.59 GB float64 conversion for the staged prediction walk.
+   The matrix is never materialized now — fit/validation subsets assemble
+   page-wise (byte-identical: the pages ARE the matrix's row blocks) and the
+   prediction walk runs in ~500k-row page chunks (bit-identical scores,
+   verified `np.array_equal` on synthetic data; tree traversal is
+   row-independent). Peak RSS for the tabular stage: ~11 GB → ~6.5 GB, and
+   the stage stops being the process peak. At the 100M-row scale story this
+   term alone would have been ~26 GB — the first thing to OOM a 64 GB box.
+6. **The 5-seed block is embarrassingly parallel** — each seed reseeds both
+   RNGs from its constant and shares only the read-only replay — so
+   `--parallel-seeds N` (default 1 = the untouched sequential loop) forks N
+   workers that inherit the ~3 GB of encoded pages copy-on-write. ~15 h →
+   ~4–7 h on a multicore box. Guards refuse the fork and fall back to
+   sequential, with the reason printed, when the replay does not hold the
+   whole window (forked seeds would otherwise re-page over REST, N at once),
+   on non-POSIX platforms, or when a CUDA context predates the fork. Child
+   logs land beside the checkpoints; results return via pickle files (a pipe
+   deadlocks at 64 KB). **Rehearse before relying on it**: same short window,
+   `--seeds 0,1` sequential then `PARALLEL_SEEDS=2`, diff the metrics JSONs
+   — identical apart from timing fields.
+
+### Deferred, deliberately
+
+**Per-batch host↔device syncs** (~21 per batch: scalar `.item()`-style reads,
+six `.cpu().numpy()` round-trips in `batcher.commit` of arrays that were host
+numpy moments earlier). Confirmed real — but worth ~0 on CPU, where tensors
+share memory with their source arrays. It becomes the per-batch floor on the
+CUDA box, so it belongs to the CUDA migration, executed with the same
+assert-equal rehearsal the batcher got. `Trainer.step`'s device-tensor
+grad_norm is the in-repo precedent.
+
+### Negative results, worth as much as the wins
+
+* **Per-page assembly is 55 ms of a 27,600 ms page (0.2%).** Do not optimize
+  `_assemble`, `sort_page`, or the pyarrow conversion; the measurement says
+  no.
+* **Compression is already negotiated client-side** — `Accept-Encoding: gzip,
+  deflate, zstd` goes out on every query. The only open question is whether
+  the server honors it: one `curl -v` after the run (§4.2), zero code.
+* **The epoch is ~91% model compute on CPU.** The 3–8× lever is CUDA + AMP +
+  `torch.compile` — numerics-changing, so it is the first post-final-run
+  re-baseline, never a mid-campaign patch.
+* **`bootstrap_stats` has no unapplied reviewer corrections**; its
+  self-flagged vocab-overflow limitation has no sound in-query fix, and a
+  size gate would be worse than the documented behavior.

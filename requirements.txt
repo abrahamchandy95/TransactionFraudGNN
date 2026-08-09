@@ -10,6 +10,15 @@
 
 # -- TigerGraph boundary -------------------------------------------------
 pyTigerGraph>=2.0
+# Activates the fast-parse path that stock pyTigerGraph 2.0.4 already ships
+# (common/base.py prefers orjson when importable, falls back to stdlib json).
+# Verified stock against the PyPI wheel, so this works on every machine, not
+# just a patched venv. Roughly halves the per-page parse cost that the fill's
+# reader threads serialize over. One behavioral edge, deliberate: orjson is
+# strictly RFC-compliant and REFUSES bare NaN/Infinity literals that stdlib
+# accepts -- if RESTPP ever emits one, the page fails loudly instead of
+# parsing silently. Rehearse one short window after installing.
+orjson>=3
 pydantic>=2
 pydantic-settings>=2
 PyYAML>=6

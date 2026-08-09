@@ -32,8 +32,12 @@ each epoch and each seed must stream the selected window again from TigerGraph.
 import argparse
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+import pickle
+import sys
 import time
+import traceback
 
 import numpy as np
 import pyarrow.dataset as ds
@@ -415,8 +419,22 @@ def _train_one_seed(
     tag: str = "",
     dropped_columns: tuple[str, ...] = (),
     tabular: TabularFit | None = None,
+    shared: dict | None = None,
 ) -> dict:
-    """Run the complete protocol for one random seed."""
+    """Run the complete protocol for one random seed.
+
+    `shared` is one dict per CONFIG, threaded through every seed of that
+    config. The evaluation pass runs on the fixed batch grid, so everything
+    derived from `context` alone -- the null baseline scores, their bootstrap
+    reports, the informativeness classification, the best-null choice, and the
+    tree's own report -- is bit-identical across seeds; only `model_scores`
+    differs. Those products are computed on the first seed and reused, which
+    removes ~5 minutes of pure recomputation per additional seed. Safe because
+    `metrics.aucpr_interval` and `metrics.paired_delta` draw from LOCALLY
+    seeded generators, never the np.random global stream that
+    `np.random.seed(seed)` controls -- and the fingerprint assertion below
+    turns "identical across seeds" from an argument into a checked invariant.
+    """
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -853,6 +871,33 @@ def _train_one_seed(
             f"; Card {_coverage['card_window']:.4f} window"
         )
 
+        # ---- seed-invariant products, computed once per config ------------
+        #
+        # Everything in `shared` below is a function of `context` and the
+        # tabular fit alone -- never of `model_scores` -- and the eval pass
+        # runs on the fixed grid, so it is bit-identical across seeds. The
+        # fingerprint is the proof obligation: if it ever differs between
+        # seeds, reusing seed 0's nulls would be silently wrong, so the run
+        # refuses instead.
+        if shared is None:
+            shared = {}
+        fingerprint = (
+            int(y.size),
+            int(y.sum()),
+            int(test_mask.sum()),
+            int(baseline_stream.ts_ms[0]),
+            int(baseline_stream.ts_ms[-1]),
+        )
+        if shared.setdefault("fingerprint", fingerprint) != fingerprint:
+            raise RuntimeError(
+                "the evaluation context differs between seeds of one config "
+                f"(cached {shared['fingerprint']}, this seed {fingerprint}). "
+                "The eval pass runs on the fixed batch grid, so this should be "
+                "impossible -- and the seed-invariant cache would silently "
+                "report the first seed's null landscape for every seed if it "
+                "proceeded."
+            )
+
         # ---- the reference model, reported BEFORE the nulls ---------------
         #
         # This is the comparison that bounds the claim. The nulls answer "is
@@ -861,8 +906,10 @@ def _train_one_seed(
         # is the question the architecture exists to make a case for.
         if tabular is not None:
             hgb_test = tabular.scores[test_mask]
+            if "hgb_report" not in shared:
+                shared["hgb_report"] = metrics.report(y, hgb_test, resamples=400)
             payload["reference_models"]["hgb_raw"] = {
-                **metrics.report(y, hgb_test, resamples=400),
+                **shared["hgb_report"],
                 "best_iter": tabular.best_iter,
                 "selection_grid": list(tabular.grid),
                 "validation_aucpr": tabular.validation_aucpr,
@@ -883,44 +930,78 @@ def _train_one_seed(
                 f"-> {verdict} the tree on the same columns"
             )
 
-        best_null_aucpr = -1.0
-        best_null_name = ""
-        best_null_scores: np.ndarray | None = None
+        if "nulls" not in shared:
+            reports: dict[str, dict] = {}
+            degenerate: list[str] = []
+            uninformative: dict[str, str] = {}
+            best_aucpr = -1.0
+            best_name = ""
+            best_scores: np.ndarray | None = None
 
-        for name, complete_null_scores in baselines.all_baselines(
-            baseline_stream
-        ).items():
-            null_scores = complete_null_scores[test_mask]
+            for name, complete_null_scores in baselines.all_baselines(
+                baseline_stream
+            ).items():
+                null_scores = complete_null_scores[test_mask]
 
-            null_report = metrics.report(
-                y,
-                null_scores,
-                resamples=200,
-            )
-
-            payload["baselines"][name] = null_report
-
-            if baselines.is_degenerate(null_scores):
-                payload["degenerate_baselines"].append(name)
-                payload["uninformative_baselines"][name] = "constant"
-                continue
-
-            if baselines.is_uninformative(
-                null_report["aucpr"], null_report["prevalence"]
-            ):
-                payload["uninformative_baselines"][name] = (
-                    f"aucpr {null_report['aucpr']:.7f} <= prevalence "
-                    f"{null_report['prevalence']:.7f}"
+                null_report = metrics.report(
+                    y,
+                    null_scores,
+                    resamples=200,
                 )
-                continue
 
-            # Rank survivors by AUC-PR -- the metric the delta is reported in.
-            # Deliberately choosing a weaker competitor would inflate the
-            # margin, which is the error this whole block exists to prevent.
-            if null_report["aucpr"] > best_null_aucpr:
-                best_null_aucpr = null_report["aucpr"]
-                best_null_name = name
-                best_null_scores = null_scores
+                reports[name] = null_report
+
+                if baselines.is_degenerate(null_scores):
+                    degenerate.append(name)
+                    uninformative[name] = "constant"
+                    continue
+
+                if baselines.is_uninformative(
+                    null_report["aucpr"], null_report["prevalence"]
+                ):
+                    uninformative[name] = (
+                        f"aucpr {null_report['aucpr']:.7f} <= prevalence "
+                        f"{null_report['prevalence']:.7f}"
+                    )
+                    continue
+
+                # Rank survivors by AUC-PR -- the metric the delta is reported
+                # in. Deliberately choosing a weaker competitor would inflate
+                # the margin, which is the error this block exists to prevent.
+                if null_report["aucpr"] > best_aucpr:
+                    best_aucpr = null_report["aucpr"]
+                    best_name = name
+                    best_scores = null_scores
+
+            shared["nulls"] = {
+                "reports": reports,
+                "degenerate": degenerate,
+                "uninformative": uninformative,
+                "best_aucpr": best_aucpr,
+                "best_name": best_name,
+                "best_scores": best_scores,
+                # How far the SURVIVOR itself clears the constant scorer --
+                # seed-invariant, so it lives here rather than being resampled
+                # per seed.
+                "null_vs_constant": (
+                    metrics.paired_delta(
+                        y,
+                        np.zeros_like(best_scores),
+                        best_scores,
+                        resamples=200,
+                    )
+                    if best_scores is not None
+                    else None
+                ),
+            }
+
+        nulls = shared["nulls"]
+        payload["baselines"] = dict(nulls["reports"])
+        payload["degenerate_baselines"] = list(nulls["degenerate"])
+        payload["uninformative_baselines"] = dict(nulls["uninformative"])
+        best_null_aucpr = nulls["best_aucpr"]
+        best_null_name = nulls["best_name"]
+        best_null_scores = nulls["best_scores"]
 
         if best_null_scores is None:
             # REFUSE, rather than print a margin against prevalence. Every
@@ -929,31 +1010,36 @@ def _train_one_seed(
             # comparison. The diagnosis is computed from this window's own
             # rows, never hardcoded, because the whole failure being corrected
             # was prose asserting a number the data no longer supported.
-            confirmed = y_window & (np.concatenate(context["avail"]) > 0)
-            delay_days = None
-            if confirmed.any():
-                delay = (
-                    np.concatenate(context["avail"])[confirmed]
-                    - np.concatenate(context["ts"])[confirmed]
-                )
-                delay_days = float(np.median(delay)) / 86_400_000.0
-            test_ts = np.concatenate(context["ts"])[test_mask]
-            span_days = float(test_ts.max() - test_ts.min()) / 86_400_000.0
+            # Seed-invariant like the nulls themselves, so it is cached too.
+            if "no_informative_null" not in shared:
+                confirmed = y_window & (np.concatenate(context["avail"]) > 0)
+                delay_days = None
+                if confirmed.any():
+                    delay = (
+                        np.concatenate(context["avail"])[confirmed]
+                        - np.concatenate(context["ts"])[confirmed]
+                    )
+                    delay_days = float(np.median(delay)) / 86_400_000.0
+                test_ts = np.concatenate(context["ts"])[test_mask]
+                span_days = float(test_ts.max() - test_ts.min()) / 86_400_000.0
 
-            payload["null_comparison"] = {
-                "status": "NO_INFORMATIVE_NULL",
-                "prevalence": payload["test"]["prevalence"],
-                "test_window_days": span_days,
-                "median_confirmation_delay_days": delay_days,
-                "candidates": {
-                    name: {
-                        "aucpr": rep["aucpr"],
-                        "roc_auc": rep["roc_auc"],
-                        "lift_over_prevalence": rep["aucpr"] - rep["prevalence"],
-                    }
-                    for name, rep in payload["baselines"].items()
-                },
-            }
+                shared["no_informative_null"] = {
+                    "status": "NO_INFORMATIVE_NULL",
+                    "prevalence": payload["test"]["prevalence"],
+                    "test_window_days": span_days,
+                    "median_confirmation_delay_days": delay_days,
+                    "candidates": {
+                        name: {
+                            "aucpr": rep["aucpr"],
+                            "roc_auc": rep["roc_auc"],
+                            "lift_over_prevalence": rep["aucpr"] - rep["prevalence"],
+                        }
+                        for name, rep in payload["baselines"].items()
+                    },
+                }
+            payload["null_comparison"] = shared["no_informative_null"]
+            span_days = payload["null_comparison"]["test_window_days"]
+            delay_days = payload["null_comparison"]["median_confirmation_delay_days"]
             print(
                 "  NO INFORMATIVE NULL SURVIVED on this window: every null "
                 f"scored at or below the test prevalence "
@@ -987,13 +1073,9 @@ def _train_one_seed(
                 # How far the SURVIVOR itself clears the constant scorer. A null
                 # at 1.01x prevalence passes the point-estimate gate and is
                 # still nearly circular; this makes that visible without letting
-                # a noisy gate delete a strong competitor.
-                "null_vs_constant": metrics.paired_delta(
-                    y,
-                    np.zeros_like(best_null_scores),
-                    best_null_scores,
-                    resamples=200,
-                ),
+                # a noisy gate delete a strong competitor. Seed-invariant, so it
+                # comes from the per-config cache.
+                "null_vs_constant": nulls["null_vs_constant"],
             }
 
             result_word = "BEATS" if delta["lower"] > 0 else "does NOT beat"
@@ -1065,6 +1147,10 @@ def run(args: argparse.Namespace) -> dict:
     )
 
     snapshot: Path | None = None
+
+    # Bound in the remote branch below; hoisted so the fork guard in
+    # `_train_seeds` can inspect it under BOTH sources without a NameError.
+    remote_source = None
 
     if args.source == "cached":
         snapshot = resolve(args.snapshot)
@@ -1290,8 +1376,6 @@ def run(args: argparse.Namespace) -> dict:
                 f"paging cost exactly once."
             )
 
-        remote_source = None
-
         def make_source() -> StreamSource:
             # cache_dir is deliberately absent. No Parquet cache or snapshot is
             # created by remote training.
@@ -1398,6 +1482,194 @@ def run(args: argparse.Namespace) -> dict:
     if not seeds:
         raise SystemExit("--seeds must contain at least one integer")
 
+    if len(set(seeds)) != len(seeds):
+        # Almost certainly a typo -- and every per-seed artifact (checkpoint,
+        # log, result file) is keyed by seed, so a duplicate would overwrite
+        # its twin's files: silently in the sequential loop, racily under
+        # --parallel-seeds. Refuse rather than let either happen.
+        raise SystemExit(f"--seeds contains duplicates: {args.seeds!r}")
+
+    def _fork_guard_reason(workers: int) -> str | None:
+        """Why forked seeds would be unsafe RIGHT NOW, or None if they are safe.
+
+        Every branch here is a condition under which `--parallel-seeds` must
+        quietly become the sequential path rather than a hazard:
+
+        * no fork on this platform -- nothing to discuss;
+        * a replay that does not hold the whole window means every forked seed
+          would RE-PAGE the stream over REST -- N concurrent full fills against
+          a live 64 GB instance that has OOMed under one heavy query;
+        * an already-initialized CUDA context does not survive fork; children
+          must create their own AFTER forking (`.to(device)` runs inside
+          `_train_one_seed`, i.e. inside the child).
+        """
+        if workers <= 1:
+            return "one worker requested"
+        if os.name != "posix":
+            return "os.fork is unavailable on this platform"
+        if args.source == "remote" and (
+            remote_source is None or not remote_source._complete
+        ):
+            return (
+                "the replay does not hold the whole window (either no pass has "
+                "run yet, or --max-replay-rows was exceeded), so each forked "
+                "seed would re-page the stream over REST concurrently"
+            )
+        if args.device.startswith("cuda") and torch.cuda.is_initialized():
+            return (
+                "a CUDA context already exists in the parent process and does "
+                "not survive fork"
+            )
+        return None
+
+    def _train_seeds(source_factory, tag, drop, tabular) -> list[dict]:
+        """All seeds of one config: sequential, or forked workers sharing the replay.
+
+        THE SEED BLOCK IS EMBARRASSINGLY PARALLEL, AND THE FORK IS EXACT.
+        `_train_one_seed` resets both global RNGs from the constant seed at its
+        top, builds its own model/batcher/trainer, and writes a per-seed
+        checkpoint -- no state crosses seeds. The only shared object is the
+        warmed `ReplayStreamSource`, which is read-only after its first full
+        pass, and `os.fork` shares its ~3 GB of encoded pages copy-on-write.
+        Each seed's op stream is therefore the byte-identical stream the
+        sequential loop would have produced; the wall clock just stops being a
+        SUM over seeds and becomes the slowest seed.
+
+        Default OFF (`--parallel-seeds 1` is the untouched sequential loop).
+        Before relying on it for a real run, rehearse once: same short window,
+        `--seeds 0,1` sequential then `--parallel-seeds 2`, and diff the two
+        metrics JSONs -- they must be identical apart from timing fields
+        (`seconds`, per-epoch wall clock).
+
+        Child stdout/stderr go to `{tag}.s{seed}.log` beside the checkpoint --
+        five interleaved epoch tickers are unreadable -- and the result payload
+        returns through a pickle file, not a pipe, so a large payload cannot
+        deadlock against a 64 KB pipe buffer.
+        """
+        shared_eval: dict = {}
+        workers = min(args.parallel_seeds, len(seeds))
+        reason = _fork_guard_reason(workers)
+        if reason is not None:
+            if args.parallel_seeds > 1:
+                print(
+                    f"  --parallel-seeds {args.parallel_seeds}: sequential "
+                    f"fallback -- {reason}"
+                )
+            return [
+                _train_one_seed(
+                    seed=seed,
+                    args=args,
+                    snapshot=snapshot,
+                    out=out,
+                    index=index,
+                    plan=plan,
+                    encoder=encoder,
+                    make_source=source_factory,
+                    tag=tag,
+                    dropped_columns=drop,
+                    tabular=tabular,
+                    shared=shared_eval,
+                )
+                for seed in seeds
+            ]
+
+        print(
+            f"  parallel seeds: forking up to {workers} worker(s) over seeds "
+            f"{seeds}; per-seed logs land beside the checkpoints"
+        )
+
+        def _spawn(seed: int) -> tuple[int, int, Path, Path]:
+            log_path = out / f"{tag or args.arm}.s{seed}.log"
+            result_path = out / f"{tag or args.arm}.s{seed}.result.pkl"
+            # Flush BEFORE forking: a fork duplicates buffered stdout, and the
+            # duplicate would be replayed into the child's log.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            pid = os.fork()
+            if pid == 0:
+                # CHILD. Exits through os._exit in every path; it must never
+                # return into the parent's control flow.
+                status = 1
+                try:
+                    log_fd = os.open(
+                        str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644
+                    )
+                    os.dup2(log_fd, 1)
+                    os.dup2(log_fd, 2)
+                    os.close(log_fd)
+                    payload = _train_one_seed(
+                        seed=seed,
+                        args=args,
+                        snapshot=snapshot,
+                        out=out,
+                        index=index,
+                        plan=plan,
+                        encoder=encoder,
+                        make_source=source_factory,
+                        tag=tag,
+                        dropped_columns=drop,
+                        tabular=tabular,
+                        # Each child computes its own null landscape; they run
+                        # concurrently, so nothing is lost by not sharing it.
+                        shared={},
+                    )
+                    result_path.write_bytes(
+                        pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+                    )
+                    status = 0
+                except BaseException:  # noqa: BLE001 -- child must report, then die
+                    traceback.print_exc()
+                finally:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(status)
+            return seed, pid, log_path, result_path
+
+        queue = list(seeds)
+        active: list[tuple[int, int, Path, Path]] = []
+        results: dict[int, dict] = {}
+        try:
+            while queue or active:
+                while queue and len(active) < workers:
+                    active.append(_spawn(queue.pop(0)))
+                seed, pid, log_path, result_path = active.pop(0)
+                _, raw_status = os.waitpid(pid, 0)
+                code = os.waitstatus_to_exitcode(raw_status)
+                if code != 0 or not result_path.is_file():
+                    tail = ""
+                    if log_path.is_file():
+                        tail = "\n".join(
+                            log_path.read_text(errors="replace").splitlines()[-25:]
+                        )
+                    raise RuntimeError(
+                        f"seed {seed} worker exited {code} without a result. "
+                        f"Full log: {log_path}\n--- last lines ---\n{tail}"
+                    )
+                results[seed] = pickle.loads(result_path.read_bytes())
+                result_path.unlink()
+                test_aucpr = results[seed].get("test", {}).get("aucpr")
+                print(
+                    f"  [seed {seed}] worker done"
+                    + (f": test AUC-PR {test_aucpr:.4f}" if test_aucpr else "")
+                    + f"  (log: {log_path.name})",
+                    flush=True,
+                )
+        finally:
+            # A raise above must not leave orphaned trainers running against
+            # the shared replay; terminate whatever is still alive.
+            import signal
+
+            for _, pid, _, _ in active:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    os.waitpid(pid, 0)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+
+        # Parent-side aggregation order is the SEQUENTIAL order, so everything
+        # downstream (metrics JSON layout, seed summaries) is unchanged.
+        return [results[seed] for seed in seeds]
+
     def _run_config(
         source_factory, tag: str, drop: tuple[str, ...] = ()
     ) -> dict:
@@ -1424,22 +1696,7 @@ def run(args: argparse.Namespace) -> dict:
                 f"{tabular.validation_aucpr:.4f}  [{time.monotonic() - started:.0f}s]"
             )
 
-        runs = [
-            _train_one_seed(
-                seed=seed,
-                args=args,
-                snapshot=snapshot,
-                out=out,
-                index=index,
-                plan=plan,
-                encoder=encoder,
-                make_source=source_factory,
-                tag=tag,
-                dropped_columns=drop,
-                tabular=tabular,
-            )
-            for seed in seeds
-        ]
+        runs = _train_seeds(source_factory, tag, drop, tabular)
         config_result = {
             "arm": args.arm,
             "seeds": seeds,
@@ -1641,6 +1898,24 @@ def main(
         "--seeds",
         default="0",
         help="comma-separated integers, for example 0,1,2",
+    )
+
+    parser.add_argument(
+        "--parallel-seeds",
+        type=int,
+        default=1,
+        help=(
+            "run up to this many seeds as forked worker processes sharing the "
+            "warmed replay copy-on-write. 1 (the default) is the untouched "
+            "sequential loop. The seed block is embarrassingly parallel -- "
+            "each seed reseeds both RNGs from its constant and shares only "
+            "the read-only replay -- so forked results are byte-identical to "
+            "sequential ones; REHEARSE that once on a short window "
+            "(sequential vs forked, diff the metrics JSONs) before a long "
+            "run leans on it. Falls back to sequential, with the reason "
+            "printed, when the replay does not hold the whole window, on "
+            "non-POSIX platforms, or when a CUDA context predates the fork."
+        ),
     )
 
     parser.add_argument(

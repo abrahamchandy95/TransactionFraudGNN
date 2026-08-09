@@ -92,6 +92,10 @@ class StreamBatcher:
     chunk_jitter: bool = True
     stores: dict[str, TemporalNeighborStore] = field(default_factory=dict)
     _first_batch: int | None = field(default=None, init=False)
+    #: Persistent scratch over the flat global id space (~2 MB at 275k
+    #: entities): global id -> this batch's local slot. See `build` for why a
+    #: stamp array replaces the per-batch dict bit-identically.
+    _lookup: IntArray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.hops not in (1, 2):
@@ -120,6 +124,7 @@ class StreamBatcher:
                 name: TemporalNeighborStore.build(total, self.slots)
                 for name in STORE_EDGES
             }
+        self._lookup = np.empty(self.layout.total, dtype=np.int64)
 
     def reset(self) -> None:
         """Clear every buffer. Called at epoch start, with the memory reset."""
@@ -296,24 +301,57 @@ class StreamBatcher:
                 hop2[key] = (nb2, mid_nodes[pos2], ets2)
 
         # ---- one contiguous local space per type, SEEDS FIRST --------------
+        #
+        # VECTORIZED, BIT-IDENTICALLY. This block used to number nodes through
+        # Python sets (`set.update(nb.tolist())`, `sorted(extras - set(...))`)
+        # and map every sampled edge endpoint through a per-batch dict inside
+        # an `np.fromiter` generator. Measured at the shipped defaults: ~15 ms
+        # of a ~27 ms batch build was that per-edge Python bookkeeping, against
+        # 4.3 ms of actual neighbor sampling -- run 5,220 times per epoch per
+        # seed. The replacements are exact, not approximate:
+        #
+        #   sorted(set(cand) - set(seeds))   == np.setdiff1d(cand, seeds)
+        #     (setdiff1d unique-sorts its result: same values, same order)
+        #   {int(v): i for i, v in enumerate(full)}  ==  a stamp array
+        #     `lookup[full] = arange(full.size)`: NumPy fancy assignment writes
+        #     duplicate indices last-wins, the same rule dict insertion has, so
+        #     a seed id duplicated within a batch resolves to the SAME local
+        #     slot under both.
+        #
+        # `tfgnn.stream.verify_batcher` asserts per-field tensor equality
+        # against the dict reference -- duplicated-seed stress included, at
+        # hops=1 and hops=2 -- and `make verify-batcher` is the rehearsal.
+        #
+        # `_lookup` is one persistent scratch array over the FLAT global id
+        # space. Staleness cannot leak: every id read back through it below is
+        # by construction a member of `full` for its type in THIS batch (the
+        # extras are collected from exactly those arrays), and type blocks
+        # cannot collide because the layout offsets keep the global id spaces
+        # disjoint.
         n_id: dict[str, Tensor] = {}
-        local_of: dict[str, dict[int, int]] = {}
-        extras: dict[str, set[int]] = {t: set() for t in self.layout.counts}
+        lookup = self._lookup
+        extras_parts: dict[str, list[IntArray]] = {t: [] for t in self.layout.counts}
         for key, (nb, _, _) in hop1.items():
-            extras[key[0]].update(nb.tolist())
+            if nb.size:
+                extras_parts[key[0]].append(nb)
         for key, (nb2, mids, _) in hop2.items():
-            extras[key[0]].update(nb2.tolist())
-            extras[key[2]].update(mids.tolist())
+            if nb2.size:
+                extras_parts[key[0]].append(nb2)
+            if mids.size:
+                extras_parts[key[2]].append(mids)
 
         n_ref: dict[str, Tensor] = {}
         batch_end = int(t_ms[-1]) if t_ms.size else 0
         for node_type in self.layout.counts:
             seed_ids = endpoints_np[node_type]
-            new = np.array(
-                sorted(extras[node_type] - set(seed_ids.tolist())), dtype=np.int64
+            parts = extras_parts[node_type]
+            new = (
+                np.setdiff1d(np.concatenate(parts), seed_ids)
+                if parts
+                else np.empty(0, dtype=np.int64)
             )
             full = np.concatenate([seed_ids, new]) if new.size else seed_ids
-            local_of[node_type] = {int(v): i for i, v in enumerate(full)}
+            lookup[full] = np.arange(full.size, dtype=np.int64)
             n_id[node_type] = torch.as_tensor(full, device=dev)
 
             # Per-node reference time for edge ages: seeds use their own event
@@ -333,27 +371,20 @@ class StreamBatcher:
         edge_index: dict[RelationKey, Tensor] = {}
         edge_attr: dict[RelationKey, Tensor] = {}
         for key in RELATION_ROUTING:
-            src_type, _, dst_type = key
             src_parts: list[IntArray] = []
             dst_parts: list[IntArray] = []
             ts_parts: list[IntArray] = []
 
             nb, pos, ets = hop1[key]
             if nb.size:
-                table = local_of[src_type]
-                src_parts.append(np.fromiter(
-                    (table[int(v)] for v in nb), dtype=np.int64, count=nb.size))
+                src_parts.append(lookup[nb])
                 dst_parts.append(pos)  # seed position == seed local
                 ts_parts.append(ets)
 
             if key in hop2:
                 nb2, mids, ets2 = hop2[key]
-                stab = local_of[src_type]
-                dtab = local_of[dst_type]
-                src_parts.append(np.fromiter(
-                    (stab[int(v)] for v in nb2), dtype=np.int64, count=nb2.size))
-                dst_parts.append(np.fromiter(
-                    (dtab[int(v)] for v in mids), dtype=np.int64, count=mids.size))
+                src_parts.append(lookup[nb2])
+                dst_parts.append(lookup[mids])
                 ts_parts.append(ets2)
 
             if not src_parts:

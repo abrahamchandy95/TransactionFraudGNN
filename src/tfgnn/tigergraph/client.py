@@ -76,6 +76,32 @@ class Client:
         )
         _ = self.conn.getToken(self._settings.secret.get_secret_value())
         self._install_default_timeout()
+        self._disable_auth_sniff_reparse()
+
+    def _disable_auth_sniff_reparse(self) -> None:
+        """Stop pyTigerGraph parsing every response body TWICE.
+
+        Stock pyTigerGraph 2.0.x `_req` guards its 401-token-refresh path with
+        `self._token_source != 'user'`. `getToken(secret)` sets the source to
+        'generated', so on EVERY 2xx response with a body the client runs a
+        full `json.loads(res.content)` over the entire payload -- a 22 MB page
+        costs ~76-97 ms, measured -- solely to sniff for an auth-failure JSON,
+        discards the tree, and then parses the identical bytes AGAIN in
+        `_parse_req`. Half the client's parse CPU is pure waste, and it is
+        GIL-held waste: with N parallel fill readers the sniff parses serialize
+        against each other and against the useful parse (measured 3.98x wall at
+        4 threads -- zero overlap).
+
+        Declaring the token user-supplied skips the sniff branch entirely. The
+        trade: a token that expires MID-RUN is no longer auto-re-minted on 401.
+        Accepted deliberately -- tokens default to a 30-day lifetime against
+        runs measured in days, and an expired token now fails loudly through
+        the normal HTTP error path (RETRYABLE excludes HTTPError on purpose)
+        instead of stalling in a refresh loop. The `hasattr` guard keeps this a
+        no-op on any pyTigerGraph version that renames the attribute.
+        """
+        if hasattr(self.conn, "_token_source"):
+            self.conn._token_source = "user"
 
     @property
     def settings(self) -> Settings:

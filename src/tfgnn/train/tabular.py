@@ -92,6 +92,7 @@ def fit_hgb(
     stride: int = 10,
     max_iter: int = 500,
     learning_rate: float = 0.05,
+    prediction_chunk_rows: int = 500_000,
 ) -> TabularFit:
     """Fit a HistGradientBoostingClassifier on the encoded row features.
 
@@ -110,6 +111,16 @@ def fit_hgb(
 
     from tfgnn.train import metrics
 
+    # THE FULL FEATURE MATRIX IS NEVER MATERIALIZED. `np.concatenate(raw_pages)`
+    # used to build one contiguous 17.4M x 33 float32 block (2.30 GB) that was
+    # only ever consumed as three subsets -- fit (~25% of rows under causal
+    # supervision), validation (15%), and a chunked prediction walk. On the
+    # main config the page blocks below are NO-COPY VIEWS of the replay's own
+    # pages, so keeping the list costs nothing; the concat was a full second
+    # copy of data already resident, and on an ablation control (whose masked
+    # pages ARE copies) it was a second 2.2 GB on top of the first. Measured:
+    # this concat plus the float64 walk below were the two largest allocations
+    # in the whole run.
     raw_pages: list[np.ndarray] = []
     ts_pages: list[np.ndarray] = []
     label_pages: list[np.ndarray] = []
@@ -122,11 +133,30 @@ def fit_hgb(
         label_pages.append(np.asarray(page.label, dtype=bool))
         avail_pages.append(np.asarray(page.label_available_ts_ms, dtype=np.int64))
 
-    features = np.concatenate(raw_pages)
     ts_ms = np.concatenate(ts_pages)
     labels = np.concatenate(label_pages)
     available = np.concatenate(avail_pages)
-    del raw_pages, ts_pages, label_pages, avail_pages
+    del ts_pages, label_pages, avail_pages
+
+    n_features = int(raw_pages[0].shape[1]) if raw_pages else 0
+
+    def _subset(mask: npt.NDArray[np.bool_]) -> np.ndarray:
+        """Rows of the (virtual) feature matrix where `mask` is set.
+
+        Page-wise assembly in page order is byte-identical to masking the
+        concatenated matrix -- the pages ARE its contiguous row blocks -- so
+        the fitted model, `best_iter`, and every emitted score are unchanged.
+        """
+        parts: list[np.ndarray] = []
+        row = 0
+        for block in raw_pages:
+            page_mask = mask[row : row + len(block)]
+            if page_mask.any():
+                parts.append(block[page_mask])
+            row += len(block)
+        if not parts:
+            return np.empty((0, n_features), dtype=np.float32)
+        return np.concatenate(parts)
 
     split = _row_split(ts_ms, plan)
 
@@ -161,7 +191,7 @@ def fit_hgb(
             validation_aucpr=float("nan"),
             n_fit_rows=int(fit_mask.sum()),
             n_fit_positives=n_positives,
-            n_features=int(features.shape[1]),
+            n_features=n_features,
             random_state=random_state,
             fit_predicate=predicate + "  [DEGENERATE: no positives to fit]",
         )
@@ -175,30 +205,65 @@ def fit_hgb(
         # tree unbalanced would compare a tuned model against an untuned one.
         class_weight="balanced",
     )
-    model.fit(features[fit_mask], labels[fit_mask])
+    model.fit(_subset(fit_mask), labels[fit_mask])
 
     # Select the boosting stage on validation, on a coarse grid. A 500-way
     # argmax would hand the tree a far larger selection search than the <=60
     # epoch candidates the GNN chooses among, and the winner's curse scales
     # with the size of that search.
+    #
+    # Pre-converted ONCE to the C-order float64 sklearn validates to, so the
+    # staged walk's own `validate_data` takes the no-copy path instead of
+    # holding a second full-width conversion for the generator's lifetime.
+    # float32 -> float64 is exact, so the scores are unchanged.
     y_validation = labels[validation_mask].astype("float64")
+    validation_features = _subset(validation_mask).astype(np.float64)
     grid: list[int] = []
     best_score, best_iter = -1.0, 0
-    for i, staged in enumerate(model.staged_predict_proba(features[validation_mask])):
+    for i, staged in enumerate(model.staged_predict_proba(validation_features)):
         if (i + 1) % stride and i + 1 != max_iter:
             continue
         grid.append(i + 1)
         score = metrics.aucpr(y_validation, staged[:, 1])
         if score > best_score:
             best_score, best_iter = score, i + 1
+    del validation_features
 
-    # Re-run the same staged walk over the full stream and stop at the chosen
-    # index, so the emitted scores come from exactly the selected stage.
+    # Re-run the same staged walk and stop at the chosen index, so the emitted
+    # scores come from exactly the selected stage -- IN CHUNKS OF PAGES, never
+    # over the whole stream at once. sklearn's `_staged_raw_predict` copies its
+    # input up to float64 and holds it for the walk; over the full 17.4M x 33
+    # matrix that copy alone is 4.59 GB and was the single largest allocation
+    # in the run (the process peak). Tree traversal is row-independent, so a
+    # chunked walk returns bit-identical scores (verified: np.array_equal
+    # against the full walk) at an ~0.2 GB transient, and total compute is
+    # unchanged -- each walk still stops at `best_iter`. Chunks are consecutive
+    # page runs, preserving the ALIGNMENT contract in the module docstring.
     scores = np.zeros(labels.size, dtype=np.float64)
-    for i, staged in enumerate(model.staged_predict_proba(features)):
-        if i + 1 == best_iter:
-            scores = staged[:, 1].astype("float64")
-            break
+    if best_iter > 0:
+        chunk_target = max(1, prediction_chunk_rows)
+        chunk: list[np.ndarray] = []
+        chunk_rows = 0
+        row = 0
+
+        def _score_chunk(first_row: int) -> None:
+            block = chunk[0] if len(chunk) == 1 else np.concatenate(chunk)
+            for i, staged in enumerate(model.staged_predict_proba(block)):
+                if i + 1 == best_iter:
+                    scores[first_row : first_row + len(block)] = staged[:, 1].astype(
+                        "float64"
+                    )
+                    break
+
+        for block in raw_pages:
+            chunk.append(block)
+            chunk_rows += len(block)
+            if chunk_rows >= chunk_target:
+                _score_chunk(row)
+                row += chunk_rows
+                chunk, chunk_rows = [], 0
+        if chunk:
+            _score_chunk(row)
 
     return TabularFit(
         scores=scores,
@@ -207,7 +272,7 @@ def fit_hgb(
         validation_aucpr=float(best_score),
         n_fit_rows=int(fit_mask.sum()),
         n_fit_positives=n_positives,
-        n_features=int(features.shape[1]),
+        n_features=n_features,
         random_state=random_state,
         fit_predicate=predicate,
     )
