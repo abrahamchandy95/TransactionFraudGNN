@@ -145,6 +145,19 @@ MAX_REPLAY_ROWS    ?= 20000000
 # lookup without raising. The event stream itself is still never cached.
 BOOTSTRAP_CACHE    ?= artifacts/bootstrap_cache.json
 REUSE_BOOTSTRAP    ?=
+# FAST_BOOTSTRAP=1 computes the bootstrap's three products IN TigerGraph --
+# ~56 node pages, 5 point lookups and one aggregate query -- instead of
+# walking every row of the window over REST. Minutes instead of ~10 hours.
+#
+# GATE IT FIRST: `make install-queries && make verify-bootstrap` runs both
+# implementations over a small window and diffs every product. Nothing here
+# has ever executed on a live instance, so an unverified --fast-bootstrap is
+# a hypothesis, not a speedup.
+#
+# NOT interchangeable with the slow path's cache: the two assign different
+# dense ids to the same entity, which is why the cache's window key records
+# which one wrote it and refuses the other.
+FAST_BOOTSTRAP     ?=
 
 # --- `make verify-bootstrap` ------------------------------------------------
 # The server-side bootstrap replaces that ~8-hour pre-pass with a handful of
@@ -211,6 +224,7 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
               --max-replay-rows $(MAX_REPLAY_ROWS) --supervision $(SUPERVISION) \
               --bootstrap-cache $(BOOTSTRAP_CACHE) \
               $(if $(REUSE_BOOTSTRAP),--reuse-bootstrap,) \
+              $(if $(FAST_BOOTSTRAP),--fast-bootstrap,) \
               --controls "$(CONTROLS)"
 
 # `set -o pipefail`, so a training failure is not masked by `tee` succeeding.
