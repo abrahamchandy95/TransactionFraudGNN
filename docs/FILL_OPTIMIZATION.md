@@ -46,9 +46,9 @@ graph that has OOMed once.
 
 ## 2. Already built, sitting in the repo, waiting for the run to end
 
-These four exist, are tested to the extent possible offline, and none has ever
+These exist, are tested to the extent possible offline, and none has ever
 executed on the live instance. They are the first ~6–9× and they cost nothing
-new to design.
+new to design. (The fused query of §3 has since joined this list.)
 
 1. **`event_seq` attribute index** (`gsql/schema/schema_v2_event_seq_index.gsql`)
    — removes the full scan + tail sort from every call that can use it.
@@ -74,13 +74,29 @@ new to design.
    lookups + 1 aggregate query. `make verify-bootstrap` must print agreement
    before any long run trusts it.
 
-Order of operations after the current run completes: `make install-queries` →
-`make verify-bootstrap` → index (in a window) → `--readers 2` on a short
-window → 4.
+Order of operations after the current run completes: `make install-queries`
+(now 33 queries, fused included) → `make verify-bootstrap` → index (in a
+window) → `--readers 2` on a short window → 4. The reader's probe prefers
+fused over range over keyset on its own; no flag changes.
 
 ---
 
-## 3. Proposed: the fused fill-page query (the next real GSQL move)
+## 3. The fused fill-page query — BUILT
+
+Status: implemented since this section was first written as a proposal. The
+query ships as `gsql/export/exports_fill_fused.gsql`, wired into the registry,
+`install.QUERY_FILES` and the INSTALL list (33/33 in `catalog_check`); the
+parallel reader probes for it and prefers it over the range pair; and
+`verify_parallel_reader` proves all three fetch modes -- keyset, range, fused
+-- deliver the byte-identical stream (207 offline checks). Like the range
+pair, it has never compiled on the instance: it becomes real at the next
+`make install-queries`.
+
+The same work fixed a latent defect the new mode checks exposed: the range
+fetch looped `while seen < wanted`, so a chunk ending past the graph's last
+row re-issued the same bind, collected the same partial rows again, and
+aborted the pass. Range-shaped fetches are now single-shot -- the range IS the
+page -- and the stop-past-graph-end case is verified in every mode.
 
 ### 3.1 The observation
 
@@ -102,9 +118,15 @@ One query can therefore return all three lists for a range:
 
 ### 3.2 Draft GSQL
 
-Hypothesis until it compiles on the instance — house rule. Follows
-`exports_range.gsql` exactly: global accumulators only, range guard that
-refuses rather than clamps, density fields in the control block.
+**The shipped file `gsql/export/exports_fill_fused.gsql` is authoritative**;
+the draft below is the design record. One deliberate change between draft and
+shipped: the label maturity predicate runs as a SECOND `SELECT ... FROM Page`
+rather than a `CASE` statement inside the first `POST-ACCUM` — the set is at
+most 10,000 vertices so the second pass is noise, and it keeps the predicate
+textually identical to `tfgnn_export_labels_page`'s WHERE instead of relying
+on statement-form CASE semantics. Both follow `exports_range.gsql` exactly:
+global accumulators only, range guard that refuses rather than clamps,
+density fields in the control block.
 
 ```gsql
 CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_fill_page_range(
@@ -275,22 +297,24 @@ decomposition, not measurements — rehearse on a short window first, exactly as
    `role=Role.SUPERVISION`, and keep the serve path and the GPU snapshot export
    on the split queries. The fill is a training job that already holds both
    roles; nothing new is exposed to it.
-2. **Client changes.** `_assemble` gains an event_seq-keyed join (array
-   arithmetic on a dense range — simpler than the `row_of` dict it replaces)
-   and the parallel reader's `_fetch` collapses three calls into one. The
-   serial keyset path stays untouched, same as the range pair: probe the
-   catalog, use it when present, fall back when absent. `verify-readers` gains
-   a third arm: serial vs parallel vs parallel+fused must deliver identical
-   streams.
+2. **Client changes — done.** `RemoteStreamSource._assemble_fused` joins by
+   event_seq (an int-keyed position map instead of the string `row_of` dict),
+   sharing its encode tail with `_assemble` through one `_encode_page` so the
+   two paths cannot drift; the parallel reader's `_fetch_fused` collapses
+   three calls into one. The serial keyset path stays untouched, same as the
+   range pair: probe the catalog, use when present, fall back when absent.
+   `verify_parallel_reader` now runs every equivalence, corruption and
+   stop-past-end check in all three modes — 207 checks, and fused mode is
+   additionally checked to issue exactly one call per chunk with the labels
+   and relation queries never running.
 
 ---
 
 ## 4. Smaller moves, ranked
 
-**4.1 Labels range variant (if fusion is deferred).** One-line predicate change
-to `tfgnn_export_labels_page`, exactly as the range pair did for the other two.
-The `exports_range.gsql` header deferred it pending selectivity measurement;
-fusion (§3) makes it moot, so only do this if §3 is not done.
+**4.1 Labels range variant — moot.** A one-line predicate change to
+`tfgnn_export_labels_page` was the fallback if fusion were deferred; §3 is
+built, and in fused mode the labels query is never called at all.
 
 **4.2 Check whether responses are already gzip-compressed. Zero code.**
 `requests` sends `Accept-Encoding: gzip, deflate` by default; whether RESTPP
@@ -361,7 +385,7 @@ keep expansions on the client.**
 
 ## 6. Projected end state
 
-| stage | today (MEASURED) | built, unrehearsed | + fused query (§3) |
+| stage | today (MEASURED) | built, unrehearsed | + fused query (§3, also built) |
 |---|---|---|---|
 | bootstrap | ~10.4 h | minutes (`--fast-bootstrap`) | same |
 | fill | ~13.4 h | ~1.5–2 h (index + range + 4 readers) | **~45–75 min** |

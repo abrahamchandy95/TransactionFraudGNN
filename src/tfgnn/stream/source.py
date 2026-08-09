@@ -632,6 +632,97 @@ class RemoteStreamSource(StreamSource):
                 label[position] = bool(int(row[contract.LABEL]))
                 available[position] = int(row["label_available_ts_ms"])
 
+        return self._encode_page(
+            rows,
+            transaction_ids,
+            endpoints,
+            label,
+            available,
+        )
+
+    def _assemble_fused(
+        self,
+        rows: list[dict],
+        endpoint_rows: list[dict],
+        label_rows: list[dict],
+    ) -> EventPage:
+        """Assemble one `tfgnn_export_fill_page_range` page: joins by event_seq.
+
+        The fused query's endpoint and label rows carry NO transaction_id --
+        `event_seq` is unique (schema contract, enforced at delivery by the
+        parallel reader's density check), so it is the join key and the string
+        `row_of` dict of `_assemble` becomes an int-keyed position map. Both
+        side lists are order-independent (each (row, relation) slot is written
+        at most once under the cardinality contract), so unlike the transaction
+        rows they arrive unsorted and need no `sort_page` repair.
+        """
+        n = len(rows)
+        transaction_ids = [str(row["transaction_id"]) for row in rows]
+        position_of = {
+            int(row["event_seq"]): position for position, row in enumerate(rows)
+        }
+
+        endpoints = {
+            node_type: np.full(
+                n,
+                -1,
+                dtype=np.int64,
+            )
+            for node_type in ENDPOINT_RELATIONS.values()
+        }
+
+        for relation in endpoint_rows:
+            node_type = ENDPOINT_RELATIONS.get(str(relation["relation_type"]))
+            if node_type is None:
+                continue
+
+            position = position_of.get(int(relation["event_seq"]))
+            if position is None:
+                continue
+
+            external_id = str(relation["target_id"])
+            dense = self.index[node_type].get(external_id)
+            if dense is None:
+                raise StreamError(
+                    f"{node_type} id {external_id!r} appeared after "
+                    "remote bootstrap; the graph changed between passes"
+                )
+
+            endpoints[node_type][position] = dense
+
+        label = np.zeros(n, dtype=bool)
+        available = np.zeros(
+            n,
+            dtype=np.int64,
+        )
+        for row in label_rows:
+            position = position_of.get(int(row["event_seq"]))
+            if position is not None:
+                label[position] = bool(int(row[contract.LABEL]))
+                available[position] = int(row["label_available_ts_ms"])
+
+        return self._encode_page(
+            rows,
+            transaction_ids,
+            endpoints,
+            label,
+            available,
+        )
+
+    def _encode_page(
+        self,
+        rows: list[dict],
+        transaction_ids: list[str],
+        endpoints: dict[str, IntArray],
+        label: npt.NDArray[np.bool_],
+        available: IntArray,
+    ) -> EventPage:
+        """The shared tail of `_assemble` and `_assemble_fused`: encode and box.
+
+        One implementation on purpose: the fused and split paths must produce
+        byte-identical pages, and the encode + contract assertions are where a
+        drifted copy would hide.
+        """
         table = pa.Table.from_pylist(rows)
         raw, raw_columns = self.encoder.transform(table)
         contract.assert_no_forbidden(

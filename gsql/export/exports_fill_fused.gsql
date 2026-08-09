@@ -1,0 +1,310 @@
+/*
+===============================================================================
+The fused fill page: transactions + memory endpoints + mature labels, in ONE
+range-bounded call. SUPERVISION role. Opt-in at runtime, exactly like the
+range pair.
+===============================================================================
+
+WHY THIS QUERY EXISTS
+---------------------
+The fill pass issues THREE queries per page -- transactions, event relations,
+labels -- and all three select the SAME candidate vertices before doing their
+own work. Worse, the labels query performs no traversal at all: `fraud_label`,
+`label_available_seq` and `label_available_ts_ms` are attributes ON the very
+transaction vertices the first query already selected. It exists as a separate
+scan only because it lives in a separate query.
+
+This query selects the range once and returns all three lists:
+
+    transaction_rows      the 19 fields, identical to
+                          tfgnn_export_transactions_range
+    event_relation_rows   (event_seq, relation_type, target_id) for the three
+                          memory-bearing relations
+    label_rows            (event_seq, fraud_label, label_available_ts_ms) for
+                          rows mature at BOTH as-of clocks
+
+Per page that is one round trip instead of three and one page selection
+instead of three (one index lookup, once `schema_v2_event_seq_index.gsql` is
+applied). See docs/FILL_OPTIMIZATION.md section 3 for the measured cost
+decomposition that motivates it.
+
+THE JOIN KEY IS event_seq, NOT transaction_id
+---------------------------------------------
+The endpoint and label rows carry NO transaction_id string. `event_seq` is
+unique and dense (schema contract, asserted per-page by the caller's density
+check), so the client joins by sequence arithmetic instead of a string dict,
+and the two heaviest repeated strings on the wire disappear. The transaction
+rows keep `transaction_id` -- the replay drops it, but the field-for-field
+match with the paged export is what makes the two diffable, and the sort-key
+contract (event_seq, transaction_id) stays satisfiable.
+
+Because each list is keyed by event_seq and each (row, relation) slot is
+written at most once under the cardinality contract, the endpoint and label
+lists are ORDER-INDEPENDENT: the client need not sort them, only the
+transaction rows.
+
+ROLE: SUPERVISION, AND WHY THAT IS IN THE NAME OF THE FILE
+-----------------------------------------------------------
+This query reads label attributes, so under the production access boundary
+(`gsql/README.md`) it belongs to the SUPERVISION role: the topology-export
+credential must not be able to run it. That is why it lives in its own file
+rather than in exports_range.gsql, which is pure topology. The serve path and
+the GPU snapshot export keep using the split queries; this exists for the
+training fill, which already holds both roles.
+
+LABEL MATURITY IS THE LABELS QUERY'S PREDICATE, VERBATIM
+---------------------------------------------------------
+Both the sequence and millisecond availability clocks must be mature at their
+corresponding as-of cutoffs -- the same five conjuncts as
+tfgnn_export_labels_page, applied to the already-selected range instead of to
+a fresh scan. Event inclusion and label maturity remain deliberately separate
+cutoffs. The labels query's unmeasured scan selectivity (the reason it was
+left keyset when the range pair shipped) stops mattering here: the predicate
+filters at most 10,000 candidates.
+
+ACCUMULATORS AND THE MEMORY CEILING
+------------------------------------
+Global (`@@`) only, every one bounded by the range width:
+
+    @@tx_rows        <= 10,000 tuples
+    @@endpoint_rows  <= 30,000 tuples (at most one Card, exactly one Merchant,
+                                       at most one Device per transaction)
+    @@label_rows     <= 10,000 tuples
+
+Peak accumulator memory is what the three separate queries hold today, summed
+into one query's lifetime instead of three. A per-vertex `@x` accumulator
+would allocate across all 43,798,919 `Payment_Transaction` vertices regardless
+of the WHERE clause, on a 64 GB box holding ~40 GB of graph that has already
+OOMed once -- so there is none.
+
+BOUNDS AND REFUSAL, AS IN THE RANGE PAIR
+-----------------------------------------
+`after_event_seq` is EXCLUSIVE; a caller translating a `[chunk_low,
+chunk_high]` chunk passes `chunk_low - 1` (see exports_range.gsql, "MAPPING
+ONTO A PARALLEL READER'S CHUNK BOUNDS"). A width above 10,000 or an inverted
+range is refused by returning nothing with `invalid_parameters` set, never
+clamped into something plausible.
+
+THE CALLER MUST ASSERT, per page: `rows_returned == expected_rows`; on a
+nonempty page `min_event_seq == after_event_seq + 1` and `max_event_seq ==
+through_event_seq`; `relation_counts["Transaction_At_Merchant"] ==
+rows_returned` with Card and Device counts not exceeding it; and
+`label_rows_returned <= rows_returned`.
+
+INSTALLING THIS
+---------------
+Wired: registered in `tfgnn.tigergraph.queries`, listed in
+`install.QUERY_FILES`, named in `gsql/install/install_queries.gsql`;
+`tfgnn.tigergraph.catalog_check` (run by `make check`) asserts the three
+agree. Runtime remains opt-in twice over: the serial default (`--readers 1`)
+never constructs the parallel reader, and the parallel reader PROBES the
+installed catalog -- fused first, then the range pair, then keyset. No flag
+selects it; installation is the switch.
+
+Until this file has compiled on the target instance, it is a hypothesis.
+Nothing in it has ever been executed anywhere.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_fill_page_range(
+    UINT after_event_seq,
+    UINT through_event_seq,
+    UINT labels_as_of_event_seq,
+    UINT labels_as_of_ts_ms
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* Field-for-field identical to tfgnn_export_transactions_range's row. Keep
+     it that way -- the columns the encoder ignores are ignored because of
+     MEASURED corpus properties (contract.CONSTANT_COLUMNS); narrowing them in
+     GSQL turns a future reload into a silent feature loss. */
+  TYPEDEF TUPLE<
+      STRING transaction_id,
+      DATETIME event_time,
+      UINT event_ts_ms,
+      UINT event_seq,
+      DOUBLE amount,
+      BOOL amount_present,
+      STRING currency,
+      STRING transaction_type,
+      STRING channel,
+      STRING entry_mode,
+      BOOL card_present,
+      BOOL is_cross_border,
+      BOOL is_recurring,
+      STRING merchant_category_code,
+      BOOL has_event_location,
+      DOUBLE event_latitude,
+      DOUBLE event_longitude,
+      DOUBLE device_risk_score,
+      DOUBLE ip_risk_score
+  > TransactionExportRow;
+
+  /* No source_id: the join key is event_seq (unique, dense -- schema
+     contract). relation_type stays a string so ENDPOINT_RELATIONS applies
+     unchanged client-side. */
+  TYPEDEF TUPLE<
+      UINT event_seq,
+      STRING relation_type,
+      STRING target_id
+  > MemoryEndpointRow;
+
+  /* No transaction_id and no label_source/label_available_seq: the client
+     reads exactly fraud_label and label_available_ts_ms
+     (RemoteStreamSource._assemble), joined by event_seq. */
+  TYPEDEF TUPLE<
+      UINT event_seq,
+      INT fraud_label,
+      UINT label_available_ts_ms
+  > LabelRow;
+
+  ListAccum<TransactionExportRow> @@tx_rows;
+  ListAccum<MemoryEndpointRow> @@endpoint_rows;
+  ListAccum<LabelRow> @@label_rows;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  SumAccum<INT> @@row_count, @@label_count, @@relation_count;
+  MinAccum<UINT> @@min_event_seq;
+  MaxAccum<UINT> @@max_event_seq;
+  SumAccum<INT> @@invalid_parameters;
+
+  UINT range_width = 0;
+  UINT selected_through = after_event_seq;
+  BOOL range_valid = TRUE;
+
+  /* Two separate IFs, not one OR: UINT subtraction underflows when
+     through <= after, so the width is computed only after that is excluded. */
+  IF through_event_seq <= after_event_seq THEN
+    @@invalid_parameters += 1;
+    range_valid = FALSE;
+  END;
+
+  IF range_valid THEN
+    range_width = through_event_seq - after_event_seq;
+    IF range_width > 10000 THEN
+      @@invalid_parameters += 1;
+      range_valid = FALSE;
+    END;
+  END;
+
+  /* An impossible window is refused by returning nothing, not by clamping.
+     `selected_through` stays at `after_event_seq`, which makes the interval
+     empty, and the WHERE clause stays a pure two-term conjunction on the
+     indexed attribute. */
+  IF range_valid THEN
+    selected_through = through_event_seq;
+  END;
+
+  Page = SELECT t
+      FROM Payment_Transaction:t
+      WHERE t.event_seq > after_event_seq
+        AND t.event_seq <= selected_through
+      POST-ACCUM (t)
+        @@tx_rows += TransactionExportRow(
+            t.transaction_id,
+            t.event_time,
+            t.event_ts_ms,
+            t.event_seq,
+            t.amount,
+            t.amount_present,
+            t.currency,
+            t.transaction_type,
+            t.channel,
+            t.entry_mode,
+            t.card_present,
+            t.is_cross_border,
+            t.is_recurring,
+            t.merchant_category_code,
+            t.has_event_location,
+            t.event_latitude,
+            t.event_longitude,
+            t.device_risk_score,
+            t.ip_risk_score
+        ),
+        @@row_count += 1,
+        @@min_event_seq += t.event_seq,
+        @@max_event_seq += t.event_seq;
+
+  /* tfgnn_export_labels_page's WHERE, verbatim, over the already-selected
+     range. A second SELECT from Page rather than a CASE inside the first: the
+     set is at most 10,000 vertices, so the second pass is noise, and the
+     predicate stays textually identical to the labels query it replaces.
+     Both the event and its adjudication must exist at the requested as-of
+     point; label_known alone reflects current database state, not what was
+     knowable at the cutoff. */
+  Labeled = SELECT t
+      FROM Page:t
+      WHERE t.label_known == TRUE
+        AND t.label_available_seq > 0
+        AND t.label_available_ts_ms > 0
+        AND t.label_available_seq <= labels_as_of_event_seq
+        AND t.label_available_ts_ms <= labels_as_of_ts_ms
+      POST-ACCUM (t)
+        @@label_rows += LabelRow(
+            t.event_seq,
+            t.fraud_label,
+            t.label_available_ts_ms
+        ),
+        @@label_count += 1;
+
+  /* Exactly the three relations whose targets carry a TGN memory row
+     (contract.MEMORY_NODE_TYPES = Card, Merchant, Device), as in
+     tfgnn_export_memory_relations_range. Account, IP_Address and
+     Merchant_Location are never traversed. */
+  UsedCard = SELECT t
+      FROM Page:t -(Transaction_Used_Card>:e)- Card:c
+      ACCUM
+        @@endpoint_rows += MemoryEndpointRow(
+            e.event_seq,
+            "Transaction_Used_Card",
+            c.card_id
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Card" -> 1);
+
+  AtMerchant = SELECT t
+      FROM Page:t -(Transaction_At_Merchant>:e)- Merchant:m
+      ACCUM
+        @@endpoint_rows += MemoryEndpointRow(
+            e.event_seq,
+            "Transaction_At_Merchant",
+            m.merchant_id
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_At_Merchant" -> 1);
+
+  UsedDevice = SELECT t
+      FROM Page:t -(Transaction_Used_Device>:e)- Device:d
+      ACCUM
+        @@endpoint_rows += MemoryEndpointRow(
+            e.event_seq,
+            "Transaction_Used_Device",
+            d.device_id
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Device" -> 1);
+
+  PRINT @@tx_rows AS transaction_rows;
+  PRINT @@endpoint_rows AS event_relation_rows;
+  PRINT @@label_rows AS label_rows;
+
+  /* Same density proof as the range pair, plus the label and cardinality
+     counts named in THE CALLER MUST ASSERT above. On an empty page
+     min_event_seq holds MinAccum's identity (the UINT maximum) and means
+     nothing -- read it only when rows_returned > 0. */
+  PRINT "TransactionFraud_GNN_fill_page_range_v1" AS contract_version,
+        @@row_count AS rows_returned,
+        range_width AS expected_rows,
+        @@label_count AS label_rows_returned,
+        @@relation_count AS relation_rows_returned,
+        @@relation_counts AS relation_counts,
+        after_event_seq AS after_event_seq,
+        through_event_seq AS through_event_seq,
+        labels_as_of_event_seq AS labels_as_of_event_seq,
+        labels_as_of_ts_ms AS labels_as_of_ts_ms,
+        @@min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq,
+        10000 AS maximum_range_width,
+        @@invalid_parameters AS invalid_parameters_MUST_BE_ZERO;
+}

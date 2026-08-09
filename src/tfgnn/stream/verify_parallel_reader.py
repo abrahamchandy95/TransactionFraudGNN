@@ -10,13 +10,19 @@ a metric. So the claim has to be checked by comparison against the serial path,
 not by inspection -- and it has to be checkable without a live instance, because
 a training job may be running against the only one there is.
 
-`_FakeClient` implements the three export queries' keyset contract in memory:
-the composite `event_seq > after OR (== after AND transaction_id > after_id)`
-predicate, the `export_through_event_seq` ceiling, the `next_*` cursor fields,
-and -- deliberately -- SHUFFLED rows, because `gsql/README.md` states accumulator
-merge order is not guaranteed and `sort_page` is what repairs it. It also
-injects randomized per-call latency, which is what makes workers finish out of
-order and gives the reorder buffer something real to do.
+`_FakeClient` implements ALL THREE fetch contracts in memory -- the keyset
+queries (the composite `event_seq > after OR (== after AND transaction_id >
+after_id)` predicate, the `export_through_event_seq` ceiling, the `next_*`
+cursor fields), the range pair (EXCLUSIVE `after_event_seq`, width refusal),
+and the fused fill page (one response carrying all three lists, endpoint and
+label rows keyed by `event_seq` with no transaction_id). Its `installed`
+parameter controls what the reader's catalog probe sees, so each mode is
+exercised deliberately rather than by accident of environment. Every handler
+returns -- deliberately -- SHUFFLED rows, because `gsql/README.md` states
+accumulator merge order is not guaranteed and `sort_page` (or the
+order-independent event_seq join) is what must cope. It also injects
+randomized per-call latency, which is what makes workers finish out of order
+and gives the reorder buffer something real to do.
 
     PYTHONPATH=src python -m tfgnn.stream.verify_parallel_reader
 
@@ -39,7 +45,11 @@ import numpy as np
 import numpy.typing as npt
 
 from tfgnn import contract
-from tfgnn.stream.parallel_source import ParallelRemoteStreamSource
+from tfgnn.stream.parallel_source import (
+    FUSED_QUERY,
+    RANGE_PAIR,
+    ParallelRemoteStreamSource,
+)
 from tfgnn.stream.source import (
     ENDPOINT_RELATIONS,
     EventPage,
@@ -111,12 +121,18 @@ def _target(seq: int, relation: str) -> str:
 
 
 class _FakeClient:
-    """The three export queries' keyset contract, in memory, with jitter."""
+    """The keyset, range and fused query contracts, in memory, with jitter."""
 
-    def __init__(self, rows: list[dict[str, Any]], jitter_s: float = 0.004) -> None:
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        jitter_s: float = 0.004,
+        installed: frozenset[str] = frozenset(),
+    ) -> None:
         self.rows = sorted(rows, key=lambda r: (r["event_seq"], r["transaction_id"]))
         self.keys = [(r["event_seq"], r["transaction_id"]) for r in self.rows]
         self.jitter_s = jitter_s
+        self.installed = installed
         self.calls: dict[str, int] = {}
         self._lock = threading.Lock()
         self._rng = random.Random(20260809)
@@ -124,6 +140,10 @@ class _FakeClient:
     @property
     def settings(self) -> Any:  # pragma: no cover -- client_factory is supplied
         raise AssertionError("the verifier supplies client_factory instead")
+
+    def installed_queries(self) -> frozenset[str]:
+        """What the reader's catalog probe sees. Empty means keyset mode."""
+        return self.installed
 
     def _window(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         after = (
@@ -139,6 +159,14 @@ class _FakeClient:
                 break
             picked.append(row)
         return picked
+
+    def _range_window(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """The range contract: EXCLUSIVE lower bound, refusal over clamping."""
+        after = int(params["after_event_seq"])
+        through = int(params["through_event_seq"])
+        if through <= after or through - after > 10_000:
+            return []  # refused: the real GSQL returns nothing, never clamps
+        return [r for r in self.rows if after < r["event_seq"] <= through]
 
     def _shuffled(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         with self._lock:
@@ -158,6 +186,63 @@ class _FakeClient:
             time.sleep(self._rng.random() * self.jitter_s)
         with self._lock:
             self.calls[query_name] = self.calls.get(query_name, 0) + 1
+
+        if query_name == "tfgnn_export_transactions_range":
+            ranged = self._range_window(params)
+            return [
+                {"transaction_rows": self._shuffled(ranged), "rows_returned": len(ranged)}
+            ]
+
+        if query_name == "tfgnn_export_memory_relations_range":
+            ranged = self._range_window(params)
+            relations = [
+                {
+                    "source_id": row["transaction_id"],
+                    "relation_type": relation,
+                    "target_id": _target(row["event_seq"], relation),
+                    "event_seq": row["event_seq"],
+                }
+                for row in ranged
+                for relation in RELATION_TYPES
+            ]
+            return [
+                {
+                    "event_relation_rows": self._shuffled(relations),
+                    "transactions_returned": len(ranged),
+                    "relation_rows_returned": len(relations),
+                }
+            ]
+
+        if query_name == FUSED_QUERY:
+            ranged = self._range_window(params)
+            endpoints = [
+                # No source_id: the fused contract joins by event_seq.
+                {
+                    "event_seq": row["event_seq"],
+                    "relation_type": relation,
+                    "target_id": _target(row["event_seq"], relation),
+                }
+                for row in ranged
+                for relation in RELATION_TYPES
+            ]
+            labels = [
+                # No transaction_id, same maturity subset as the keyset labels
+                # handler below -- the two paths must agree on WHICH rows are
+                # labeled or equivalence would be vacuous.
+                {
+                    "event_seq": row["event_seq"],
+                    contract.LABEL: int(row["event_seq"] % 7 == 0),
+                    "label_available_ts_ms": row["event_ts_ms"] + 86_400_000,
+                }
+                for row in ranged
+                if row["event_seq"] % 3 != 0
+            ]
+            return [
+                {"transaction_rows": self._shuffled(ranged)},
+                {"event_relation_rows": self._shuffled(endpoints)},
+                {"label_rows": self._shuffled(labels)},
+                {"rows_returned": len(ranged), "label_rows_returned": len(labels)},
+            ]
 
         picked = self._window(params)
         last_seq = picked[-1]["event_seq"] if picked else int(params["after_event_seq"])
@@ -323,7 +408,32 @@ def main() -> int:
                 f"peak {source.peak_buffered_rows:,} rows > ceiling {ceiling:,}",
             )
 
-    # ---- a stop past the end of the graph must not become a silent short read
+        # The same window through the range and fused contracts. The expected
+        # stream is STILL the serial keyset one: whatever the probe selects,
+        # the delivered pages must be byte-identical.
+        for mode, installed in (
+            ("range", RANGE_PAIR),
+            ("fused", frozenset({FUSED_QUERY})),
+        ):
+            fake = _FakeClient(rows, installed=installed)
+            source = ParallelRemoteStreamSource(
+                inner=_serial(rows, **window),
+                readers=3,
+                client_factory=lambda fake=fake: fake,  # type: ignore[misc]
+            )
+            got = _flatten(source.pages())
+            result.check(
+                f"{name}: the probe selected the {mode} contract",
+                source._mode == mode,
+                f"selected {source._mode!r}",
+            )
+            _compare(result, f"{name}, {mode} mode, 3 readers", expected, got)
+
+    # ---- a stop past the end of the graph must not become a silent short read.
+    # In ALL THREE modes. This is the regression test for the single-shot fix:
+    # the original range fetch looped `while seen < wanted`, so a chunk ending
+    # past the graph's last row re-issued the same bind, collected the same
+    # partial rows again, and aborted the pass on a cursor that cannot advance.
     rows = _corpus(1, 1_000)
     window = {
         "cutoff_seq": 5_000,
@@ -332,15 +442,20 @@ def main() -> int:
         "page_size": 300,
     }
     expected = _flatten(_serial(rows, **window).pages())
-    fake = _FakeClient(rows)
-    got = _flatten(
-        ParallelRemoteStreamSource(
-            inner=_serial(rows, **window),
-            readers=4,
-            client_factory=lambda: fake,
-        ).pages()
-    )
-    _compare(result, "stop past the end of the graph", expected, got)
+    for mode, installed in (
+        ("keyset", frozenset()),
+        ("range", RANGE_PAIR),
+        ("fused", frozenset({FUSED_QUERY})),
+    ):
+        fake = _FakeClient(rows, installed=installed)
+        got = _flatten(
+            ParallelRemoteStreamSource(
+                inner=_serial(rows, **window),
+                readers=4,
+                client_factory=lambda fake=fake: fake,  # type: ignore[misc]
+            ).pages()
+        )
+        _compare(result, f"stop past the end of the graph, {mode} mode", expected, got)
 
     # ---- the check that makes the design safe -----------------------------
     rows = _corpus(1_000, 2_000, gap_at=1_600)
@@ -381,6 +496,32 @@ def main() -> int:
         "DENSITY VIOLATION" in raised,
         f"raised {raised[:160]!r}",
     )
+
+    # ---- the density tripwire is mode-independent --------------------------
+    # The fused path joins by event_seq inside `_assemble_fused`; a corrupted
+    # sequence must still be refused at delivery, exactly as in keyset mode.
+    for corruption, kwargs, marker in (
+        ("gap", {"gap_at": 1_600}, "1,599"),
+        ("duplicated event_seq", {"duplicate_at": 1_600}, "DENSITY VIOLATION"),
+    ):
+        rows = _corpus(1_000, 2_000, **kwargs)
+        fake = _FakeClient(rows, installed=frozenset({FUSED_QUERY}))
+        raised = ""
+        try:
+            _flatten(
+                ParallelRemoteStreamSource(
+                    inner=_serial(rows, **window),
+                    readers=4,
+                    client_factory=lambda fake=fake: fake,  # type: ignore[misc]
+                ).pages()
+            )
+        except StreamError as exc:
+            raised = str(exc)
+        result.check(
+            f"a {corruption} is refused in fused mode too",
+            marker in raised,
+            f"raised {raised[:160]!r}",
+        )
 
     # ---- a failing reader aborts the pass, it does not shorten it ---------
     class _Breaking(_FakeClient):
@@ -454,11 +595,37 @@ def main() -> int:
         f"{parallel_calls} parallel vs {serial_calls} serial",
     )
 
+    # ---- the fused path issues ONE call per chunk --------------------------
+    fused_client = _FakeClient(rows, installed=frozenset({FUSED_QUERY}))
+    _flatten(
+        ParallelRemoteStreamSource(
+            inner=_serial(rows, **window),
+            readers=4,
+            client_factory=lambda: fused_client,
+        ).pages()
+    )
+    chunk_count = -(-4_000 // 500)
+    fused_calls = sum(fused_client.calls.values())
+    result.check(
+        "fused mode: one call per chunk, plus the alignment probe",
+        fused_calls == chunk_count + 1,
+        f"{fused_calls} calls for {chunk_count} chunks: {fused_client.calls}",
+    )
+    result.check(
+        "fused mode: the labels and relation queries never run",
+        fused_client.calls.get("tfgnn_export_labels_page", 0) == 0
+        and fused_client.calls.get("tfgnn_export_event_relations_page", 0) == 0,
+        f"{fused_client.calls}",
+    )
+
     print()
     if result.failures:
         print(f"FAILED: {len(result.failures)} check(s): {result.failures}")
         return 1
-    print("all checks passed -- the parallel reader is byte-identical to the serial one")
+    print(
+        "all checks passed -- the parallel reader is byte-identical to the "
+        "serial one, in keyset, range and fused mode"
+    )
     return 0
 
 

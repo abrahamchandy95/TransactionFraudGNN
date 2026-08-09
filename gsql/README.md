@@ -108,10 +108,13 @@ does, and why it never touches `schema/`.
 
 ## Installed queries
 
-The v1 installed surface contains 29 queries: 3 operations, 5 dataset-management
-queries, 2 transaction/supervision exports, 11 node exports, 4 relation exports,
-and 4 single-seed temporal operations. Entity-resolution match/unify queries are
-not part of v1.
+The installed surface contains 33 queries: 3 operations, 5 dataset-management
+queries, 1 bootstrap aggregate, 2 transaction/supervision exports, 11 node
+exports, 4 relation exports, 3 range-shaped fill queries (the two range
+variants plus the fused fill page), and 4 single-seed temporal operations.
+`tfgnn.tigergraph.catalog_check` (run by `make check`) asserts this list, the
+CREATE statements, and the INSTALL list agree. Entity-resolution match/unify
+queries are not part of v1.
 The normalized Party/PII topology already supplies shared-identity signals to
 the GNN; entity resolution can be added later as a separately versioned,
 cutoff-safe module if a concrete use case justifies it.
@@ -315,10 +318,11 @@ transaction-ID tie-break controls export order, not causal visibility.
 
 Use separate least-privilege TigerGraph credentials for (1) topology/event
 exports, (2) supervision export and split profiling, and (3) online single-seed
-scoring. The first must not execute `tfgnn_export_labels_page` or
-`tfgnn_profile_temporal_splits` or `tfgnn_supervision_manifest`; the second must
-not execute model-input exports; the online role must not execute either bulk or
-label exports.
+scoring. The first must not execute `tfgnn_export_labels_page`,
+`tfgnn_export_fill_page_range` (it returns label attributes alongside the
+topology), `tfgnn_profile_temporal_splits` or `tfgnn_supervision_manifest`; the
+second must not execute model-input exports; the online role must not execute
+either bulk or label exports.
 Redact opaque Email/Phone/Address/Identity_Document/Device/IP join keys from
 query logs, HTTP traces, dashboards, and explanation responses. Role creation
 is environment-specific deployment administration and is intentionally not

@@ -9,6 +9,7 @@ Run only after creating the query bodies in this order:
   export/exports_nodes.gsql
   export/exports_relations.gsql
   export/exports_range.gsql
+  export/exports_fill_fused.gsql
   serve/temporal_context.gsql
 */
 
@@ -43,6 +44,7 @@ INSTALL QUERY -force
 
   tfgnn_export_transactions_range,
   tfgnn_export_memory_relations_range,
+  tfgnn_export_fill_page_range,
 
   tfgnn_export_event_relations_page,
   tfgnn_export_party_relations_page,

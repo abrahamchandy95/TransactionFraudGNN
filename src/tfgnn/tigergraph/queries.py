@@ -1,4 +1,4 @@
-"""The 30 installed queries: names, parameters, result envelopes, and roles.
+"""The 33 installed queries: names, parameters, result envelopes, and roles.
 
 Every query name in the pipeline resolves through this module. A typo becomes an
 `UnknownQuery` at import-adjacent call time rather than a TigerGraph 404 in the
@@ -189,6 +189,31 @@ _REGISTRY: Final[tuple[Query, ...]] = (
         rows_key="event_relation_rows",
         end_field="relation_rows_returned",
         sort_keys=("event_seq",),
+    ),
+    # The FUSED fill page: transactions + memory endpoints + mature labels in
+    # one range-bounded call, because the three per-page queries select the
+    # same 10,000 vertices three times and the labels need no traversal at all
+    # -- they are attributes on those same vertices. SUPERVISION, not TOPOLOGY:
+    # it reads label attributes, so the topology-export credential must not be
+    # able to run it (production access boundary, gsql/README.md).
+    #
+    # The endpoint and label lists join by event_seq and carry no
+    # transaction_id; only `transaction_rows` needs the documented sort. Probed
+    # at runtime like the range pair: preferred when installed, invisible when
+    # not.
+    Query(
+        "tfgnn_export_fill_page_range",
+        (
+            "after_event_seq",
+            "through_event_seq",
+            "labels_as_of_event_seq",
+            "labels_as_of_ts_ms",
+        ),
+        Role.SUPERVISION,
+        "exports_fill_fused.gsql:112",
+        rows_key="transaction_rows",
+        end_field="rows_returned",
+        sort_keys=("event_seq", "transaction_id"),
     ),
     # -- transactions and supervision ------------------------------------
     Query(

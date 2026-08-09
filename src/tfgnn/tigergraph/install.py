@@ -43,6 +43,11 @@ QUERY_FILES: tuple[str, ...] = (
     # keyset pair -- but they must be CREATED here or the probe can never
     # find them, which is the state this file was in when the reader shipped.
     "gsql/export/exports_range.gsql",
+    # The fused fill page: transactions + memory endpoints + mature labels in
+    # ONE range-bounded call. In its own file because it is SUPERVISION-role --
+    # it reads labels -- and exports_range.gsql is pure topology. Probed at
+    # runtime exactly like the range pair.
+    "gsql/export/exports_fill_fused.gsql",
     "gsql/serve/temporal_context.gsql",
     "gsql/install/install_queries.gsql",
 )
