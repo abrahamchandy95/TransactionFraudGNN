@@ -22,8 +22,16 @@ written; only what was LEARNED from it is.
 
 SAFETY
 ------
-Two rules, because this must not be able to break a run that would otherwise
+Three rules, because this must not be able to break a run that would otherwise
 have succeeded.
+
+0. **`save` takes its payload as `result`, not `bootstrap`.** That reads worse
+   and is deliberate. The window key carries a `bootstrap_impl` field, and while
+   the parameter was named `bootstrap` the call
+   `save(path, bootstrap, **window_key)` bound the same name twice and raised
+   `TypeError` -- at CALL BINDING, so the try/except below could not catch it,
+   on the DEFAULT path, immediately after a ten-hour pre-pass and before a
+   single training step. Caught in review, never shipped. Do not rename it back.
 
 1. **Writing is best-effort.** Any failure warns and continues. A run that
    trains correctly but cannot write its cache is still a correct run.
@@ -54,12 +62,24 @@ def _window_key(
     labels_as_of_seq: int,
     labels_as_of_ts_ms: int,
     drop_columns: tuple[str, ...],
+    bootstrap_impl: str = "remote",
 ) -> dict:
     """Everything that changes what a bootstrap would learn.
 
     `drop_columns` is in here because an ablation control fits a DIFFERENT
     encoder over the same window, and reusing the full-column one would silently
     hand the control the very feature it exists to remove.
+
+    `bootstrap_impl` names the implementation -- "remote" for the walking
+    `bootstrap_remote`, "fast" for `fast_bootstrap`. It is NOT a cosmetic tag.
+    The two produce entity indexes over different id sets (`fast_bootstrap`
+    pages every vertex, `bootstrap_remote` keeps only the window's active ones),
+    and both assign dense ids by `sorted(ids)` then `enumerate`, so the SAME
+    entity gets a DIFFERENT dense id under each. Loading one path's cache on the
+    other would remap every memory row without raising anything -- the exact
+    corruption the window check exists to prevent. An older cache written before
+    this key existed simply mismatches and is re-run, which is the safe
+    direction.
     """
     return {
         "cutoff_seq": cutoff_seq,
@@ -68,6 +88,7 @@ def _window_key(
         "labels_as_of_seq": labels_as_of_seq,
         "labels_as_of_ts_ms": labels_as_of_ts_ms,
         "drop_columns": sorted(drop_columns),
+        "bootstrap_impl": bootstrap_impl,
     }
 
 
@@ -128,17 +149,17 @@ def _plan_from_json(blob: dict) -> SplitPlan:
     return plan
 
 
-def save(path: Path, bootstrap, **window) -> None:
+def save(path: Path, result, **window) -> None:
     """Best-effort. A failure here must never fail a run that is otherwise fine."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format_version": FORMAT_VERSION,
             "window": _window_key(**window),
-            "rows": bootstrap.rows,
-            "index": bootstrap.index,
-            "plan": _plan_to_json(bootstrap.plan),
-            "encoder": _encoder_to_json(bootstrap.encoder),
+            "rows": result.rows,
+            "index": result.index,
+            "plan": _plan_to_json(result.plan),
+            "encoder": _encoder_to_json(result.encoder),
         }
         # Write beside the target and rename, so an interrupted write cannot
         # leave a half-file that a later run would try to load.

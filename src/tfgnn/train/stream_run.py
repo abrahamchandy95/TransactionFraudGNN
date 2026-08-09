@@ -66,11 +66,20 @@ from tfgnn.stream.source import (
     bootstrap_remote,
 )
 from tfgnn.stream import bootstrap_cache
+from tfgnn.stream.fast_bootstrap import fast_bootstrap
 from tfgnn.tigergraph.client import Client
 from tfgnn.train import baselines, metrics
 from tfgnn.train.loop import Trainer, TrainConfig, _bce, prior_logit
 from tfgnn.train.tabular import TabularFit, fit_hgb
 from tfgnn.train.run import ARMS
+
+
+#: Streaming rate used ONLY to project the remote budget when no walking
+#: bootstrap ran to measure it. MEASURED: the two-query bootstrap walk covers
+#: ~465 rows/s on this instance (17.4M rows in ~10.4 h) and a training pass adds
+#: a third query per page, so ~310 rows/s. A projection, never a measurement,
+#: and labelled as such wherever it is printed.
+PROJECTED_STREAM_ROWS_PER_S = 310.0
 
 
 CATEGORICAL = (
@@ -689,6 +698,12 @@ def _train_one_seed(
             "stop_after_seq": args.stop_after_seq,
             "labels_as_of_seq": args.labels_as_of_seq,
             "labels_as_of_ts_ms": args.labels_as_of_ts_ms,
+            # Which implementation produced the encoder and entity index this
+            # result was trained through. The two are equivalent by design and
+            # verified by tfgnn.stream.verify_bootstrap, not by assumption, so
+            # a metrics file that cannot say which one it used is a result that
+            # cannot be reproduced.
+            "bootstrap_impl": "fast" if args.fast_bootstrap else "remote",
         }
 
     payload: dict = {
@@ -1146,6 +1161,10 @@ def run(args: argparse.Namespace) -> dict:
             labels_as_of_seq=args.labels_as_of_seq,
             labels_as_of_ts_ms=args.labels_as_of_ts_ms,
             drop_columns=tuple(dropped_columns),
+            # The two paths assign DIFFERENT dense ids to the same entity, so a
+            # cache written by one must never be loaded by the other. See
+            # bootstrap_cache._window_key.
+            bootstrap_impl="fast" if args.fast_bootstrap else "remote",
         )
 
         bootstrap = None
@@ -1153,8 +1172,25 @@ def run(args: argparse.Namespace) -> dict:
             bootstrap = bootstrap_cache.load(cache_path, **window_key)
 
         bootstrap_started = time.monotonic()
+        # None means "the bootstrap did not walk the stream, so it did not
+        # measure the streaming rate either". Kept separate from
+        # `bootstrap_seconds`, which is always the wall time this step took.
+        measured_pass_seconds: float | None = None
         if bootstrap is not None:
             bootstrap_seconds = 0.0
+        elif args.fast_bootstrap:
+            # OPT-IN. The default path below is untouched.
+            bootstrap = fast_bootstrap(
+                client,
+                cutoff_seq=args.cutoff_seq,
+                start_after_seq=args.start_after_seq,
+                stop_after_seq=args.stop_after_seq,
+                page_size=args.page_size,
+                drop_columns=dropped_columns,
+                quantile_sample_size=(args.quantile_sample_size),
+            )
+            bootstrap_seconds = time.monotonic() - bootstrap_started
+            bootstrap_cache.save(cache_path, bootstrap, **window_key)
         else:
             bootstrap = bootstrap_remote(
                 client,
@@ -1166,6 +1202,8 @@ def run(args: argparse.Namespace) -> dict:
                 quantile_sample_size=(args.quantile_sample_size),
             )
             bootstrap_seconds = time.monotonic() - bootstrap_started
+            # The bootstrap walks 2 queries per page; a training pass walks 3.
+            measured_pass_seconds = bootstrap_seconds * 1.5
             # Written AFTER the pass succeeds, so a crash mid-bootstrap leaves
             # no partial cache. Best-effort: a failure here warns and continues.
             bootstrap_cache.save(cache_path, bootstrap, **window_key)
@@ -1183,8 +1221,25 @@ def run(args: argparse.Namespace) -> dict:
         seed_count = len([v for v in args.seeds.split(",") if v.strip()])
         pages_per_pass = -(-bootstrap.rows // args.page_size)
         passes = seed_count * (args.max_epochs + 1)
-        # The bootstrap walks 2 queries per page; a training pass walks 3.
-        pass_seconds = bootstrap_seconds * 1.5
+        # WHEN NOTHING WALKED THE STREAM, PROJECT INSTEAD OF EXTRAPOLATING.
+        #
+        # `bootstrap_seconds * 1.5` is only a per-pass estimate when the
+        # bootstrap actually paged the window. Under --fast-bootstrap it is a
+        # few minutes of aggregates, and under --reuse-bootstrap it is zero;
+        # multiplying either by 1.5 reports a per-pass cost that is off by two
+        # orders of magnitude, which is worse than no estimate at all.
+        projected = measured_pass_seconds is None
+        pass_seconds = (
+            bootstrap.rows / PROJECTED_STREAM_ROWS_PER_S
+            if projected
+            else measured_pass_seconds
+        )
+        basis = (
+            "PROJECTED from the recorded ~310 rows/s -- no walk happened to "
+            "measure it"
+            if projected
+            else "measured on this instance by the bootstrap pass"
+        )
         # LEAD WITH THE ESTIMATE THAT APPLIES.
         #
         # This block used to print the no-cache worst case as its headline and
@@ -1198,7 +1253,7 @@ def run(args: argparse.Namespace) -> dict:
         worst_case_hours = passes * pass_seconds / 3600
         if replay_covers:
             print(
-                f"\nremote budget:\n"
+                f"\nremote budget ({basis}):\n"
                 f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
                 f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages "
                 f"-- ALREADY PAID, once\n"
@@ -1215,7 +1270,7 @@ def run(args: argparse.Namespace) -> dict:
         else:
             print(
                 f"\nremote budget -- NO CACHE, so every pass re-reads the "
-                f"window over REST:\n"
+                f"window over REST ({basis}):\n"
                 f"  bootstrap        {bootstrap_seconds / 60:.1f} min for "
                 f"{bootstrap.rows:,} rows over {pages_per_pass:,} pages\n"
                 f"  per training pass ~{pass_seconds / 60:.1f} min, "
@@ -1677,6 +1732,25 @@ def main(
     )
 
     parser.add_argument(
+        "--fast-bootstrap",
+        action="store_true",
+        help=(
+            "OFF BY DEFAULT. Learn the entity index, split cuts and encoder "
+            "from server-side aggregates instead of walking the window: the "
+            "node pages for the index (275,774 vertices against 17.4M "
+            "transactions), five page_size=1 point lookups for the cuts, and "
+            "tfgnn_bootstrap_stats for the encoder. Turns a ~10 h pre-pass "
+            "into minutes and needs that query installed. Its GSQL has not "
+            "been executed against a live instance, so run "
+            "`python -m tfgnn.stream.verify_bootstrap` on a small window "
+            "first: it runs both paths and diffs every product. Note the "
+            "entity index is a SUPERSET (every vertex, not only the window's "
+            "active ones), so dense ids differ from the default path and the "
+            "bootstrap cache is keyed by mode -- the two never share one"
+        ),
+    )
+
+    parser.add_argument(
         "--no-tabular",
         action="store_true",
         help=(
@@ -1892,6 +1966,16 @@ def main(
 
     if args.quantile_sample_size < 1:
         parser.error("--quantile-sample-size must be at least 1")
+
+    if args.fast_bootstrap and args.source != "remote":
+        # There is nothing to speed up on the cached path: it reads Parquet
+        # already on disk. Silently ignoring the flag would let someone believe
+        # they had exercised the fast path when they had not.
+        parser.error(
+            f"--fast-bootstrap applies to --source remote only (got "
+            f"{args.source!r}); the cached path reads a local snapshot and "
+            "never runs a bootstrap pass"
+        )
 
     run(args)
 

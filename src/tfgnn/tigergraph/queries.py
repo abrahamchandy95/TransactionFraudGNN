@@ -1,4 +1,4 @@
-"""The 29 installed queries: names, parameters, result envelopes, and roles.
+"""The 30 installed queries: names, parameters, result envelopes, and roles.
 
 Every query name in the pipeline resolves through this module. A typo becomes an
 `UnknownQuery` at import-adjacent call time rather than a TigerGraph 404 in the
@@ -131,6 +131,28 @@ _REGISTRY: Final[tuple[Query, ...]] = (
         ("cutoff_event_seq", "cutoff_ts_ms", "lookback_ms", "hub_degree"),
         Role.TOPOLOGY,
         "dataset_management.gsql:1035",
+    ),
+    # Not a paged export: it returns AGGREGATES, so it declares no rows_key,
+    # cursor or end_field. TOPOLOGY because it reads no label attribute --
+    # `--fast-bootstrap` must not need the supervision credential to fit an
+    # encoder that never sees a label.
+    #
+    # Every parameter is listed even though the GSQL gives four of them
+    # defaults: `Query.bind` refuses a missing name on purpose, because
+    # pyTigerGraph silently substitutes the query's default for a parameter the
+    # caller thought it was setting.
+    Query(
+        "tfgnn_bootstrap_stats",
+        (
+            "after_event_seq",
+            "through_event_seq",
+            "train_end_ts_ms",
+            "amount_sample_target",
+            "amount_sample_max",
+            "max_distinct_per_categorical",
+        ),
+        Role.TOPOLOGY,
+        "bootstrap_stats.gsql:167",
     ),
     # -- transactions and supervision ------------------------------------
     Query(

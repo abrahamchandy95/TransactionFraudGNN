@@ -1,0 +1,657 @@
+/*
+===============================================================================
+Server-side encoder statistics for the streaming bootstrap.
+
+WHAT THIS REPLACES
+------------------
+`tfgnn.stream.source.bootstrap_remote` walks the entire event window over REST
+to learn three things -- the entity index, the split cut timestamps, and the
+train-only `Encoder` -- and the training stream then walks the same window again
+to encode it.  On a 17.4M-row window that is roughly 10h + 13h of pure
+transport, and the first pass ships every row only to reduce it to a few
+kilobytes of aggregates.
+
+This query computes the *encoder* third of that pre-pass in place.  The other
+two thirds already have cheap paths that need no new GSQL:
+
+  entity index  tfgnn_export_cards_page / _merchants_page / _devices_page page
+                the three vertex types directly -- 275,774 vertices against
+                17.4M transactions, 63x less data.
+  split cuts    event_seq is measured dense and gap-free, so the row at window
+                position k is first_seq + k.  `tfgnn_export_transactions_page`
+                with page_size = 1 and after_event_seq = first_seq + k - 1 is a
+                point lookup; five lookups give the five cut timestamps.
+
+Nothing here removes or changes `bootstrap_remote`.  This is the opt-in path.
+
+WHAT IT RETURNS
+---------------
+For the rows selected by (after_event_seq, through_event_seq], optionally
+further bounded above by a half-open `train_end_ts_ms`:
+
+  numeric_stats   one row per numeric feature column: rows_in_range,
+                  value_count (after sentinel filtering), sentinel_count,
+                  sum, sum of squares about zero, sum of squares about the
+                  mean, the mean, min and max.
+  log_stats       the same shape for log1p(amount), the one heavy-tailed
+                  column.
+  amount_sample   a bounded, deterministic sample of RAW amount values, for
+                  rebuilding Encoder.PLE_QUANTILES client-side.
+  *_value_counts  one map per categorical column: value -> occurrence count.
+                  The key set IS the vocabulary.
+
+The columns are exactly `tfgnn.contract.model_feature_columns()`:
+
+  numeric      amount, has_event_location, event_latitude, event_longitude,
+               device_risk_score, ip_risk_score
+  categorical  currency, entry_mode, merchant_category_code
+
+`has_event_location` is BOOL in the schema and DOUBLE 1.0/0.0 here, because
+`EncoderFitter` reads it through `np.asarray(..., dtype=np.float64)` and gets
+1.0/0.0.  `device_risk_score` and `ip_risk_score` drop the value -1 exactly, and
+only those two, matching `load.SENTINEL_NUMERIC`.  `event_latitude` and
+`event_longitude` are NOT sentinel-filtered here, because `EncoderFitter` does
+not filter them either -- `contract.SENTINEL_MASKS` mentions them but the fitter
+never reads it.  Matching the fitter is the contract; matching what looks right
+is not.
+
+THE DEAD-COLUMN RULE IS NOT IMPLEMENTED HERE, DELIBERATELY
+----------------------------------------------------------
+`EncoderFitter.finish` drops a numeric column when `count == 0 or std < 1e-9`
+and a categorical column when it has <= 1 distinct value.  This query returns
+the inputs to that rule (count, the centered sum of squares, min, max, the
+distinct value set) and not the verdict.  A second implementation of the rule
+is a second thing that can disagree; there must be exactly one, and it lives in
+`load.py`.
+
+LEAK CONTROL: WHY A SEQUENCE BOUND IS A TIME BOUND
+--------------------------------------------------
+The encoder must be fitted on TRAINING rows only.  Statistics computed over the
+whole window would let test-period rows decide how training rows are encoded --
+the quiet leak `load.py`'s module docstring is about.
+
+`schema.gsql`'s temporal contract states that `event_seq` is dense from 1 and
+ordered by `(event_ts_ms, transaction_id)`.  `event_ts_ms` is therefore
+non-decreasing in `event_seq`, so the set of rows with
+`event_ts_ms < train_end_ts_ms` is a contiguous PREFIX of the window and can be
+selected by an `event_seq` upper bound.  That is the argument.  It is not
+assumed here; it is checked:
+
+  * `train_end_ts_ms > 0` makes the timestamp ceiling authoritative.  Rows are
+    admitted on `event_ts_ms < train_end_ts_ms`, not on the sequence bound, so
+    a caller whose sequence arithmetic is too generous still gets exactly the
+    train rows.  `rows_after_ts_ceiling` reports how many rows in the sequence
+    range the ceiling rejected.
+  * `train_prefix_violation_MUST_BE_ZERO` fires if any admitted row has a
+    HIGHER `event_seq` than some rejected row.  That is precisely the condition
+    under which a sequence bound and a time bound would select different sets,
+    which is precisely the condition under which this whole approach is unsound.
+  * `range_not_dense_MUST_BE_ZERO` fires if the admitted rows do not form a
+    gap-free sequence run.  `bootstrap_remote` asserts this row by row while
+    paging ("event_seq is not dense at ..."); this is the aggregate form of the
+    same assertion.
+
+`train_end_ts_ms = 0` disables the ceiling and bounds purely by sequence.  That
+mode is for reproducing a known sequence range, not for fitting an encoder.
+
+THE PLE SAMPLE IS A SAMPLE, AND THE TWO PATHS WILL NOT AGREE BIT FOR BIT
+------------------------------------------------------------------------
+`Encoder.PLE_QUANTILES` is a 13-point tail-dense grid and `EncoderFitter` builds
+it with `np.unique(np.quantile(reservoir, PLE_QUANTILES))` over a bounded
+reservoir -- 250,000 raw `amount` values by default, drawn with
+`np.random.default_rng(42)`.  That reservoir cannot be reproduced server-side:
+it depends on NumPy's generator, on page boundaries, and on row arrival order.
+
+What this query returns instead is a sample of the SAME SIZE drawn by a
+deterministic hash of `event_seq`:
+
+    accept row  iff  (event_seq * 2654435761) % 1000000 < accept_per_million
+
+2654435761 is odd and not divisible by 5, so it is coprime to 10^6 and
+k -> k*A mod 10^6 is a bijection on Z_10^6.  Consecutive sequence numbers land
+435,761 apart modulo 10^6, so the accepted set is a Weyl (low-discrepancy)
+selection rather than a run of neighbours: it is spread across the whole train
+prefix by construction, and it is identical on every re-run.
+
+Consequence, stated rather than discovered later: the PLE edges from this path
+and from `bootstrap_remote` are statistically equivalent but NOT identical.
+Both estimate the same quantiles from a 250k sample, so both carry the same
+sampling error -- at q = 0.001 with n = 250,000 the estimate sits near the true
+0.087%-0.113% quantile either way.  A verification run must compare PLE edges
+with a tolerance, and must compare mean/std/vocabulary exactly.
+
+MOMENTS ARE COMPUTED IN TWO PASSES, ON PURPOSE
+-----------------------------------------------
+`_RunningMoments` accumulates `m2 = sum((x - mean)^2)` by Welford merge and is
+numerically exact.  Recovering that from `sum` and `sum of squares` costs
+significant digits by cancellation, and `event_latitude` (mean ~39, std ~5) is
+exactly the shape where it hurts.  So pass A computes the count and the sum,
+the mean is materialised between the passes, and pass B accumulates the squared
+deviations about that mean directly.  The uncentered sum of squares is returned
+as well, so the client can cross-check the two and see the cancellation for
+itself.  Two scans of a bounded, resident vertex set is a cheap price for it.
+
+BOUNDS AND WHAT HAPPENS WHEN THEY ARE HIT
+------------------------------------------
+  max_distinct_per_categorical (default 4,096)
+      The value map is accumulated IN FULL.  Nothing is truncated -- a silently
+      shortened vocabulary would map real categories to <unk> and would not
+      raise anywhere.  When a column exceeds the cap,
+      `categorical_vocabulary_overflow_MUST_BE_ZERO` becomes non-zero and the
+      client must refuse to build an encoder from the response.  Note the
+      honest limitation: this is a refusal AFTER accumulation, not a bound ON
+      it.  Server memory is proportional to true distinct cardinality, so a
+      column that is unexpectedly high-cardinality can exhaust memory before
+      the check runs.  Measured cardinalities for this corpus are tiny
+      (`currency` is constant "", `entry_mode` is 3, `merchant_category_code`
+      is a few hundred), which is what makes that acceptable here.
+
+  amount_sample_max (default 600,000)
+      The hash sample has a target, not an exact size; its size is binomial
+      around `amount_sample_target` with a spread of a few hundred at 250k.
+      Exceeding `amount_sample_max` sets `amount_sample_over_cap_MUST_BE_ZERO`.
+      The sample is still returned; the flag is the refusal signal.
+
+  amount_sample_target = 0
+      Disables sampling entirely and returns an empty list.  Use it when only
+      the moments are wanted.
+
+This query reads no label attribute and is safe for the topology-export role.
+It writes nothing.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_bootstrap_stats(
+    UINT after_event_seq,
+    UINT through_event_seq,
+    UINT train_end_ts_ms = 0,
+    INT amount_sample_target = 250000,
+    INT amount_sample_max = 600000,
+    INT max_distinct_per_categorical = 4096
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* One row per feature column.  `centered_sum_of_squares` is the authoritative
+     m2; `value_sum_of_squares` is about zero and is the cross-check. */
+  TYPEDEF TUPLE<
+      STRING column_name,
+      INT rows_in_range,
+      INT value_count,
+      INT sentinel_count,
+      DOUBLE value_sum,
+      DOUBLE value_sum_of_squares,
+      DOUBLE centered_sum_of_squares,
+      DOUBLE mean,
+      DOUBLE min_value,
+      DOUBLE max_value
+  > NumericStatRow;
+
+  ListAccum<NumericStatRow> @@numeric_stats;
+  ListAccum<NumericStatRow> @@log_stats;
+  ListAccum<DOUBLE> @@amount_sample;
+
+  /* Value -> count.  The key set is the vocabulary; the counts are free and
+     make a disagreement between the two paths diagnosable instead of merely
+     visible.  One map per column rather than one composite map, because a
+     "column|value" key is ambiguous the day a category contains a pipe. */
+  MapAccum<STRING, SumAccum<INT>> @@currency_value_counts;
+  MapAccum<STRING, SumAccum<INT>> @@entry_mode_value_counts;
+  MapAccum<STRING, SumAccum<INT>> @@merchant_category_code_value_counts;
+
+  /* -- window control -------------------------------------------------- */
+  SumAccum<INT>  @@rows_in_range;
+  SumAccum<INT>  @@rows_after_ts_ceiling;
+  MinAccum<UINT> @@min_event_seq, @@min_event_ts_ms;
+  MaxAccum<UINT> @@max_event_seq, @@max_event_ts_ms;
+  MinAccum<UINT> @@min_rejected_event_seq;
+  MaxAccum<UINT> @@max_rejected_event_seq;
+
+  /* -- amount (heavy-tailed: raw moments, log moments, PLE sample) ------ */
+  SumAccum<INT>    @@amount_count;
+  SumAccum<DOUBLE> @@amount_sum, @@amount_sum_sq, @@amount_ssd;
+  MinAccum<DOUBLE> @@amount_min;
+  MaxAccum<DOUBLE> @@amount_max;
+  SumAccum<DOUBLE> @@amount_log_sum, @@amount_log_sum_sq, @@amount_log_ssd;
+  MinAccum<DOUBLE> @@amount_log_min;
+  MaxAccum<DOUBLE> @@amount_log_max;
+  SumAccum<INT>    @@amount_negative_count;
+
+  /* -- has_event_location (BOOL, read as 1.0/0.0) ----------------------- */
+  SumAccum<INT>    @@location_count;
+  SumAccum<DOUBLE> @@location_sum, @@location_sum_sq, @@location_ssd;
+  MinAccum<DOUBLE> @@location_min;
+  MaxAccum<DOUBLE> @@location_max;
+
+  /* -- event_latitude / event_longitude (no sentinel filter) ------------ */
+  SumAccum<INT>    @@latitude_count;
+  SumAccum<DOUBLE> @@latitude_sum, @@latitude_sum_sq, @@latitude_ssd;
+  MinAccum<DOUBLE> @@latitude_min;
+  MaxAccum<DOUBLE> @@latitude_max;
+
+  SumAccum<INT>    @@longitude_count;
+  SumAccum<DOUBLE> @@longitude_sum, @@longitude_sum_sq, @@longitude_ssd;
+  MinAccum<DOUBLE> @@longitude_min;
+  MaxAccum<DOUBLE> @@longitude_max;
+
+  /* -- device_risk_score / ip_risk_score (drop exactly -1) -------------- */
+  SumAccum<INT>    @@device_risk_count;
+  SumAccum<DOUBLE> @@device_risk_sum, @@device_risk_sum_sq, @@device_risk_ssd;
+  MinAccum<DOUBLE> @@device_risk_min;
+  MaxAccum<DOUBLE> @@device_risk_max;
+
+  SumAccum<INT>    @@ip_risk_count;
+  SumAccum<DOUBLE> @@ip_risk_sum, @@ip_risk_sum_sq, @@ip_risk_ssd;
+  MinAccum<DOUBLE> @@ip_risk_min;
+  MaxAccum<DOUBLE> @@ip_risk_max;
+
+  /* -- sentinels -------------------------------------------------------- */
+  SumAccum<INT> @@invalid_parameters;
+  SumAccum<INT> @@empty_range;
+  SumAccum<INT> @@range_not_dense;
+  SumAccum<INT> @@train_prefix_violation;
+  SumAccum<INT> @@categorical_vocabulary_overflow;
+  SumAccum<INT> @@amount_sample_over_cap;
+
+  /* Locals are declared here, before the first SELECT, and ASSIGNED between the
+     passes.  Declaring them mid-body would work, but this ordering is the one
+     the rest of gsql/ already uses and is the one known to install. */
+  DOUBLE amount_mean = 0.0;
+  DOUBLE amount_log_mean = 0.0;
+  DOUBLE location_mean = 0.0;
+  DOUBLE latitude_mean = 0.0;
+  DOUBLE longitude_mean = 0.0;
+  DOUBLE device_risk_mean = 0.0;
+  DOUBLE ip_risk_mean = 0.0;
+
+  UINT sample_modulus = 1000000;
+  UINT sample_multiplier = 2654435761;
+  UINT sample_accept_per_million = 0;
+  UINT sample_target = 0;
+
+  UINT reported_min_event_seq = 0;
+  UINT reported_min_event_ts_ms = 0;
+  UINT reported_min_rejected_event_seq = 0;
+  UINT reported_max_rejected_event_seq = 0;
+  UINT sequence_span = 0;
+  INT amount_sample_size = 0;
+  DOUBLE natural_log_probe = 0.0;
+  /* Row count as UINT.  Every comparison and division it takes part in has a
+     UINT operand on the other side, and a signed/unsigned mix is the kind of
+     thing that either warns, promotes, or wraps depending on the build. */
+  UINT admitted_rows = 0;
+
+  DOUBLE amount_min_out = 0.0;
+  DOUBLE amount_log_min_out = 0.0;
+  DOUBLE location_min_out = 0.0;
+  DOUBLE latitude_min_out = 0.0;
+  DOUBLE longitude_min_out = 0.0;
+  DOUBLE device_risk_min_out = 0.0;
+  DOUBLE ip_risk_min_out = 0.0;
+
+  DOUBLE amount_max_out = 0.0;
+  DOUBLE amount_log_max_out = 0.0;
+  DOUBLE location_max_out = 0.0;
+  DOUBLE latitude_max_out = 0.0;
+  DOUBLE longitude_max_out = 0.0;
+  DOUBLE device_risk_max_out = 0.0;
+  DOUBLE ip_risk_max_out = 0.0;
+
+  IF through_event_seq == 0
+     OR after_event_seq >= through_event_seq
+     OR amount_sample_target < 0
+     OR amount_sample_max < amount_sample_target
+     OR max_distinct_per_categorical < 1 THEN
+    @@invalid_parameters += 1;
+  END;
+
+  IF amount_sample_target > 0 THEN
+    sample_target = amount_sample_target;
+  END;
+
+  /* =====================================================================
+     PASS A -- counts, sums, uncentered sums of squares, extrema, vocabulary.
+     The timestamp ceiling, when supplied, is what admits a row.  The sequence
+     range is the outer bound and the paging contract; the ceiling is what makes
+     the admitted set exactly the training rows.
+     ===================================================================== */
+  TrainRows = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq > after_event_seq
+        AND t.event_seq <= through_event_seq
+        AND (train_end_ts_ms == 0 OR t.event_ts_ms < train_end_ts_ms)
+      POST-ACCUM (t)
+        @@rows_in_range += 1,
+        @@min_event_seq += t.event_seq,
+        @@max_event_seq += t.event_seq,
+        @@min_event_ts_ms += t.event_ts_ms,
+        @@max_event_ts_ms += t.event_ts_ms,
+
+        /* amount -- raw */
+        @@amount_count += 1,
+        @@amount_sum += t.amount,
+        @@amount_sum_sq += t.amount * t.amount,
+        @@amount_min += t.amount,
+        @@amount_max += t.amount,
+
+        /* amount -- log space.  EncoderFitter computes
+           log1p(clip(amount, 0, None)), so a negative amount contributes
+           exactly 0.0, not a NaN.  GSQL has no log1p; log(1.0 + v) differs
+           from log1p(v) by at most a rounding unit at these magnitudes
+           (amount has mean ~114.6), and the difference is absolute, not
+           relative, so it cannot move a sum. */
+        IF t.amount > 0.0 THEN
+          @@amount_log_sum += log(1.0 + t.amount),
+          @@amount_log_sum_sq += log(1.0 + t.amount) * log(1.0 + t.amount),
+          @@amount_log_min += log(1.0 + t.amount),
+          @@amount_log_max += log(1.0 + t.amount)
+        ELSE
+          @@amount_log_min += 0.0,
+          @@amount_log_max += 0.0,
+          IF t.amount < 0.0 THEN
+            @@amount_negative_count += 1
+          END
+        END,
+
+        /* has_event_location -- BOOL widened to 1.0/0.0 */
+        @@location_count += 1,
+        IF t.has_event_location THEN
+          @@location_sum += 1.0,
+          @@location_sum_sq += 1.0,
+          @@location_min += 1.0,
+          @@location_max += 1.0
+        ELSE
+          @@location_min += 0.0,
+          @@location_max += 0.0
+        END,
+
+        /* event_latitude / event_longitude -- every row, no sentinel */
+        @@latitude_count += 1,
+        @@latitude_sum += t.event_latitude,
+        @@latitude_sum_sq += t.event_latitude * t.event_latitude,
+        @@latitude_min += t.event_latitude,
+        @@latitude_max += t.event_latitude,
+
+        @@longitude_count += 1,
+        @@longitude_sum += t.event_longitude,
+        @@longitude_sum_sq += t.event_longitude * t.event_longitude,
+        @@longitude_min += t.event_longitude,
+        @@longitude_max += t.event_longitude,
+
+        /* risk scores -- -1 means UNAVAILABLE and is excluded from the
+           moments, exactly as load.SENTINEL_NUMERIC does.  -1.0 is exactly
+           representable, so the equality compare matches NumPy's. */
+        IF t.device_risk_score != -1.0 THEN
+          @@device_risk_count += 1,
+          @@device_risk_sum += t.device_risk_score,
+          @@device_risk_sum_sq += t.device_risk_score * t.device_risk_score,
+          @@device_risk_min += t.device_risk_score,
+          @@device_risk_max += t.device_risk_score
+        END,
+        IF t.ip_risk_score != -1.0 THEN
+          @@ip_risk_count += 1,
+          @@ip_risk_sum += t.ip_risk_score,
+          @@ip_risk_sum_sq += t.ip_risk_score * t.ip_risk_score,
+          @@ip_risk_min += t.ip_risk_score,
+          @@ip_risk_max += t.ip_risk_score
+        END,
+
+        /* categorical vocabularies.  "" is a legitimate value (currency is
+           measured constant ""), so no row is skipped. */
+        @@currency_value_counts += (t.currency -> 1),
+        @@entry_mode_value_counts += (t.entry_mode -> 1),
+        @@merchant_category_code_value_counts
+            += (t.merchant_category_code -> 1);
+
+  /* Rows inside the sequence range that the timestamp ceiling rejected.  Their
+     sequence extent is what proves the ceiling cut a prefix and not a hole. */
+  RejectedRows = SELECT t FROM Payment_Transaction:t
+      WHERE train_end_ts_ms > 0
+        AND t.event_seq > after_event_seq
+        AND t.event_seq <= through_event_seq
+        AND t.event_ts_ms >= train_end_ts_ms
+      POST-ACCUM (t)
+        @@rows_after_ts_ceiling += 1,
+        @@min_rejected_event_seq += t.event_seq,
+        @@max_rejected_event_seq += t.event_seq;
+
+  /* -- means, materialised between the passes --------------------------- */
+  IF @@amount_count > 0 THEN
+    amount_mean = @@amount_sum / @@amount_count;
+    amount_log_mean = @@amount_log_sum / @@amount_count;
+  END;
+  IF @@location_count > 0 THEN
+    location_mean = @@location_sum / @@location_count;
+  END;
+  IF @@latitude_count > 0 THEN
+    latitude_mean = @@latitude_sum / @@latitude_count;
+  END;
+  IF @@longitude_count > 0 THEN
+    longitude_mean = @@longitude_sum / @@longitude_count;
+  END;
+  IF @@device_risk_count > 0 THEN
+    device_risk_mean = @@device_risk_sum / @@device_risk_count;
+  END;
+  IF @@ip_risk_count > 0 THEN
+    ip_risk_mean = @@ip_risk_sum / @@ip_risk_count;
+  END;
+
+  /* -- PLE sampling rate, now that the row count is known ---------------- */
+  admitted_rows = @@rows_in_range;
+  IF sample_target > 0 AND admitted_rows > 0 THEN
+    sample_accept_per_million = sample_modulus;
+    IF admitted_rows > sample_target THEN
+      /* sample_modulus * sample_target is at most 1e6 * 6e5 = 6e11, well
+         inside UINT64. */
+      sample_accept_per_million =
+          (sample_modulus * sample_target) / admitted_rows;
+      IF sample_accept_per_million < 1 THEN
+        sample_accept_per_million = 1;
+      END;
+    END;
+  END;
+
+  /* =====================================================================
+     PASS B -- squared deviations about the mean, and the PLE sample.
+     Same predicate as pass A, so the two passes see the same set.
+     ===================================================================== */
+  CenteredRows = SELECT t FROM Payment_Transaction:t
+      WHERE t.event_seq > after_event_seq
+        AND t.event_seq <= through_event_seq
+        AND (train_end_ts_ms == 0 OR t.event_ts_ms < train_end_ts_ms)
+      POST-ACCUM (t)
+        @@amount_ssd += (t.amount - amount_mean) * (t.amount - amount_mean),
+        IF t.amount > 0.0 THEN
+          @@amount_log_ssd += (log(1.0 + t.amount) - amount_log_mean)
+                            * (log(1.0 + t.amount) - amount_log_mean)
+        ELSE
+          @@amount_log_ssd += amount_log_mean * amount_log_mean
+        END,
+
+        IF t.has_event_location THEN
+          @@location_ssd += (1.0 - location_mean) * (1.0 - location_mean)
+        ELSE
+          @@location_ssd += location_mean * location_mean
+        END,
+
+        @@latitude_ssd += (t.event_latitude - latitude_mean)
+                        * (t.event_latitude - latitude_mean),
+        @@longitude_ssd += (t.event_longitude - longitude_mean)
+                         * (t.event_longitude - longitude_mean),
+
+        IF t.device_risk_score != -1.0 THEN
+          @@device_risk_ssd += (t.device_risk_score - device_risk_mean)
+                             * (t.device_risk_score - device_risk_mean)
+        END,
+        IF t.ip_risk_score != -1.0 THEN
+          @@ip_risk_ssd += (t.ip_risk_score - ip_risk_mean)
+                         * (t.ip_risk_score - ip_risk_mean)
+        END,
+
+        /* Deterministic Weyl selection on the dense sequence.  Reproducible
+           across runs, machines, and partition layouts; independent of merge
+           order, which ListAccum does not guarantee anyway. */
+        IF sample_accept_per_million > 0
+           AND ((t.event_seq * sample_multiplier) % sample_modulus)
+               < sample_accept_per_million THEN
+          @@amount_sample += t.amount
+        END;
+
+  /* -- sentinels -------------------------------------------------------- */
+  IF admitted_rows == 0 THEN
+    @@empty_range += 1;
+  ELSE
+    sequence_span = @@max_event_seq - @@min_event_seq + 1;
+    IF sequence_span != admitted_rows THEN
+      @@range_not_dense += 1;
+    END;
+  END;
+
+  /* A sequence bound and a time bound select the same set only if every
+     admitted row precedes every rejected one.  This is the assumption the
+     whole server-side path rests on, checked rather than asserted. */
+  IF @@rows_in_range > 0 AND @@rows_after_ts_ceiling > 0 THEN
+    IF @@max_event_seq > @@min_rejected_event_seq THEN
+      @@train_prefix_violation += 1;
+    END;
+  END;
+
+  IF @@currency_value_counts.size() > max_distinct_per_categorical
+     OR @@entry_mode_value_counts.size() > max_distinct_per_categorical
+     OR @@merchant_category_code_value_counts.size()
+        > max_distinct_per_categorical THEN
+    @@categorical_vocabulary_overflow += 1;
+  END;
+
+  amount_sample_size = @@amount_sample.size();
+  natural_log_probe = log(2.718281828459045);
+  IF amount_sample_size > amount_sample_max THEN
+    @@amount_sample_over_cap += 1;
+  END;
+
+  /* -- MinAccum/MaxAccum identities are +inf/-inf; report 0 on an empty set
+        rather than serialising an identity, matching tfgnn_snapshot_manifest. */
+  reported_min_event_seq = @@min_event_seq;
+  reported_min_event_ts_ms = @@min_event_ts_ms;
+  IF @@rows_in_range == 0 THEN
+    reported_min_event_seq = 0;
+    reported_min_event_ts_ms = 0;
+  END;
+
+  reported_min_rejected_event_seq = @@min_rejected_event_seq;
+  reported_max_rejected_event_seq = @@max_rejected_event_seq;
+  IF @@rows_after_ts_ceiling == 0 THEN
+    reported_min_rejected_event_seq = 0;
+    reported_max_rejected_event_seq = 0;
+  END;
+
+  IF @@amount_count > 0 THEN
+    amount_min_out = @@amount_min;
+    amount_max_out = @@amount_max;
+    amount_log_min_out = @@amount_log_min;
+    amount_log_max_out = @@amount_log_max;
+  END;
+  IF @@location_count > 0 THEN
+    location_min_out = @@location_min;
+    location_max_out = @@location_max;
+  END;
+  IF @@latitude_count > 0 THEN
+    latitude_min_out = @@latitude_min;
+    latitude_max_out = @@latitude_max;
+  END;
+  IF @@longitude_count > 0 THEN
+    longitude_min_out = @@longitude_min;
+    longitude_max_out = @@longitude_max;
+  END;
+  IF @@device_risk_count > 0 THEN
+    device_risk_min_out = @@device_risk_min;
+    device_risk_max_out = @@device_risk_max;
+  END;
+  IF @@ip_risk_count > 0 THEN
+    ip_risk_min_out = @@ip_risk_min;
+    ip_risk_max_out = @@ip_risk_max;
+  END;
+
+  /* -- assemble.  List order is NOT a contract; the client keys on
+        column_name and applies its own column ordering, because
+        Encoder.numeric/.categorical order comes from
+        contract.model_feature_columns() and nothing else may set it. */
+  @@numeric_stats += NumericStatRow(
+      "amount", @@rows_in_range, @@amount_count,
+      @@rows_in_range - @@amount_count,
+      @@amount_sum, @@amount_sum_sq, @@amount_ssd, amount_mean,
+      amount_min_out, amount_max_out);
+  @@numeric_stats += NumericStatRow(
+      "has_event_location", @@rows_in_range, @@location_count,
+      @@rows_in_range - @@location_count,
+      @@location_sum, @@location_sum_sq, @@location_ssd, location_mean,
+      location_min_out, location_max_out);
+  @@numeric_stats += NumericStatRow(
+      "event_latitude", @@rows_in_range, @@latitude_count,
+      @@rows_in_range - @@latitude_count,
+      @@latitude_sum, @@latitude_sum_sq, @@latitude_ssd, latitude_mean,
+      latitude_min_out, latitude_max_out);
+  @@numeric_stats += NumericStatRow(
+      "event_longitude", @@rows_in_range, @@longitude_count,
+      @@rows_in_range - @@longitude_count,
+      @@longitude_sum, @@longitude_sum_sq, @@longitude_ssd, longitude_mean,
+      longitude_min_out, longitude_max_out);
+  @@numeric_stats += NumericStatRow(
+      "device_risk_score", @@rows_in_range, @@device_risk_count,
+      @@rows_in_range - @@device_risk_count,
+      @@device_risk_sum, @@device_risk_sum_sq, @@device_risk_ssd,
+      device_risk_mean, device_risk_min_out, device_risk_max_out);
+  @@numeric_stats += NumericStatRow(
+      "ip_risk_score", @@rows_in_range, @@ip_risk_count,
+      @@rows_in_range - @@ip_risk_count,
+      @@ip_risk_sum, @@ip_risk_sum_sq, @@ip_risk_ssd, ip_risk_mean,
+      ip_risk_min_out, ip_risk_max_out);
+
+  @@log_stats += NumericStatRow(
+      "amount", @@rows_in_range, @@amount_count, 0,
+      @@amount_log_sum, @@amount_log_sum_sq, @@amount_log_ssd,
+      amount_log_mean, amount_log_min_out, amount_log_max_out);
+
+  PRINT "TransactionFraud_GNN_bootstrap_stats_v1" AS contract_version,
+        after_event_seq AS after_event_seq,
+        through_event_seq AS through_event_seq,
+        train_end_ts_ms AS train_end_ts_ms;
+
+  PRINT @@rows_in_range AS rows_in_range,
+        reported_min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq,
+        reported_min_event_ts_ms AS min_event_ts_ms,
+        @@max_event_ts_ms AS max_event_ts_ms,
+        @@rows_after_ts_ceiling AS rows_after_ts_ceiling,
+        reported_min_rejected_event_seq AS min_rejected_event_seq,
+        reported_max_rejected_event_seq AS max_rejected_event_seq;
+
+  PRINT @@numeric_stats AS numeric_stats,
+        @@log_stats AS log_stats;
+
+  PRINT @@currency_value_counts AS currency_value_counts,
+        @@entry_mode_value_counts AS entry_mode_value_counts,
+        @@merchant_category_code_value_counts
+          AS merchant_category_code_value_counts;
+
+  PRINT @@amount_sample AS amount_sample;
+  PRINT amount_sample_size AS amount_sample_size,
+        amount_sample_target AS amount_sample_target,
+        sample_accept_per_million AS amount_sample_accept_per_million,
+        sample_modulus AS amount_sample_modulus,
+        sample_multiplier AS amount_sample_multiplier;
+
+  /* If this instance's log() were base 10 rather than natural, every log-space
+     statistic would be off by a factor of ln(10) and nothing else would say so.
+     One number makes that impossible to miss. */
+  PRINT natural_log_probe AS natural_log_probe_MUST_BE_ONE,
+        @@amount_negative_count AS amount_negative_count;
+
+  PRINT @@invalid_parameters AS invalid_parameters_MUST_BE_ZERO,
+        @@empty_range AS empty_range_MUST_BE_ZERO,
+        @@range_not_dense AS range_not_dense_MUST_BE_ZERO,
+        @@train_prefix_violation AS train_prefix_violation_MUST_BE_ZERO,
+        @@categorical_vocabulary_overflow
+          AS categorical_vocabulary_overflow_MUST_BE_ZERO,
+        @@amount_sample_over_cap AS amount_sample_over_cap_MUST_BE_ZERO;
+}

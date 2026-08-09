@@ -126,6 +126,56 @@ MAX_REPLAY_ROWS    ?= 20000000
 BOOTSTRAP_CACHE    ?= artifacts/bootstrap_cache.json
 REUSE_BOOTSTRAP    ?=
 
+# --- `make verify-bootstrap` ------------------------------------------------
+# The server-side bootstrap replaces that ~8-hour pre-pass with a handful of
+# aggregate queries. Its GSQL was written against an instance nobody could
+# reach, so nothing about it is proven until this target says so.
+#
+# The window defaults to the 30k-row smoke slice, NOT to the training window:
+# it costs ~2 minutes instead of ~21 hours, and agreement on it is necessary
+# rather than sufficient. `make verify-bootstrap-full` runs the real window,
+# and REFERENCE_CACHE lets the slow side be paid once instead of once per
+# verification (refused unless its window key matches this run exactly).
+#
+# EXPECT TWO FINDINGS ON THE FIRST RUN, and decide about them rather than
+# flagging them away:
+#   index.<type>.dense_ids   the fast index comes from the node pages, so it is
+#                            a SUPERSET and every dense id shifts. Harmless
+#                            inside one run, corrupting across a checkpoint or
+#                            a --reuse-bootstrap cache written by the other
+#                            path. ALLOW_INDEX_PERMUTATION=1 accepts it.
+#   encoder.ple_edges        the fast path computes exact population quantiles
+#                            where the reference samples a seeded 250k
+#                            reservoir. Better, and different.
+#                            PLE_MODE=tolerant accepts a grid that agrees in
+#                            RANK on the sampled rows and says so in the
+#                            verdict.
+# Both flags are off by default because each one changes what "AGREE" means.
+VERIFY_START_AFTER_SEQ  ?= 38749422
+VERIFY_STOP_AFTER_SEQ   ?= 38779423
+VERIFY_OUT              ?= artifacts/verify_bootstrap.json
+VERIFY_SAMPLE_ROWS      ?= 64
+PLE_MODE                ?= strict
+ALLOW_INDEX_PERMUTATION ?=
+REFERENCE_CACHE         ?=
+# EMPTY, and not $(CONTROLS), on purpose: the ablation control fits a DIFFERENT
+# encoder, so it is a separate verification --
+#     make verify-bootstrap VERIFY_DROP_COLUMNS=amount
+# Verifying the control by default would leave the encoder the headline run
+# actually uses unverified.
+VERIFY_DROP_COLUMNS     ?=
+
+VERIFY_FLAGS = --cutoff-seq $(CUTOFF_SEQ) \
+               --start-after-seq $(VERIFY_START_AFTER_SEQ) \
+               --stop-after-seq $(VERIFY_STOP_AFTER_SEQ) \
+               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
+               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) \
+               --page-size $(PAGE_SIZE) --sample-rows $(VERIFY_SAMPLE_ROWS) \
+               --ple-mode $(PLE_MODE) --json $(VERIFY_OUT) \
+               $(if $(ALLOW_INDEX_PERMUTATION),--allow-index-permutation,) \
+               $(if $(REFERENCE_CACHE),--reference-cache $(REFERENCE_CACHE) --save-reference,) \
+               $(if $(VERIFY_DROP_COLUMNS),--drop-columns "$(VERIFY_DROP_COLUMNS)",)
+
 # Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
 RUN := PYTHONPATH=src $(PYTHON) -m
 
@@ -147,7 +197,7 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control check results report client digest serve-latency ping env install-queries probe export help
+.PHONY: all train smoke control verify-bootstrap verify-bootstrap-full check results report client digest serve-latency ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -199,6 +249,46 @@ smoke:
 # means anything. See docs/RESULTS.md before quoting any number.
 control:
 	$(MAKE) train CONTROLS=$(CONTROLS)
+
+# ----------------------------------------------------------------------
+# VERIFICATION
+# ----------------------------------------------------------------------
+
+# THE GATE ON THE FAST BOOTSTRAP. Runs bootstrap_remote AND fast_bootstrap
+# against the same live window and diffs all three products they produce --
+# the entity index, the split plan, and the encoder -- field by field.
+#
+# The encoder check ends in the only test that settles the question: both
+# encoders transform the SAME sampled rows and the two feature matrices are
+# compared column by column. Equal means and equal vocabularies with the
+# columns in a different order would pass every statistical check and hand the
+# model a silently permuted input; that comparison is what catches it.
+#
+# Exit codes are the interface, so this is usable in a script:
+#     0  AGREE       nothing that reaches a model differs
+#     1  DIFFER      a listed field would change the model's input
+#     2  UNVERIFIED  the comparison did not run (GSQL not installed, no
+#                    connection, an implementation raised). NOT a pass.
+#
+# ~2 minutes on the default smoke window. Run `make verify-bootstrap-full`
+# before any number produced with --fast-bootstrap is quoted.
+verify-bootstrap:
+	@mkdir -p $(dir $(VERIFY_OUT))
+	$(RUN) tfgnn.stream.verify_bootstrap $(VERIFY_FLAGS) $(ARGS)
+
+# The real 397-day window. The reference side is a ~10-hour walk, so it is
+# cached: the first run pays it, later runs reuse it via REFERENCE_CACHE and
+# only re-run the fast side. Log it -- this one is long enough that the
+# scrollback will not survive.
+verify-bootstrap-full:
+	@mkdir -p $(dir $(VERIFY_OUT))
+	@set -o pipefail; PYTHONUNBUFFERED=1 $(MAKE) --no-print-directory \
+	  verify-bootstrap \
+	  VERIFY_START_AFTER_SEQ=$(START_AFTER_SEQ) \
+	  VERIFY_STOP_AFTER_SEQ=$(STOP_AFTER_SEQ) \
+	  REFERENCE_CACHE=$(if $(REFERENCE_CACHE),$(REFERENCE_CACHE),$(BOOTSTRAP_CACHE)) \
+	  VERIFY_OUT=artifacts/verify_bootstrap_full.json \
+	  ARGS="$(ARGS)" 2>&1 | tee artifacts/verify_bootstrap_full.log
 
 # ----------------------------------------------------------------------
 # INSPECTION
@@ -358,6 +448,12 @@ help:
 	@echo "make train      training only -- no summary, no charts"
 	@echo "make smoke      30k-row live-stream wiring check"
 	@echo "make control    same run with 'amount' dropped -- must collapse"
+	@echo "make verify-bootstrap       diff fast_bootstrap against bootstrap_remote"
+	@echo "                            on the 30k smoke window (~2 min). Exits 1 on"
+	@echo "                            any difference that reaches the model, 2 if"
+	@echo "                            the comparison could not be made at all"
+	@echo "make verify-bootstrap-full  the same diff on the real 397-day window,"
+	@echo "                            reusing $(BOOTSTRAP_CACHE) for the slow side"
 	@echo "make check      interpreter, deps, CUDA and TigerGraph auth"
 	@echo "make results    re-summarize the metrics JSON already in $(OUT)"
 	@echo "make report     re-chart the metrics JSON already in $(OUT)"

@@ -31,6 +31,10 @@ from tfgnn.tigergraph.client import Client
 QUERY_FILES: tuple[str, ...] = (
     "gsql/validate/operations.gsql",
     "gsql/validate/dataset_management.gsql",
+    # Standalone on purpose. It is the only query that uses the GSQL math
+    # library (log), so a compile failure there must not take the export
+    # surface down with it -- without --fast-bootstrap nothing calls it.
+    "gsql/validate/bootstrap_stats.gsql",
     "gsql/export/exports_transactions.gsql",
     "gsql/export/exports_nodes.gsql",
     "gsql/export/exports_relations.gsql",

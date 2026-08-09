@@ -4,6 +4,7 @@ Compile and expose the complete TransactionFraud_GNN installed-query surface.
 Run only after creating the query bodies in this order:
   validate/operations.gsql
   validate/dataset_management.gsql
+  validate/bootstrap_stats.gsql
   export/exports_transactions.gsql
   export/exports_nodes.gsql
   export/exports_relations.gsql
@@ -22,6 +23,7 @@ INSTALL QUERY -force
   tfgnn_supervision_manifest,
   tfgnn_profile_temporal_splits,
   tfgnn_profile_temporal_fanout,
+  tfgnn_bootstrap_stats,
 
   tfgnn_export_transactions_page,
   tfgnn_export_labels_page,
