@@ -52,8 +52,8 @@ EventMemory        638 B/entity   (dim 128, raw 25)
 |---|---:|---:|
 | current corpus | 275,774 | 0.31 GiB |
 | mid-size issuer | 92,000,000 | 0.10 TiB |
-| JPMC-scale issuer | 275,000,000 | **0.30 TiB** |
-| Mastercard-scale | 5,500,000,000 | **5.91 TiB** |
+| large issuer | 275,000,000 | **0.30 TiB** |
+| global card network | 5,500,000,000 | **5.91 TiB** |
 
 Sharded, with 80 GiB per GPU as the residency test:
 
@@ -115,7 +115,7 @@ index.
 | | 1 reader | 256 readers |
 |---|---:|---:|
 | 1e9-vertex graph (967M events) | 29 days | 0.1 days |
-| 160B events (one year, Mastercard order) | 4,728 days | **18.5 days** |
+| 160B events (one year, global-network order) | 4,728 days | **18.5 days** |
 
 18.5 days per pass with 256 readers is not a pipeline. Two conclusions:
 
