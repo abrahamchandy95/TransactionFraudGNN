@@ -197,13 +197,40 @@ def load(path: Path, **window):
         return None
 
     expected = _window_key(**window)
-    if payload.get("window") != expected:
+
+    cached_window = dict(payload.get("window") or {})
+    # ONE FIELD, ONE DIRECTION, AND IT IS HISTORY RATHER THAN ASSUMPTION.
+    #
+    # `bootstrap_impl` was added to this key AFTER the first caches were
+    # written, and adding a field to a comparison silently invalidates every
+    # cache that predates it. That is not hypothetical: a ten-hour remote
+    # bootstrap completed, wrote its cache, and was then refused by a client
+    # that had merely been updated -- the user was told to re-run the whole
+    # pass for a cache that was perfectly good.
+    #
+    # Defaulting the absent field is safe because `fast_bootstrap` DID NOT
+    # EXIST in any commit that could have written a key without it (verified
+    # against the tree, not assumed). So a cache missing this field was
+    # necessarily written by `bootstrap_remote`, and saying so restores a
+    # valid cache without weakening anything: every other field must still
+    # match exactly, and a cache that DOES carry the field is compared on it
+    # as before, which is what keeps the two implementations' incompatible
+    # entity ids apart.
+    if "bootstrap_impl" not in cached_window:
+        cached_window["bootstrap_impl"] = "remote"
+        print(
+            "  --reuse-bootstrap: this cache predates the bootstrap_impl key; "
+            "it can only have come from the remote pass, so it is read as "
+            "such."
+        )
+
+    if cached_window != expected:
         # REFUSE rather than adapt. An index built over a different window maps
         # entity ids to different dense positions, so reusing it would corrupt
         # every memory lookup in the run without raising anything.
         print(
             "  --reuse-bootstrap: cached window does not match this run.\n"
-            f"    cached: {payload.get('window')}\n"
+            f"    cached: {cached_window}\n"
             f"    wanted: {expected}\n"
             "  Running the full pass."
         )
