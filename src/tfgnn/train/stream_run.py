@@ -1395,13 +1395,28 @@ def run(args: argparse.Namespace) -> dict:
                 page_size=args.page_size,
                 cache_dir=None,
             )
-            # --readers 1 IS THE EXISTING CODE, not a one-worker parallel path.
-            # The serial `RemoteStreamSource.pages` generator is handed
-            # downstream untouched, so the default configuration runs the same
-            # bytes it ran before this flag existed and cannot regress on the
-            # strength of a thread pool that was never started.
+            # THE ORDERED READER OWNS THE FILL, EVEN AT ONE CONNECTION.
+            #
+            # This used to read `if args.readers > 1`, leaving --readers 1 on
+            # the untouched serial generator. That looked conservative and cost
+            # the DEFAULT configuration everything the fused query buys: only
+            # `ParallelRemoteStreamSource` probes the installed catalog, so at
+            # one reader the fill issued three keyset queries per page no
+            # matter what was installed on the server. Measured on the live
+            # instance: 397 rows/s, i.e. ~12 hours, with an installed query
+            # sitting unused that collapses those three calls into one.
+            #
+            # At `readers=1` there is exactly one worker and therefore no
+            # concurrency and no extra load on the instance -- the only thing
+            # that changes is which predicate the server evaluates.
+            # `verify_parallel_reader` covers `readers=1` alongside 2, 3 and 8,
+            # in all three fetch modes, so this path is byte-identical to the
+            # serial one by test rather than by assertion.
+            #
+            # `--readers 0` still selects the raw serial generator, untouched,
+            # for when the question is whether this machinery is at fault.
             live: StreamSource = serial
-            if args.readers > 1:
+            if args.readers >= 1:
                 live = ParallelRemoteStreamSource(
                     inner=serial,
                     readers=args.readers,
@@ -2180,17 +2195,23 @@ def main(
         type=int,
         default=1,
         help=(
-            "REST readers for the fill pass. 1 (the default) takes the "
-            "existing serial path unchanged. Above 1, the window is split into "
-            "contiguous disjoint event_seq ranges walked by N threads and "
-            "delivered in one verified stream order -- which is sound only "
-            "because event_seq is measured dense and gap-free. RISK, and the "
-            "reason the default is 1: the instance is 64 GB holding ~40 GB of "
-            "graph and has OOMed once under a SINGLE heavy query, and each of "
-            "the three page queries is a full scan of Payment_Transaction, so "
-            f"N readers means N concurrent scans. 2-{SAFE_READERS} is the "
-            "range this is written for; rehearse a higher N on a short window "
-            "before a long run depends on it"
+            "REST connections for the fill pass. 1 (the default) is ONE "
+            "connection and therefore no concurrency and no extra load on the "
+            "instance -- but it still goes through the ordered reader, which "
+            "probes the installed catalog and uses the fused single-call page "
+            "query when `make install-queries` has been run. That probe is the "
+            "whole reason 1 is not the raw serial path: only the ordered "
+            "reader can reach the fused query, and without it the fill issues "
+            "three keyset queries per page regardless of what is installed. "
+            "Above 1, the window is split into contiguous disjoint event_seq "
+            "ranges walked by N threads and delivered in one verified stream "
+            "order -- sound only because event_seq is measured dense and "
+            "gap-free. RISK above 1: the instance is 64 GB holding ~40 GB of "
+            "graph and has OOMed once under a SINGLE heavy query, so N readers "
+            f"means N concurrent queries. 2-{SAFE_READERS} is the range this "
+            "is written for; rehearse a higher N on a short window first. "
+            "0 selects the raw serial generator, untouched, for isolating "
+            "whether this machinery is at fault"
         ),
     )
 

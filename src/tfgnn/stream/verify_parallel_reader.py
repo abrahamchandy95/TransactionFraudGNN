@@ -392,7 +392,12 @@ def main() -> int:
             len(expected[1]["event_seq"]) == count,
             f"{len(expected[1]['event_seq'])} rows, expected {count}",
         )
-        for readers in (2, 3, 8):
+        # readers=1 is IN THIS LIST DELIBERATELY. It is the shipped default and
+        # it routes through this reader (one worker, no concurrency) purely so
+        # the installed fused query is reachable; if a single worker ever
+        # delivered anything but the serial stream, the default configuration
+        # would be the broken one.
+        for readers in (1, 2, 3, 8):
             fake = _FakeClient(rows)
             source = ParallelRemoteStreamSource(
                 inner=_serial(rows, **window),
