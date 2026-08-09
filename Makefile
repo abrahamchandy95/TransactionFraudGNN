@@ -114,6 +114,17 @@ PAGE_SIZE          ?= 10000
 # re-pages the whole thing over REST -- at the measured 367 rows/s that turns a
 # 20-minute epoch into a 10-hour one, silently. ~172 B/row, so 20M ~ 3.5 GB.
 MAX_REPLAY_ROWS    ?= 20000000
+# The bootstrap pre-pass learns the entity index, the split cuts and the
+# encoder -- a few MB -- by reading the whole window once. That is ~8 hours on
+# a 17M-row window, and it used to live only in the process's heap, so a crash
+# discarded it. It is now written to BOOTSTRAP_CACHE after a successful pass.
+#
+# REUSE_BOOTSTRAP=1 loads it instead of re-reading the window. Refused unless
+# the cached window parameters match exactly -- an index built over a different
+# window maps entities to different dense ids and would corrupt every memory
+# lookup without raising. The event stream itself is still never cached.
+BOOTSTRAP_CACHE    ?= artifacts/bootstrap_cache.json
+REUSE_BOOTSTRAP    ?=
 
 # Nothing pip-installs this project, so every invocation needs PYTHONPATH=src.
 RUN := PYTHONPATH=src $(PYTHON) -m
@@ -127,6 +138,8 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
               --max-replay-rows $(MAX_REPLAY_ROWS) --supervision $(SUPERVISION) \
+              --bootstrap-cache $(BOOTSTRAP_CACHE) \
+              $(if $(REUSE_BOOTSTRAP),--reuse-bootstrap,) \
               --controls "$(CONTROLS)"
 
 # `set -o pipefail`, so a training failure is not masked by `tee` succeeding.

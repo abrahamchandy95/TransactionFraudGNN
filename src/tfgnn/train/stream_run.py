@@ -65,6 +65,7 @@ from tfgnn.stream.source import (
     column_mask,
     bootstrap_remote,
 )
+from tfgnn.stream import bootstrap_cache
 from tfgnn.tigergraph.client import Client
 from tfgnn.train import baselines, metrics
 from tfgnn.train.loop import Trainer, TrainConfig, _bce, prior_logit
@@ -1137,17 +1138,37 @@ def run(args: argparse.Namespace) -> dict:
 
         client = Client()
 
-        bootstrap_started = time.monotonic()
-        bootstrap = bootstrap_remote(
-            client,
+        cache_path = resolve(args.bootstrap_cache)
+        window_key = dict(
             cutoff_seq=args.cutoff_seq,
             start_after_seq=args.start_after_seq,
             stop_after_seq=args.stop_after_seq,
-            page_size=args.page_size,
-            drop_columns=dropped_columns,
-            quantile_sample_size=(args.quantile_sample_size),
+            labels_as_of_seq=args.labels_as_of_seq,
+            labels_as_of_ts_ms=args.labels_as_of_ts_ms,
+            drop_columns=tuple(dropped_columns),
         )
-        bootstrap_seconds = time.monotonic() - bootstrap_started
+
+        bootstrap = None
+        if args.reuse_bootstrap:
+            bootstrap = bootstrap_cache.load(cache_path, **window_key)
+
+        bootstrap_started = time.monotonic()
+        if bootstrap is not None:
+            bootstrap_seconds = 0.0
+        else:
+            bootstrap = bootstrap_remote(
+                client,
+                cutoff_seq=args.cutoff_seq,
+                start_after_seq=args.start_after_seq,
+                stop_after_seq=args.stop_after_seq,
+                page_size=args.page_size,
+                drop_columns=dropped_columns,
+                quantile_sample_size=(args.quantile_sample_size),
+            )
+            bootstrap_seconds = time.monotonic() - bootstrap_started
+            # Written AFTER the pass succeeds, so a crash mid-bootstrap leaves
+            # no partial cache. Best-effort: a failure here warns and continues.
+            bootstrap_cache.save(cache_path, bootstrap, **window_key)
 
         index = bootstrap.index
         plan = bootstrap.plan
@@ -1630,6 +1651,28 @@ def main(
             "training sees outcomes adjudicated 30-120 days after the training "
             "window closed -- not a leak into test, but not deployable "
             "evidence either. Use it for short-window smoke runs only"
+        ),
+    )
+
+    parser.add_argument(
+        "--bootstrap-cache",
+        default="artifacts/bootstrap_cache.json",
+        help=(
+            "where the bootstrap SUMMARY is written after a successful "
+            "pre-pass: the entity index, split cuts and fitted encoder, a few "
+            "MB. The event stream itself is still never written to disk"
+        ),
+    )
+
+    parser.add_argument(
+        "--reuse-bootstrap",
+        action="store_true",
+        help=(
+            "load --bootstrap-cache instead of re-reading the window to learn "
+            "it. Refused unless the cached window parameters match this run "
+            "exactly, because an index built over a different window maps "
+            "entities to different dense ids and would corrupt every memory "
+            "lookup without raising"
         ),
     )
 
