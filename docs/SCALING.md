@@ -129,11 +129,55 @@ index.
    becomes the graph of record. Incremental daily volume is tractable; a full
    re-read is not.
 
-Two unimplemented fixes, both identified in this repo and neither speculative:
-an index on `event_seq` (removes the ~21% fixed-scan share), and range-parallel
-readers. **Risk:** the instance has already OOMed once under a single heavy
-query, so parallel workers need per-query memory limits and a rehearsal at the
-intended N before anyone demos it.
+Two fixes, both identified in this repo and neither speculative: an index on
+`event_seq` (removes the ~21% fixed-scan share, **not implemented** -- it is a
+schema change on a live instance), and range-parallel readers, **implemented**
+in `src/tfgnn/stream/parallel_source.py` behind `--readers N` / `make READERS=N`,
+default 1. **Risk, unchanged:** the instance has already OOMed once under a
+single heavy query, each of the three page queries is a full scan, and N readers
+means N concurrent scans; the default is the serial path for that reason and the
+flag warns above N=4.
+
+### 3.1 What range-parallel delivery actually costs
+
+Parallel fetch is easy. Parallel fetch that still delivers ONE stream order is
+the whole problem, and the obvious design does not survive contact with it.
+
+Give each of N workers a contiguous 1/N of the window and delivery still has to
+begin with worker 0's first page: nothing worker 3 fetched can be emitted until
+workers 0-2 are drained. With a per-worker buffer of *d* pages the pass takes
+`(P - (N-1)d) / r`, so at P = 1,740 pages, N = 4, d = 8 the speedup is **1.4%**.
+Getting the full N-fold requires holding `(N-1)/N` of the window in the reorder
+buffer -- ~3 GB of `EventPage` on this window. **Ordered delivery, bounded
+memory, parallel fetch: pick two.**
+
+The implemented design escapes it by splitting the window into one range per
+page rather than one range per worker, and having workers claim ranges in
+ascending order with a bounded number outstanding. The claimed-but-undelivered
+set is then always a small window sitting at the delivery frontier:
+
+| | serial | `--readers 4` |
+|---|---:|---:|
+| reorder buffer | 1 page | <= 8 pages, ~26 MB (`2 x readers`) |
+| undecoded JSON in flight | 1 page, ~50 MB | 4 pages, ~200 MB |
+| REST calls per pass | `3P` | `3P + 1` (one `page_size=1` alignment probe) |
+| concurrent server scans | 1 | 4 |
+
+The buffer bound is independent of window size: 17.4M rows and 17.4B rows cost
+the same to reorder.
+
+**The check is the deliverable.** Every delivered page asserts its first
+`event_seq` is the previous page's last plus one, and that every step inside it
+is exactly one. That is two scalar comparisons and one vectorized diff against a
+27.6 s page, and it catches every reordering, gap, overlap and duplicate the
+design can produce -- including the one that would otherwise truncate a range
+silently if `event_seq` ever stopped being unique. `make verify-readers` proves
+the equivalence offline, against an in-memory fake that shuffles rows and
+jitters latency, with no server involved.
+
+**Still unrehearsed:** nothing here has been executed against the live instance.
+`make verify-readers` settles correctness; it does not settle whether this
+instance survives N concurrent full scans. Run `make smoke READERS=2` first.
 
 ---
 

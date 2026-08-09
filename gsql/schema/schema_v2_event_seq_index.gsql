@@ -1,0 +1,272 @@
+/*
+===============================================================================
+TransactionFraud_GNN schema change v2
+Attribute index on Payment_Transaction.event_seq
+Target: TigerGraph 4.2.x
+===============================================================================
+
+WHY THIS IS NOT schema.gsql, AND WHY IT IS STILL RUN BY HAND
+------------------------------------------------------------
+`gsql/schema/schema.gsql` is a fresh-create. It runs `CREATE GRAPH` and would
+destroy a populated instance, which is why `src/tfgnn/tigergraph/install.py`
+deliberately excludes `gsql/schema/` from `make install-queries`.
+
+This file is the opposite kind of change and is safe on the populated instance:
+it adds ONE secondary (attribute) index to an attribute that already exists. It
+creates no type, drops no type, adds no attribute, and does not read or write a
+single stored value. `event_seq`'s values, the temporal contract, and every
+query's result set are untouched by construction.
+
+It is still a SCHEMA CHANGE. It is still run by hand, in a window, never by the
+Makefile.
+
+  *** DO NOT RUN THIS WHILE A TRAINING FILL OR AN EXPORT IS IN FLIGHT. ***
+  A schema change re-generates the installed-query catalog for this graph. On
+  this graph that is 29 installed queries. A `RemoteStreamSource.pages()` walk
+  that loses `tfgnn_export_transactions_page` mid-epoch does not degrade; it
+  fails, and it fails after however many hours it had already spent. See
+  OPERATIONAL RISK.
+
+WHAT IT ATTACKS
+---------------
+`docs/INSTALL_AND_EXPORT.md` section 3, measured on this instance:
+
+    tfgnn_export_transactions_page   page_size  1,000 ->  4.35 s
+                                     page_size 10,000 -> 14.97 s
+    fit: ~3.2 s fixed + 1.18 ms/row
+
+That ~3.2 s fixed term is a full walk of 43,798,919 `Payment_Transaction`
+vertices to evaluate a keyset predicate on an unindexed attribute.
+
+The measured figure counts ONE scan. The fill issues THREE queries per page and
+all three open with the same unindexed selection over the same vertex type:
+
+    gsql/export/exports_transactions.gsql   tfgnn_export_transactions_page
+    gsql/export/exports_relations.gsql      tfgnn_export_event_relations_page
+    gsql/export/exports_transactions.gsql   tfgnn_export_labels_page
+
+So the per-page fixed cost is up to three full scans, not one, and the index's
+share of a page is correspondingly larger than the ~21% recorded in
+`docs/INSTALL_AND_EXPORT.md`. That number was computed against the transactions
+query alone. It is a floor, not the figure. Measure all three (RECIPE below);
+do not propagate either number without saying which it is.
+
+`tfgnn_bootstrap_stats` (gsql/validate/bootstrap_stats.gsql) opens three more
+such selections per call, so the opt-in `--fast-bootstrap` path benefits too.
+
+THE INDEX ALONE IS NOT THE FIX. THIS IS THE LOAD-BEARING PARAGRAPH.
+-------------------------------------------------------------------
+The existing page predicate is
+
+    WHERE (t.event_seq > after_event_seq
+           OR (t.event_seq == after_event_seq
+               AND t.transaction_id > after_transaction_id))
+      AND t.event_seq <= export_through_event_seq
+    ORDER BY t.event_seq ASC, t.transaction_id ASC
+    LIMIT effective_page_size
+
+Two properties of that statement defeat an index independently of anything the
+planner does:
+
+ 1. IT IS A DISJUNCTION ACROSS TWO ATTRIBUTES. An attribute index is applied to
+    conjunctions of predicates on the indexed attribute. An `OR` whose second
+    branch tests `transaction_id` is not that shape.
+
+ 2. MUCH WORSE: THE SELECTED RANGE IS THE ENTIRE REMAINING TAIL. `LIMIT` is
+    applied after `ORDER BY`, so the qualifying set for page 1 of a 17.4M-row
+    window is 17.4M rows, not 10,000. An index over a range covering 40% of the
+    table is not worth using even where the planner is willing to use it, and
+    an index range scan of 17.4M entries would be slower than the sequential
+    walk it replaced.
+
+The index becomes worth having only when the caller also supplies a NARROW
+UPPER BOUND, so that the qualifying set is the page rather than the tail. That
+is what `gsql/export/exports_range.gsql` is for:
+
+    WHERE t.event_seq > after_event_seq AND t.event_seq <= through_event_seq
+
+a two-term conjunction on one indexed attribute over a window clamped to 10,000
+sequences. `tfgnn_bootstrap_stats` already uses exactly this predicate shape, so
+it is a repo precedent rather than a new idea.
+
+    INDEX WITHOUT THE BOUNDED RANGE  -> no measurable gain, possibly a loss
+    BOUNDED RANGE WITHOUT THE INDEX  -> the sort and materialization shrink,
+                                        the 43.8M-vertex walk remains
+    BOTH                             -> the walk can be skipped
+
+Ship both or ship neither, and prove the pairing with the RECIPE below rather
+than believing this comment.
+
+WHAT IS CERTAIN, AND WHAT IS VERSION-DEPENDENT
+----------------------------------------------
+CERTAIN, and safe to state to an operator:
+
+  * TigerGraph adds an index to an EXISTING attribute IN PLACE. There is no
+    recreate of the vertex type, no reload of the 43.8M vertices, no dump and
+    restore, and no change to any stored value.
+  * It is done through a SCHEMA CHANGE JOB. There is no standalone
+    `CREATE INDEX` DDL statement outside a job.
+  * `event_seq` is `UINT`, a scalar type, and is not the PRIMARY_ID. Both
+    conditions are required: collection types (SET/BAG/LIST/MAP) and UDTs
+    cannot be indexed, and the primary id already has its own hash lookup.
+  * The change is reversible with a one-statement job (DROP, below) and the
+    rollback has no data effect.
+
+VERSION-DEPENDENT. VERIFY AGAINST THE DDL REFERENCE FOR THE EXACT BUILD ON THIS
+INSTANCE (`gadmin version`) BEFORE THE WINDOW. DO NOT GUESS:
+
+  * EXACT STATEMENT SPELLING. This file uses
+        ADD INDEX  <name> ON VERTEX <type>(<attribute>);
+        DROP INDEX <name> ON VERTEX <type>;
+    Some builds document the drop as `DROP INDEX <name>;` with no `ON VERTEX`
+    clause. If the CREATE of the rollback job is rejected, drop the clause and
+    re-CREATE it; nothing about the index itself changes. The ADD job is CREATEd
+    before it is RUN, so a spelling error there surfaces at parse time with the
+    graph untouched.
+  * LOCAL vs GLOBAL JOB. `schema.gsql` creates its types inside
+    `CREATE SCHEMA_CHANGE JOB ... FOR GRAPH TransactionFraud_GNN`, so they are
+    local to this graph and the local form below is the matching one. If this
+    instance's catalog instead holds `Payment_Transaction` as a GLOBAL vertex
+    type, the job must be `CREATE GLOBAL SCHEMA_CHANGE JOB`. Check with `ls`
+    before running; the error is loud either way.
+  * WHETHER THE PLANNER USES THE INDEX FOR A RANGE PREDICATE, in an INSTALLED
+    DISTRIBUTED query, under SYNTAX V2. Equality lookups are the documented
+    case; range usage varies by build, and GSQL has no EXPLAIN to settle it by
+    reading. This is why step 4 of the RECIPE is not optional: it is the only
+    evidence that the index is doing anything at all.
+  * COMPOSITE (multi-attribute) INDEXES. Assume single-attribute only. This
+    change needs only one attribute, so the question does not arise here.
+  * WHETHER THE JOB IS ONLINE. Assume BLOCKING and take a window. See below.
+
+COST
+----
+  RESIDENT MEMORY -- DERIVED, NOT MEASURED. 43,798,919 entries of an 8-byte
+  UINT key plus an internal vertex reference is ~0.7 GB of payload; with
+  structure overhead, budget 0.7-1.5 GB steady state. Against 64 GB holding
+  ~40 GB of graph that is 1-2%. The BUILD PEAK, not the steady state, is the
+  risk on a box that has already OOMed once under a single heavy query.
+
+  TIME -- DERIVED, NOT MEASURED. The data-side work is one pass over the vertex
+  type plus a sort. The same engine walks that type in ~3.2 s inside a query
+  (measured, above), so expect the pass in seconds and the whole build in
+  seconds to a few minutes. DO NOT PLAN A WINDOW ON THAT ESTIMATE. If this
+  build reinstalls installed queries as part of the schema change, the compile
+  of 29 queries will dominate the wall time; `make install-queries` on this
+  instance is the right prior for that half, because it is the same compiler
+  doing the same work.
+
+  REHEARSE FIRST, ON THE SAME INSTANCE, FOR FREE:
+      add the same index to IP_Address.first_seen_seq (850,306 vertices),
+      time it, watch RSS, then drop it.
+  That is 1/51.5 of Payment_Transaction on identical hardware and it converts
+  every "derived" number above into a measured one before the real window.
+
+  WRITE COST. An index is maintained on insert and update. This corpus is
+  static and `gsql/README.md` already requires writes paused across an export,
+  so the cost is nil today. It is real the day this graph ingests live.
+
+OPERATIONAL RISK
+----------------
+  1. A schema change on a graph with 29 installed queries can invalidate and
+     recompile them. Any fill, export, or serving call in flight fails. Confirm
+     nothing is running (`SHOW QUERY STATUS ALL`, and check for a live
+     `tfgnn.train.stream_run` / `tfgnn.export.run`) before starting.
+  2. Adding an index changes the plan for EVERY query that touches
+     `Payment_Transaction`, not only the three fill queries -- including
+     `tfgnn_validate_graph`, both manifests, and the serve queries. A plan
+     change can make some other query slower or shift its memory profile.
+     Re-time `tfgnn_graph_stats` and `tfgnn_snapshot_manifest` after the change,
+     and keep the DROP job one command away.
+  3. If the instance is memory-pressured during the build, the DROP job below is
+     the rollback. It is created ahead of time for exactly that reason.
+
+ORDERING SAFETY -- WHY THIS CANNOT CORRUPT THE STREAM
+-----------------------------------------------------
+An index changes HOW rows are found. It cannot change WHICH rows a predicate
+selects, and it cannot change the order they are delivered in, because delivery
+order is not established on the server at all: `gsql/README.md` states that
+accumulator merge order and parallel output order are not guaranteed, and
+`tfgnn.export.pager.sort_page` re-sorts every page client-side by the documented
+stable keys. That call is unchanged and remains mandatory. The rows a page
+carries, their field values, and the sort applied to them are identical before
+and after this job.
+
+HOW TO PROVE IT WORKED -- RUN THIS, DO NOT ASSUME
+--------------------------------------------------
+  1. BEFORE. Time `tfgnn_export_transactions_page` at page_size 1 and 10,000
+     over the same window; separately time `tfgnn_export_event_relations_page`
+     and `tfgnn_export_labels_page` the same way. Two points per query give the
+     fixed intercept and the marginal slope. Record all three intercepts. This
+     is the measurement `docs/INSTALL_AND_EXPORT.md` section 3 has for one query
+     and needs for three.
+  2. Run this job.
+  3. AFTER, same six calls. EXPECT NO CHANGE. The compound `OR` predicate and
+     the tail-wide range are still there; if the intercepts do move, that is
+     information worth recording, not a reason to skip step 4.
+  4. Install `gsql/export/exports_range.gsql` and time
+     `tfgnn_export_transactions_range` with width 1 and width 10,000 over the
+     same sequence window. The index has removed the scan only if THIS
+     intercept collapses (tenths of a second, not ~3.2 s).
+  5. PROVE ROW IDENTITY BEFORE TRUSTING A NUMBER. For one window, the sorted
+     rows of `tfgnn_export_transactions_page` and
+     `tfgnn_export_transactions_range` must be identical, field for field. The
+     precedent for that diff is `python -m tfgnn.stream.verify_bootstrap`, which
+     exists because a faster path that returns slightly different rows produces
+     a plausible number and a worthless model.
+  6. Only after 4 and 5 both pass should any reader count above 1 be tried, and
+     then at 2 before 4. `docs/SCALING.md` section 3: this instance has already
+     OOMed once under a single heavy query.
+
+ROLLBACK
+--------
+    USE GRAPH TransactionFraud_GNN
+    RUN SCHEMA_CHANGE JOB drop_payment_transaction_event_seq_index
+
+  The rollback job is CREATEd at the bottom of this file, AFTER the add job has
+  run. That ordering is deliberate: a build that validates the index name when
+  the job is created would reject a drop job written against an index that does
+  not exist yet. Creating it immediately after the add keeps the rollback one
+  command away for the rest of the window.
+
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+/* CREATE first, RUN second, as two statements. A statement this file spells
+   wrongly for this build fails at parse time, with the graph untouched, instead
+   of half way through a maintenance window. */
+
+CREATE SCHEMA_CHANGE JOB add_payment_transaction_event_seq_index
+FOR GRAPH TransactionFraud_GNN {
+
+  /* event_seq is the canonical clock: unique, dense from 1 through the
+     transaction count, and ordered by (event_ts_ms, transaction_id). Every
+     cutoff-safe query and every export cursor is expressed in it, and it is the
+     only attribute in the schema that every bulk query filters on. */
+  ADD INDEX payment_transaction_event_seq_idx
+    ON VERTEX Payment_Transaction(event_seq);
+}
+
+RUN SCHEMA_CHANGE JOB add_payment_transaction_event_seq_index
+
+/* The rollback, created once the index exists. Not run. */
+
+CREATE SCHEMA_CHANGE JOB drop_payment_transaction_event_seq_index
+FOR GRAPH TransactionFraud_GNN {
+
+  DROP INDEX payment_transaction_event_seq_idx
+    ON VERTEX Payment_Transaction;
+}
+
+/*
+After the job:
+  12 vertex types, 16 forward edge types, 16 explicit reverse edge types --
+  UNCHANGED. One attribute index added on Payment_Transaction(event_seq). No
+  vertex, edge, attribute, or stored value is created, dropped, or modified.
+
+Confirm with `ls` (or the build's `SHOW VERTEX Payment_Transaction`) that the
+index is listed, then run steps 3-5 of the RECIPE above. An index that exists
+and is never used by the planner is a memory cost with no benefit; that outcome
+is possible here and the recipe is what distinguishes it from success.
+*/

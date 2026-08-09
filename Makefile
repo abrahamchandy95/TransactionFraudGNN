@@ -110,6 +110,20 @@ STOP_AFTER_SEQ     ?= 38779423
 LABELS_AS_OF_SEQ   ?= 43798919
 LABELS_AS_OF_TS_MS ?= 1735689593000
 PAGE_SIZE          ?= 10000
+# REST readers for the fill pass. 1 is the serial path every measurement in
+# docs/ was taken on, and it is the default on purpose. Raising it splits the
+# window into contiguous disjoint event_seq ranges read by N threads and
+# delivered in one verified stream order -- sound only because event_seq is
+# measured dense and gap-free, and checked on every page rather than assumed.
+#
+# RISK, and why this is not defaulted to 4: each of the three page queries is a
+# full scan of Payment_Transaction, so N readers means N concurrent scans on an
+# instance that holds ~40 GB of graph in 64 GB and has already OOMed once under
+# a SINGLE heavy query. A server OOM kills whatever else is running against it.
+# Rehearse on a short window (make smoke READERS=2) before a long run depends
+# on it, and run `python -m tfgnn.stream.verify_parallel_reader` first -- it
+# proves the ordering offline, against no server at all.
+READERS            ?= 1
 # Rows the replay source may hold in RAM. MUST exceed the window or every epoch
 # re-pages the whole thing over REST -- at the measured 367 rows/s that turns a
 # 20-minute epoch into a 10-hour one, silently. ~172 B/row, so 20M ~ 3.5 GB.
@@ -183,7 +197,8 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
               --arm $(ARM) --seeds $(SEEDS) \
               --device $(DEVICE) --max-epochs $(EPOCHS) --patience $(PATIENCE) \
               --lr-decay-epochs $(LR_DECAY_EPOCHS) \
-              --page-size $(PAGE_SIZE) --cutoff-seq $(CUTOFF_SEQ) \
+              --page-size $(PAGE_SIZE) --readers $(READERS) \
+              --cutoff-seq $(CUTOFF_SEQ) \
               --start-after-seq $(START_AFTER_SEQ) --stop-after-seq $(STOP_AFTER_SEQ) \
               --labels-as-of-seq $(LABELS_AS_OF_SEQ) \
               --labels-as-of-ts-ms $(LABELS_AS_OF_TS_MS) --out $(OUT) \
@@ -197,7 +212,7 @@ TRAIN_FLAGS = --source $(SOURCE) --snapshot $(SNAPSHOT) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control verify-bootstrap verify-bootstrap-full check results report client digest serve-latency ping env install-queries probe export help
+.PHONY: all train smoke control verify-bootstrap verify-bootstrap-full verify-readers check results report client digest serve-latency ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -275,6 +290,17 @@ control:
 verify-bootstrap:
 	@mkdir -p $(dir $(VERIFY_OUT))
 	$(RUN) tfgnn.stream.verify_bootstrap $(VERIFY_FLAGS) $(ARGS)
+
+# The gate on READERS > 1, and it needs NO connection: an in-memory fake serves
+# the three export queries' keyset contract with shuffled rows and randomized
+# latency, and the parallel reader's delivered stream is compared row by row --
+# sequences, timestamps, features, labels, endpoints and page boundaries --
+# against the serial path's. It also proves that an injected gap, a duplicated
+# event_seq and a failing reader all RAISE rather than quietly shortening the
+# stream. An ordering bug does not announce itself: it trains, it converges, it
+# prints a metric. This is what catches it. ~10 seconds.
+verify-readers:
+	$(RUN) tfgnn.stream.verify_parallel_reader
 
 # The real 397-day window. The reference side is a ~10-hour walk, so it is
 # cached: the first run pays it, later runs reuse it via REFERENCE_CACHE and
@@ -454,6 +480,9 @@ help:
 	@echo "                            the comparison could not be made at all"
 	@echo "make verify-bootstrap-full  the same diff on the real 397-day window,"
 	@echo "                            reusing $(BOOTSTRAP_CACHE) for the slow side"
+	@echo "make verify-readers         prove READERS>1 delivers the SAME stream as"
+	@echo "                            READERS=1, offline against no server (~10 s)."
+	@echo "                            Required before pointing READERS at the instance"
 	@echo "make check      interpreter, deps, CUDA and TigerGraph auth"
 	@echo "make results    re-summarize the metrics JSON already in $(OUT)"
 	@echo "make report     re-chart the metrics JSON already in $(OUT)"

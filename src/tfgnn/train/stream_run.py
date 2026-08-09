@@ -67,6 +67,7 @@ from tfgnn.stream.source import (
 )
 from tfgnn.stream import bootstrap_cache
 from tfgnn.stream.fast_bootstrap import fast_bootstrap
+from tfgnn.stream.parallel_source import SAFE_READERS, ParallelRemoteStreamSource
 from tfgnn.tigergraph.client import Client
 from tfgnn.train import baselines, metrics
 from tfgnn.train.loop import Trainer, TrainConfig, _bce, prior_logit
@@ -704,6 +705,11 @@ def _train_one_seed(
             # a metrics file that cannot say which one it used is a result that
             # cannot be reproduced.
             "bootstrap_impl": "fast" if args.fast_bootstrap else "remote",
+            # How the fill pass was transported. 1 is the serial path this
+            # project measured everything else on; anything higher used the
+            # parallel range reader, and a result that cannot say which one it
+            # used cannot be reproduced or compared on timing.
+            "fill_readers": args.readers,
         }
 
     payload: dict = {
@@ -1293,7 +1299,7 @@ def run(args: argparse.Namespace) -> dict:
             if remote_source is not None:
                 return remote_source
 
-            live = RemoteStreamSource(
+            serial = RemoteStreamSource(
                 client=client,
                 encoder=encoder,
                 index=index,
@@ -1305,6 +1311,18 @@ def run(args: argparse.Namespace) -> dict:
                 page_size=args.page_size,
                 cache_dir=None,
             )
+            # --readers 1 IS THE EXISTING CODE, not a one-worker parallel path.
+            # The serial `RemoteStreamSource.pages` generator is handed
+            # downstream untouched, so the default configuration runs the same
+            # bytes it ran before this flag existed and cannot regress on the
+            # strength of a thread pool that was never started.
+            live: StreamSource = serial
+            if args.readers > 1:
+                live = ParallelRemoteStreamSource(
+                    inner=serial,
+                    readers=args.readers,
+                    buffer_pages=args.reader_buffer_pages,
+                )
             if args.max_replay_rows < 1:
                 # Explicitly opted out: re-page every epoch, hold nothing.
                 return live
@@ -1802,6 +1820,38 @@ def main(
     )
 
     parser.add_argument(
+        "--readers",
+        type=int,
+        default=1,
+        help=(
+            "REST readers for the fill pass. 1 (the default) takes the "
+            "existing serial path unchanged. Above 1, the window is split into "
+            "contiguous disjoint event_seq ranges walked by N threads and "
+            "delivered in one verified stream order -- which is sound only "
+            "because event_seq is measured dense and gap-free. RISK, and the "
+            "reason the default is 1: the instance is 64 GB holding ~40 GB of "
+            "graph and has OOMed once under a SINGLE heavy query, and each of "
+            "the three page queries is a full scan of Payment_Transaction, so "
+            f"N readers means N concurrent scans. 2-{SAFE_READERS} is the "
+            "range this is written for; rehearse a higher N on a short window "
+            "before a long run depends on it"
+        ),
+    )
+
+    parser.add_argument(
+        "--reader-buffer-pages",
+        type=int,
+        default=0,
+        help=(
+            "ceiling on pages held in the reorder buffer while --readers > 1 "
+            "waits for a slow range. 0 means 2 x --readers, which lets each "
+            "reader hold one finished page while fetching the next. This is "
+            "the memory bound: ~3.3 MB per page at --page-size 10000, so the "
+            "default at --readers 4 is ~26 MB, independent of window size"
+        ),
+    )
+
+    parser.add_argument(
         "--memory-dim",
         type=int,
         default=128,
@@ -1966,6 +2016,35 @@ def main(
 
     if args.quantile_sample_size < 1:
         parser.error("--quantile-sample-size must be at least 1")
+
+    if args.readers < 1:
+        parser.error("--readers must be at least 1 (1 is the serial path)")
+
+    if args.reader_buffer_pages < 0:
+        parser.error("--reader-buffer-pages must be 0 (auto) or positive")
+
+    if args.readers > 1 and args.source != "remote":
+        # The cached path reads Parquet already on disk; there is no REST call
+        # to parallelize. Ignoring the flag silently would let someone believe
+        # they had exercised the parallel reader when they had not.
+        parser.error(
+            f"--readers applies to --source remote only (got {args.source!r}); "
+            "the cached path reads a local snapshot and issues no REST calls"
+        )
+
+    if args.readers > SAFE_READERS:
+        # A warning, not a refusal: the safe N is a property of the instance,
+        # which the client cannot measure. But it must be said out loud, once,
+        # because the failure it invites is a server OOM that kills whatever
+        # else is running against the same instance -- possibly another
+        # training job -- and not a slow run.
+        print(
+            f"  WARNING: --readers {args.readers} exceeds the rehearsed "
+            f"ceiling of {SAFE_READERS}. Each reader issues its own full scan "
+            "of Payment_Transaction; this instance holds ~40 GB of graph in "
+            "64 GB and has OOMed once under a single heavy query. Rehearse "
+            "this N on a short window first."
+        )
 
     if args.fast_bootstrap and args.source != "remote":
         # There is nothing to speed up on the cached path: it reads Parquet

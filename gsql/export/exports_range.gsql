@@ -1,0 +1,409 @@
+/*
+===============================================================================
+Index-eligible, range-bounded event exports. OPT-IN. Nothing on the default
+path calls these.
+===============================================================================
+
+WHY THIS FILE EXISTS
+--------------------
+`gsql/schema/schema_v2_event_seq_index.gsql` adds an attribute index to
+`Payment_Transaction.event_seq`. That index cannot fire against the existing
+page queries, for two reasons that are properties of the STATEMENT and not of
+the planner:
+
+ 1. The keyset predicate is a DISJUNCTION across two attributes
+    (`event_seq > c OR (event_seq == c AND transaction_id > id)`). An attribute
+    index applies to conjunctions of predicates on the indexed attribute.
+
+ 2. The qualifying set is THE ENTIRE REMAINING TAIL. `LIMIT` is applied after
+    `ORDER BY`, so page 1 of a 17.4M-row window qualifies 17.4M rows and then
+    takes 10,000. No index is worth using over 40% of a table.
+
+These two queries fix both: a two-term conjunction on one indexed attribute,
+over a window clamped to 10,000 sequences, with no ORDER BY and no LIMIT. The
+predicate shape is copied from `tfgnn_bootstrap_stats`
+(`gsql/validate/bootstrap_stats.gsql`), which already selects
+`WHERE t.event_seq > after_event_seq AND t.event_seq <= through_event_seq`.
+
+WHY THE UPPER BOUND IS LEGITIMATE, NOT AN APPROXIMATION
+--------------------------------------------------------
+`event_seq` is unique and dense. That is asserted in three independent places:
+
+  contract   `gsql/schema/schema.gsql`: "event_seq is unique, deterministic,
+             dense from 1 through the transaction count, strictly positive."
+  server     `tfgnn_snapshot_manifest`'s min/max/count/sum sentinel.
+  client     `bootstrap_remote` raises `StreamError` on the first row where
+             `seq != previous_seq + 1`.
+
+Given uniqueness, `(after_event_seq, through_event_seq]` selects EXACTLY the
+same rows as the compound keyset predicate over the same interval, and the
+`transaction_id` tie-break is dead weight -- there is never a tie. Given
+density, the row count of that interval is `through - after` exactly, which is
+why these queries can PRINT `expected_rows` and let the caller assert equality
+per page. That assertion is a per-page density proof, obtained for free, and it
+is strictly more than the paged queries can offer.
+
+If uniqueness or density ever failed, `rows_returned != expected_rows` fires on
+the page where it failed, before those rows reach a batch.
+
+ORDERING
+--------
+These queries do not promise an order and neither do the paged ones:
+`gsql/README.md` states that accumulator merge order and parallel output order
+are not guaranteed. `tfgnn.export.pager.sort_page` is what establishes stream
+order, client-side, and it remains mandatory and unchanged -- the rows carry
+`event_seq` and `transaction_id`, so the same `sort_keys` apply. `ORDER BY` is
+omitted here on purpose: on a 10,000-row candidate set it is decorative work
+whose only real effect would be to make an unsorted consumer look correct in
+testing and fail in production.
+
+A range reader may FETCH ranges concurrently. It must not YIELD them
+concurrently. Global non-decreasing `event_seq` across pages holds iff pages are
+emitted in ascending `after_event_seq` order; consecutive ranges are contiguous
+and disjoint by construction (`through` of one is `after` of the next), so an
+in-order emitter needs no other coordination, and `Trainer`'s `StreamGuard` is
+the backstop if one is ever written wrongly.
+
+MAPPING ONTO A PARALLEL READER'S CHUNK BOUNDS -- READ THIS BEFORE SWAPPING
+---------------------------------------------------------------------------
+THESE QUERIES ARE NOT A DROP-IN AT THE SAME ARGUMENTS. The bound is off by one
+and the direction is the dangerous one.
+
+`tfgnn_export_transactions_page(after_event_seq = c, after_transaction_id = "")`
+is INCLUSIVE of `c`: every real id sorts after "", so the `OR` branch admits the
+whole `event_seq == c` group. `bootstrap_remote` documents this at length and
+measured it (start 36,779,423 / stop 38,779,423 returns 2,000,001 rows, min seq
+exactly 36,779,423).
+
+These queries are EXCLUSIVE of `after_event_seq`. So a chunk `[chunk_low,
+chunk_high]` that the paged query fetches as `(chunk_low, "")` is fetched here
+as
+
+    tfgnn_export_transactions_range(chunk_low - 1, chunk_high)
+
+Two consequences:
+
+  * Passing `chunk_low` unchanged silently drops the first row of every chunk.
+    With N chunks that is N missing rows. It does not stay silent -- a density
+    check on the delivered stream refuses the page -- but the mistake is easy
+    and the symptom is remote from the cause.
+  * `chunk_low - 1` UNDERFLOWS when `chunk_low` is 0. Clamp on the client. Under
+    the measured corpus the first sequence is 1, so `after_event_seq = 0` is the
+    correct start and there is no row 0 to lose.
+
+WHAT IS DELIBERATELY DIFFERENT FROM THE PAGED QUERIES
+------------------------------------------------------
+`tfgnn_export_transactions_range` returns THE SAME 19 FIELDS as
+`tfgnn_export_transactions_page`, in the same order, with the same types. It is
+row-identical; only the predicate that finds the rows differs. That is what
+makes step 5 of the schema file's recipe -- diff the two, field for field --
+a meaningful test. Do not narrow these columns: the columns the encoder ignores
+are ignored because of MEASURED properties of this corpus
+(`contract.CONSTANT_COLUMNS`), and encoding a measured property into GSQL turns
+a future reload into a silent loss of a feature rather than an error.
+
+`tfgnn_export_memory_relations_range` IS narrowed, twice, and both narrowings
+are contract-grounded rather than corpus-grounded:
+
+  ROWS   Three relations, not six. `tfgnn.stream.source.ENDPOINT_RELATIONS` is
+         {Transaction_Used_Card, Transaction_At_Merchant,
+         Transaction_Used_Device}; `RemoteStreamSource._assemble` drops every
+         other relation type with `if node_type is None: continue`, and
+         `bootstrap_remote` filters the same way. MEASURED on the 2M-row
+         snapshot: 11,101,873 relation rows shipped, 6,000,003 consumed. 46.0%
+         of the rows on that wire are parsed and discarded.
+
+  FIELDS Four, not eight. `source_type`, `target_type` and
+         `reverse_relation_type` are constant per `relation_type` -- pure
+         redundancy on the wire -- and `event_ts_ms` is redundant with the
+         transaction row by the schema's own temporal contract ("Every
+         transaction-participation edge repeats event_seq and event_ts_ms").
+         `event_seq` is kept so the documented sort key still applies and so a
+         cutoff audit can be done on the relation rows alone.
+         `CachedStreamSource._load_sidecars` reads exactly `source_id`,
+         `relation_type`, `target_id`; this is a superset of that.
+
+  MEASURED effect per 10,000-transaction page, JSON payload:
+         transactions     4.94 MB -> 4.94 MB   (unchanged, deliberately)
+         event relations 15.36 MB -> 3.74 MB   (-76%)
+         labels           1.93 MB -> unchanged (not in this file; see below)
+         page total      22.23 MB -> 10.61 MB  (-52%)
+
+  THIS QUERY IS FOR THE TRAINING FILL, NOT FOR THE PARQUET SNAPSHOT. The GPU
+  graph needs all six relations; `tfgnn.export.run` must keep calling
+  `tfgnn_export_event_relations_page`. A snapshot built from this query would
+  silently lack Account, IP_Address and Merchant_Location edges. For the same
+  reason, a Parquet cache written from this query is not interchangeable with
+  one written from the paged query -- the precedent is `fast_bootstrap`'s rule
+  that a bootstrap cache written by one path must never be loaded by the other.
+
+LABELS ARE NOT IN THIS FILE
+---------------------------
+`tfgnn_export_labels_page` is the third scan per page and takes the same
+one-line change. It is left alone for now because (a) its WHERE carries four
+further conjuncts whose selectivity has never been measured, so its intercept
+may not be a clean scan, and (b) it is the SUPERVISION role
+(`gsql/README.md`, production access boundary) and belongs in a file the
+topology-export credential cannot execute. Measure it, then move it.
+
+INSTALLING THIS
+---------------
+NOT wired into `install.QUERY_FILES` and NOT named in
+`gsql/install/install_queries.gsql`, so `make install-queries` is byte-for-byte
+unchanged and the default fill path cannot reach these queries. Opting in is
+four deliberate steps:
+
+  1. create this file on the instance;
+  2. add `tfgnn_export_transactions_range` and
+     `tfgnn_export_memory_relations_range` to the `INSTALL QUERY -force` list;
+  3. add two `Query(...)` entries to `tfgnn.tigergraph.queries` -- `rows_key`
+     set, `cursor` EMPTY (a range reader carries no cursor), `end_field=None`
+     (a range reader knows its own end), `role=Role.TOPOLOGY`, `sort_keys` as
+     documented above;
+  4. put the reader behind its own flag, defaulting off.
+
+Until this file has compiled on the target instance, it is a hypothesis.
+Nothing in it has ever been executed anywhere.
+
+ACCUMULATORS
+------------
+Global (`@@`) only. A per-vertex `@x` accumulator allocates across all
+43,798,919 `Payment_Transaction` vertices regardless of the WHERE clause, on a
+64 GB box holding ~40 GB of graph that has already OOMed once.
+===============================================================================
+*/
+
+USE GRAPH TransactionFraud_GNN
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_transactions_range(
+    UINT after_event_seq,
+    UINT through_event_seq
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* Field-for-field identical to tfgnn_export_transactions_page's row. Keep it
+     that way; see WHAT IS DELIBERATELY DIFFERENT above. */
+  TYPEDEF TUPLE<
+      STRING transaction_id,
+      DATETIME event_time,
+      UINT event_ts_ms,
+      UINT event_seq,
+      DOUBLE amount,
+      BOOL amount_present,
+      STRING currency,
+      STRING transaction_type,
+      STRING channel,
+      STRING entry_mode,
+      BOOL card_present,
+      BOOL is_cross_border,
+      BOOL is_recurring,
+      STRING merchant_category_code,
+      BOOL has_event_location,
+      DOUBLE event_latitude,
+      DOUBLE event_longitude,
+      DOUBLE device_risk_score,
+      DOUBLE ip_risk_score
+  > TransactionExportRow;
+
+  ListAccum<TransactionExportRow> @@rows;
+  SumAccum<INT> @@row_count;
+  MinAccum<UINT> @@min_event_seq;
+  MaxAccum<UINT> @@max_event_seq;
+  SumAccum<INT> @@invalid_parameters;
+
+  UINT range_width = 0;
+  UINT selected_through = after_event_seq;
+  BOOL range_valid = TRUE;
+
+  /* Two separate IFs, not one OR: UINT subtraction underflows when
+     through <= after, so the width is computed only after that is excluded. */
+  IF through_event_seq <= after_event_seq THEN
+    @@invalid_parameters += 1;
+    range_valid = FALSE;
+  END;
+
+  IF range_valid THEN
+    range_width = through_event_seq - after_event_seq;
+    IF range_width > 10000 THEN
+      @@invalid_parameters += 1;
+      range_valid = FALSE;
+    END;
+  END;
+
+  /* An impossible window is refused by returning nothing, not by clamping to
+     something plausible. `selected_through` stays at `after_event_seq`, which
+     makes the interval empty, and the WHERE clause stays a pure two-term
+     conjunction on the indexed attribute -- a `WHERE range_valid AND ...`
+     would put a non-attribute term first and could cost index eligibility for
+     no benefit. */
+  IF range_valid THEN
+    selected_through = through_event_seq;
+  END;
+
+  Page = SELECT t
+      FROM Payment_Transaction:t
+      WHERE t.event_seq > after_event_seq
+        AND t.event_seq <= selected_through
+      POST-ACCUM (t)
+        @@rows += TransactionExportRow(
+            t.transaction_id,
+            t.event_time,
+            t.event_ts_ms,
+            t.event_seq,
+            t.amount,
+            t.amount_present,
+            t.currency,
+            t.transaction_type,
+            t.channel,
+            t.entry_mode,
+            t.card_present,
+            t.is_cross_border,
+            t.is_recurring,
+            t.merchant_category_code,
+            t.has_event_location,
+            t.event_latitude,
+            t.event_longitude,
+            t.device_risk_score,
+            t.ip_risk_score
+        ),
+        @@row_count += 1,
+        @@min_event_seq += t.event_seq,
+        @@max_event_seq += t.event_seq;
+
+  PRINT @@rows AS transaction_rows;
+
+  /* THE CALLER MUST ASSERT rows_returned == expected_rows, and on a nonempty
+     page min_event_seq == after_event_seq + 1 and max_event_seq ==
+     through_event_seq. Density and uniqueness are what make the upper bound
+     equivalent to the keyset predicate; this is where that assumption is
+     checked, per page, for free. On an empty page min_event_seq holds
+     MinAccum's identity (the UINT maximum) and means nothing -- read it only
+     when rows_returned > 0. */
+  PRINT "TransactionFraud_GNN_transactions_range_v1" AS contract_version,
+        @@row_count AS rows_returned,
+        range_width AS expected_rows,
+        after_event_seq AS after_event_seq,
+        through_event_seq AS through_event_seq,
+        @@min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq,
+        10000 AS maximum_range_width,
+        @@invalid_parameters AS invalid_parameters_MUST_BE_ZERO;
+}
+
+
+CREATE OR REPLACE DISTRIBUTED QUERY tfgnn_export_memory_relations_range(
+    UINT after_event_seq,
+    UINT through_event_seq
+) FOR GRAPH TransactionFraud_GNN SYNTAX V2 {
+
+  /* Four fields. source_type/target_type/reverse_relation_type are constant per
+     relation_type and event_ts_ms is carried by the transaction row; see the
+     header. Consumers read source_id/relation_type/target_id; event_seq keeps
+     the documented sort key applicable and permits a standalone cutoff audit. */
+  TYPEDEF TUPLE<
+      STRING source_id,
+      STRING relation_type,
+      STRING target_id,
+      UINT event_seq
+  > MemoryRelationRow;
+
+  ListAccum<MemoryRelationRow> @@rows;
+  MapAccum<STRING, SumAccum<INT>> @@relation_counts;
+  SumAccum<INT> @@transaction_count, @@relation_count;
+  MinAccum<UINT> @@min_event_seq;
+  MaxAccum<UINT> @@max_event_seq;
+  SumAccum<INT> @@invalid_parameters;
+
+  UINT range_width = 0;
+  UINT selected_through = after_event_seq;
+  BOOL range_valid = TRUE;
+
+  IF through_event_seq <= after_event_seq THEN
+    @@invalid_parameters += 1;
+    range_valid = FALSE;
+  END;
+
+  IF range_valid THEN
+    range_width = through_event_seq - after_event_seq;
+    IF range_width > 10000 THEN
+      @@invalid_parameters += 1;
+      range_valid = FALSE;
+    END;
+  END;
+
+  IF range_valid THEN
+    selected_through = through_event_seq;
+  END;
+
+  RangePage = SELECT t
+      FROM Payment_Transaction:t
+      WHERE t.event_seq > after_event_seq
+        AND t.event_seq <= selected_through
+      POST-ACCUM (t)
+        @@transaction_count += 1,
+        @@min_event_seq += t.event_seq,
+        @@max_event_seq += t.event_seq;
+
+  /* Exactly the three relations whose targets carry a TGN memory row
+     (`contract.MEMORY_NODE_TYPES` = Card, Merchant, Device). Account,
+     IP_Address and Merchant_Location are not traversed at all: not filtered
+     out after the fact, not traversed. Half the edge work and 46% of the rows
+     disappear with them. */
+  UsedCard = SELECT t
+      FROM RangePage:t -(Transaction_Used_Card>:e)- Card:c
+      ACCUM
+        @@rows += MemoryRelationRow(
+            t.transaction_id,
+            "Transaction_Used_Card",
+            c.card_id,
+            e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Card" -> 1);
+
+  AtMerchant = SELECT t
+      FROM RangePage:t -(Transaction_At_Merchant>:e)- Merchant:m
+      ACCUM
+        @@rows += MemoryRelationRow(
+            t.transaction_id,
+            "Transaction_At_Merchant",
+            m.merchant_id,
+            e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_At_Merchant" -> 1);
+
+  UsedDevice = SELECT t
+      FROM RangePage:t -(Transaction_Used_Device>:e)- Device:d
+      ACCUM
+        @@rows += MemoryRelationRow(
+            t.transaction_id,
+            "Transaction_Used_Device",
+            d.device_id,
+            e.event_seq
+        ),
+        @@relation_count += 1,
+        @@relation_counts += ("Transaction_Used_Device" -> 1);
+
+  PRINT @@rows AS event_relation_rows;
+
+  /* transactions_returned == expected_rows is the same per-page density proof
+     as in the transactions query. relation_counts is the cardinality contract
+     made visible: Transaction_At_Merchant is mandatory and must equal
+     expected_rows exactly; Card and Device are optional and must not exceed it
+     (`gsql/README.md`, cardinality contract). A Card or Device count ABOVE the
+     transaction count means the at-most-one contract has been violated by the
+     load, and the fill would silently keep only whichever endpoint was written
+     last into the per-row slot. */
+  PRINT "TransactionFraud_GNN_memory_relations_range_v1" AS contract_version,
+        @@transaction_count AS transactions_returned,
+        range_width AS expected_rows,
+        @@relation_count AS relation_rows_returned,
+        @@relation_counts AS relation_counts,
+        after_event_seq AS after_event_seq,
+        through_event_seq AS through_event_seq,
+        @@min_event_seq AS min_event_seq,
+        @@max_event_seq AS max_event_seq,
+        10000 AS maximum_range_width,
+        @@invalid_parameters AS invalid_parameters_MUST_BE_ZERO;
+}
