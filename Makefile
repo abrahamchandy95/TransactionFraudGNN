@@ -123,7 +123,7 @@ TRAIN_FLAGS = --source remote --arm $(ARM) --seeds $(SEEDS) \
 SHELL := /bin/bash
 
 .DEFAULT_GOAL := all
-.PHONY: all train smoke control check results report client digest ping env install-queries probe export help
+.PHONY: all train smoke control check results report client digest serve-latency ping env install-queries probe export help
 
 # ----------------------------------------------------------------------
 # TRAINING
@@ -215,6 +215,16 @@ client:
 # `make results` is the full listing; this is the subset worth sending someone.
 digest:
 	@$(RUN) tfgnn.digest $(OUT)
+
+# Time the SERVING path against the live graph: the single-seed point query
+# that fetches one transaction's neighbourhood at decision time.
+#
+# This is the graph-database access pattern and the one worth demoing --
+# training is a bulk read and says nothing about it. Read-only, but it competes
+# with a paging training job for the same instance, so run it when nothing else
+# is. `make serve-latency ARGS=--samples=200` for a tighter tail.
+serve-latency:
+	$(RUN) tfgnn.serve.latency --json $(OUT)/serve_latency.json $(ARGS)
 
 # Is the instance alive? Issues NO installed query -- echo and getVer are REST
 # endpoints that never touch the graph -- so this is safe to run in a second
@@ -329,6 +339,7 @@ help:
 	@echo "make report     re-chart the metrics JSON already in $(OUT)"
 	@echo "make client     external-audience chart: vs the reference model, no nulls"
 	@echo "make digest     compact paste-able summary of the run in $(OUT)"
+	@echo "make serve-latency  time the live decision-time graph query (read-only)"
 	@echo "make env        create .venv and install requirements"
 	@echo "make export     OPTIONAL archival/debug Parquet export"
 	@echo "make install-queries   CREATE + INSTALL the GSQL set (needs .env)"
