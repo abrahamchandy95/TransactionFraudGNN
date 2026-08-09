@@ -1489,6 +1489,87 @@ def run(args: argparse.Namespace) -> dict:
         # --parallel-seeds. Refuse rather than let either happen.
         raise SystemExit(f"--seeds contains duplicates: {args.seeds!r}")
 
+    def _fork_probe(device: str, timeout_s: float = 120.0) -> str | None:
+        """Fork once, do real work in the child, and see whether it survives.
+
+        TWO FAILURE MODES, BOTH MEASURED RATHER THAN PREDICTED.
+
+        1. ACCELERATOR STATE. `torch.cuda.is_initialized()` is not a sufficient
+           guard: resolving `--device auto` calls `torch.cuda.is_available()`
+           before anything else runs, and depending on the torch build (whether
+           device counting goes through NVML) that can leave enough CUDA state
+           in the parent that a forked child raises "Cannot re-initialize CUDA
+           in forked subprocess" on its first allocation.
+
+        2. OPENMP AFTER FORK. The fork happens right after `fit_hgb`, and
+           sklearn's histogram booster runs an OpenMP pool. A `fork()` from a
+           process with a live OpenMP/BLAS pool can DEADLOCK in the child
+           rather than fail -- CPython 3.12+ warns about exactly this. A hang
+           is worse than an error, because it strands the run silently with
+           the replay warm.
+
+        Both are properties of the installed toolchain, so this measures them:
+        one throwaway fork that touches the device AND runs a small threaded
+        matmul, waited on with a DEADLINE. Timeout is treated as failure, so a
+        deadlock degrades to the sequential path instead of hanging the run.
+        Returns None when forking is safe, else the reason it is not.
+
+        Coverage is partial and deliberately stated: the probe child does far
+        less than a training child, so it can clear a hazard a real worker
+        would hit. The short-window rehearsal in `--parallel-seeds`' help text
+        is the real gate; this only makes the common failures cheap and loud.
+        """
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                with open(os.devnull, "w") as null:
+                    os.dup2(null.fileno(), 1)
+                    os.dup2(null.fileno(), 2)
+                # Threaded CPU work first: this is what an OpenMP-after-fork
+                # deadlock hangs on, and it hangs on the parent's pool, not the
+                # device.
+                probe = torch.ones(256, 256) @ torch.ones(256, 256)
+                if device != "cpu":
+                    probe = torch.zeros(8, device=device)
+                    if device.startswith("cuda"):
+                        torch.cuda.synchronize()
+                status = 0 if probe.numel() else 1
+            except BaseException:  # noqa: BLE001 -- any failure means "no"
+                pass
+            finally:
+                os._exit(status)
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            done, raw_status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                if os.waitstatus_to_exitcode(raw_status) == 0:
+                    return None
+                return (
+                    f"a forked child could not run on {device!r} -- the parent "
+                    "has already touched the driver, so children inherit an "
+                    "unusable context (measured with a throwaway fork, not "
+                    "assumed; --device cpu is unaffected)"
+                )
+            if time.monotonic() >= deadline:
+                import signal
+
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+                return (
+                    f"a forked child made no progress within {timeout_s:.0f}s "
+                    "-- most likely an OpenMP/BLAS pool inherited across "
+                    "fork(), which deadlocks rather than failing. Sequential "
+                    "seeds are correct and unaffected"
+                )
+            time.sleep(0.05)
+
     def _fork_guard_reason(workers: int) -> str | None:
         """Why forked seeds would be unsafe RIGHT NOW, or None if they are safe.
 
@@ -1520,7 +1601,7 @@ def run(args: argparse.Namespace) -> dict:
                 "a CUDA context already exists in the parent process and does "
                 "not survive fork"
             )
-        return None
+        return _fork_probe(args.device)
 
     def _train_seeds(source_factory, tag, drop, tabular) -> list[dict]:
         """All seeds of one config: sequential, or forked workers sharing the replay.
