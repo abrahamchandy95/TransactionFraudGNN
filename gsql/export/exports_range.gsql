@@ -148,21 +148,18 @@ topology-export credential cannot execute. Measure it, then move it.
 
 INSTALLING THIS
 ---------------
-NOT wired into `install.QUERY_FILES` and NOT named in
-`gsql/install/install_queries.gsql`, so `make install-queries` is byte-for-byte
-unchanged and the default fill path cannot reach these queries. Opting in is
-four deliberate steps:
+Wired (commit c650f17): registered in `tfgnn.tigergraph.queries`, listed in
+`install.QUERY_FILES`, and named in `gsql/install/install_queries.gsql`, so the
+next `make install-queries` creates and installs both.
+`tfgnn.tigergraph.catalog_check` (run by `make check`) asserts all three places
+agree, so this file can no longer ship unreachable.
 
-  1. create this file on the instance;
-  2. add `tfgnn_export_transactions_range` and
-     `tfgnn_export_memory_relations_range` to the `INSTALL QUERY -force` list;
-  3. add two `Query(...)` entries to `tfgnn.tigergraph.queries` -- `rows_key`
-     set, `cursor` EMPTY (a range reader carries no cursor), `end_field=None`
-     (a range reader knows its own end), `role=Role.TOPOLOGY`, `sort_keys` as
-     documented above;
-  4. put the reader behind its own flag, defaulting off.
+Runtime remains opt-in twice over: the serial default (`--readers 1`) never
+constructs the parallel reader, and the parallel reader PROBES the instance's
+installed catalog and falls back to the keyset pair when these are absent. No
+flag selects the range form directly; installation is the switch.
 
-Until this file has compiled on the target instance, it is a hypothesis.
+Until this file has compiled on the target instance, it is still a hypothesis.
 Nothing in it has ever been executed anywhere.
 
 ACCUMULATORS
