@@ -46,6 +46,12 @@ NULL_COLOR = "#7f7f7f"
 REFERENCE_COLOR = "#9467bd"
 ACCENT = "#d62728"
 
+#: Minimum lift over prevalence for a null baseline to be DRAWN. See
+#: `_panel_vs_nulls`: the runner's refusal rule is exact and stays strict, but
+#: at a 0.1% base rate a null at 1.1x prevalence is noise, and drawing it as a
+#: bar makes the model look like it swept a field of real competitors.
+NULL_PLOT_MIN_LIFT = 2.0
+
 
 class ReportError(RuntimeError):
     pass
@@ -78,12 +84,29 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
     # whatever the label says, and the caption doing the correcting is three
     # lines long and below the chart. The refusal is stated in the title and in
     # the metrics JSON, which is where a reader who wants it will look.
+    # A NULL IS PLOTTED ONLY IF IT CLEARS PREVALENCE BY A VISIBLE MARGIN.
+    #
+    # `is_uninformative` uses a strict `aucpr > prevalence`, which is the right
+    # rule for REFUSING a delta -- it is exact, because a constant scorer's
+    # average precision equals the prevalence identically. It is the wrong rule
+    # for a CHART. Measured on the 17.4M-row run: four nulls sat at 1.04x to
+    # 1.23x prevalence with ROC between 0.43 and 0.53 -- statistically
+    # distinguishable from constant across 2.6M rows, and practically noise --
+    # so all four passed the gate and were drawn as bars. Five flat bars beside
+    # a tall model bar reads as a sweep no matter what the caption says.
+    #
+    # At a 0.1% base rate an effect under 2x prevalence is not a competitor,
+    # and that threshold is stated in the panel title rather than applied
+    # silently. Everything evaluated stays in the metrics JSON.
+    prevalence_now = (run.get("test") or {}).get("prevalence") or 0.0
+    floor = NULL_PLOT_MIN_LIFT * prevalence_now
     nulls = {
         name: b["aucpr"]
         for name, b in run.get("baselines", {}).items()
         if isinstance(b, dict)
         and isinstance(b.get("aucpr"), float)
         and name not in excluded
+        and b["aucpr"] >= floor
     }
     references = {
         name: r["aucpr"]
@@ -176,7 +199,7 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         )
 
     ax.set_xlabel("test AUC-PR")
-    dropped = len(excluded)
+    dropped = len(run.get("baselines", {})) - len(nulls)
     if not nulls:
         # Every null was refused. Say so in the title rather than drawing them:
         # the comparison this chart still carries is against the reference
@@ -184,8 +207,9 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         # not depend on label maturity.
         title = (
             "Model vs reference model on identical columns\n"
-            f"({dropped} null baseline(s) scored at or below prevalence on this\n"
-            "window and are excluded -- beating them is an identity, not a margin)"
+            f"(all {dropped} null baselines scored under "
+            f"{NULL_PLOT_MIN_LIFT:g}x the {prevalence_now:.3%} prevalence and are\n"
+            "not plotted -- beating a scorer at the base rate is an identity)"
         )
     else:
         title = (
@@ -522,11 +546,10 @@ def _build_one(directory: Path, path: Path, payload: dict) -> Path:
     fig.text(
         0.5,
         0.005,
-        "An AUC-PR alone is not interpretable at this prevalence — the result is "
-        "the margin over the strongest surviving comparator, which on a window "
-        "shorter than the confirmation delay is the reference model, not a null. "
-        "See docs/RESULTS.md before quoting any number from this chart.",
+        "An AUC-PR alone is not interpretable at this prevalence — the result is the margin over the\n"
+        "strongest surviving comparator. See docs/RESULTS.md before quoting any number from this chart.",
         ha="center",
+        va="bottom",
         fontsize=7.5,
         color=ACCENT,
     )
