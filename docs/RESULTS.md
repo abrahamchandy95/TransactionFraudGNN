@@ -37,10 +37,11 @@
 >
 > One more reason not to quote `artifacts/tuned/` as-is: its null baselines are
 > **stale**. It was produced before the baseline fix and computed them from
-> test-window history only, so it records `device_fanout = 0.0921` where the
-> corrected value on identical rows is **0.3083**. The metrics JSON carries a
-> `WARNING` field saying so. The model's own AUC-PR is unaffected; every *delta*
-> in that file is inflated.
+> test-window history only. The metrics JSON carries a `WARNING` field saying
+> so. The model's own AUC-PR is unaffected; every *delta* in that file is
+> inflated. It also scores against a structural fan-out null that has since
+> been removed from the codebase, so its deltas have no counterpart in any
+> current run.
 >
 > To resolve this properly: re-run the `fused` arm under the current runner with
 > `--seeds 0,1,2`, then re-run the three-pass leak audit against it. Until then
@@ -148,7 +149,7 @@ matched pairs, and it is now a hypothesis with a stated test (§4), not a findin
 | bug | effect | status |
 |---|---|---|
 | `recall_at_fpr` not tie-safe | a constant scorer returned **recall 1.0 at 100% FPR**; three baselines shipped that way | **fixed** — ROC-interpolated |
-| no label-free structural null | the falsification gate could only ever pass | **fixed** — `fanout_score` |
+| no label-free structural null | the falsification gate could only ever pass | **superseded** — a fan-out null was added, then removed (it keyed on an upstream generation artifact since corrected, and its score was a property of the window). The tabular reference model in `tabular.py` is the comparator that does not depend on label maturity. |
 | `baselines` docstring asserted the label nulls were the hard bar | falsified by measurement | **fixed** |
 | test metric taken from the **last** epoch, validation from the **best** | the two numbers are different models | open |
 | row bootstrap on 377 frauds over **61 cards**, 86.5% repeats inside the window | CI ~2.5× too narrow | open — needs card-level block bootstrap |
@@ -163,8 +164,13 @@ Ranked.
 
 1. **Re-run every arm at the same budget, with ≥3 seeds**, and report mean ± sd.
    No component claim is admissible until this exists.
-2. **Report against `fanout_score`, never against a degenerate null.** The
-   comparison that matters is 0.4279 vs 0.3083.
+2. **Report against the tabular reference model, never against a degenerate
+   null.** On a window shorter than the confirmation delay every null in
+   `baselines.py` collapses to prevalence, and a margin over one of those is
+   `model - prevalence` — an identity, not a comparison. The gradient-boosted
+   tree in `tabular.py` is fitted on the same columns under the same causal
+   split and does not depend on label maturity, so it is the comparator that
+   survives this window.
 3. **Card-level block bootstrap** for every interval.
 4. **A longer window** — one exceeding the 30-day confirmation delay, so the
    label-based nulls stop being constants and the evaluation resembles

@@ -893,24 +893,27 @@ def _train_one_seed(
         card_present = np.concatenate(context["card_present"])
         device_present = np.concatenate(context["device_present"])
 
+        # Device no longer reaches the nulls: the structural fan-out baseline
+        # that consumed it was removed (see baselines.py's header -- it keyed
+        # on an upstream generation artifact that has since been corrected, and
+        # its score was a property of the window rather than of the method).
+        # The device arrays are still collected, because endpoint coverage and
+        # the cold-start measurement below both report on them.
         baseline_stream = baselines.Stream(
             entity=np.concatenate(context["card"]),
             ts_ms=np.concatenate(context["ts"]),
             label=np.concatenate(context["y"]).astype(bool),
             label_available_ts_ms=np.concatenate(context["avail"]),
             n_entities=layout.total,
-            shared=np.concatenate(context["device"]),
-            counterpart=np.concatenate(context["card"]),
-            n_shared=layout.total,
             entity_present=card_present,
-            shared_present=device_present,
-            counterpart_present=card_present,
         )
 
-        # Measured coverage, printed rather than assumed. If Device reads
-        # 1.0000 the absent-endpoint aliasing never fires on this corpus and a
-        # weak structural null needs a different explanation; below 1.0 it was
-        # corrupting the only null the headline was measured against. The
+        # Measured coverage, printed rather than assumed. Device coverage no
+        # longer feeds a null, but it still decides whether the Device half of
+        # the model's memory has anything to hold: below 1.0 means rows whose
+        # device endpoint is absent are being aliased onto one real node by
+        # `StreamBatcher._globals`, which is worth seeing rather than guessing.
+        # The
         # fraud-conditional figure is the one that carries sign information --
         # device-less rows being fraud-enriched or fraud-depleted pushes the
         # counter in opposite directions.

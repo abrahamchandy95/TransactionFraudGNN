@@ -18,32 +18,36 @@ Keep the three label-based nulls anyway: on a window longer than the 30-day
 confirmation delay they stop being constants and become meaningful again, and
 their degeneracy here is itself a reportable property of the evaluation window.
 
-AND THE STRUCTURAL NULL IS NOT RELIABLY A COMPETITOR EITHER
------------------------------------------------------------
-An earlier revision of this header promoted `fanout_score` to "the null that
-actually competes" on a measurement of **AUC-PR 0.3083** with 96/96 precision at
-`score >= 5`. That is one window's number and it does not generalize -- both
-statements below were measured with the same `--start-after-seq/--stop-after-seq`
-flags, so identify the corpus by PREVALENCE, never by the sequence bounds:
+THERE IS NO LABEL-FREE NULL HERE, AND THAT IS A DELIBERATE REMOVAL
+-------------------------------------------------------------------
+A structural counter over shared endpoints ("how many distinct cards has this
+device already been used by?") lived here and was, for a while, promoted as the
+null that actually competes. It is gone. Two reasons, and the second is the one
+that settles it:
 
-  prevalence 0.12566%  ->  device_fanout AUC-PR 0.3083, ROC 0.608
-  prevalence 0.10433%  ->  device_fanout AUC-PR 0.00096, ROC 0.414 (BELOW chance)
+ 1. It never generalized. Measured AUC-PR 0.3083 on one window and 0.00096 --
+    below chance -- on another, from the same generator. A null whose score is
+    a property of the window rather than of the method cannot function as a
+    control.
+ 2. The signal it keyed on was an artifact of upstream data generation, and
+    that generator defect has since been corrected. So the baseline was
+    measuring a bug that no longer exists.
 
-On the second, every null in this module landed at or below prevalence. Note
-also that the second measurement predates the presence-mask fix in `Stream`: it
-was taken while absent endpoints were silently aliased onto local id 0, so part
-of that collapse may be the bug rather than the corpus. Do not quote either
-number as a property of payments data. `is_uninformative` exists so the runner
-decides per window, from that window's own numbers, whether any null here is a
-control at all -- and refuses to report a margin when none is.
+The consequence is stated plainly rather than discovered: on any window whose
+test period is shorter than the confirmation delay, EVERY null in this module
+is degenerate, so no margin against a null can be reported at all. That is what
+`is_uninformative` and the runner's NO_INFORMATIVE_NULL branch are for. It is
+the correct outcome -- a margin against a scorer sitting at prevalence is
+`model - prevalence`, an identity wearing a comparison's clothes. The real
+comparator on such a window is the tabular reference model in `tabular.py`,
+which is trained on the same columns and is not affected by label maturity.
 
 CAUSALITY
 ---------
 Every baseline is strictly causal in the same way the model is: it consumes
-events in stream order and scores row `i` using only rows `< i`. The label-based
-ones additionally gate on `label_available_ts_ms`, so a fraud confirmed 30 days
-later is not knowable at the next transaction. `fanout_score` needs no such gate
-because it never reads a label at all.
+events in stream order and scores row `i` using only rows `< i`. They all
+additionally gate on `label_available_ts_ms`, so a fraud confirmed 30 days
+later is not knowable at the next transaction.
 """
 
 from dataclasses import dataclass
@@ -67,25 +71,16 @@ class Stream:
     label: BoolArray          # the eventual outcome
     label_available_ts_ms: IntArray
     n_entities: int
-    #: Optional, and load-bearing for the only baseline that actually competes:
-    #: the SHARED entity (device) and the COUNTERPARTY (card) per row. Together
-    #: they support a structural fan-out counter that uses no labels at all.
-    shared: IntArray | None = None
-    counterpart: IntArray | None = None
-    n_shared: int = 0
-    #: Which rows actually HAVE each endpoint. Load-bearing, and the reason is
-    #: not obvious: `StreamBatcher._globals` rewrites an absent endpoint from
-    #: -1 to `layout.offsets[node_type]`, which is a REAL node (local id 0 of
-    #: that type). A `d < 0` guard downstream is therefore dead code, and every
-    #: endpoint-less row silently accumulates into one mega-bucket whose
-    #: distinct-counterparty count grows monotonically over the whole prefix --
-    #: a time trend wearing a structural counter's clothes. The masks travel
-    #: beside the ids rather than being folded back into them, because `entity`
-    #: is used as a raw index (`last[entity[i]]`) where -1 wraps to the last
-    #: table row instead of raising.
+    #: Which rows actually HAVE the entity endpoint. Load-bearing, and the
+    #: reason is not obvious: `StreamBatcher._globals` rewrites an absent
+    #: endpoint from -1 to `layout.offsets[node_type]`, which is a REAL node
+    #: (local id 0 of that type). A `d < 0` guard downstream is therefore dead
+    #: code, and every endpoint-less row silently accumulates into one
+    #: mega-bucket. The mask travels beside the ids rather than being folded
+    #: back into them, because `entity` is used as a raw index
+    #: (`last[entity[i]]`) where -1 wraps to the last table row instead of
+    #: raising.
     entity_present: BoolArray | None = None
-    shared_present: BoolArray | None = None
-    counterpart_present: BoolArray | None = None
 
     def __post_init__(self) -> None:
         if np.any(np.diff(self.ts_ms) < 0):
@@ -93,8 +88,6 @@ class Stream:
 
         for ids, mask, n, name in (
             (self.entity, self.entity_present, self.n_entities, "entity"),
-            (self.shared, self.shared_present, self.n_shared, "shared"),
-            (self.counterpart, self.counterpart_present, self.n_entities, "counterpart"),
         ):
             if ids is None:
                 continue
@@ -111,7 +104,7 @@ class Stream:
                 )
 
     def present(self, which: str) -> BoolArray:
-        """The presence mask for `entity`/`shared`/`counterpart`, defaulted.
+        """The presence mask for `entity`, defaulted.
 
         Falling back to `ids >= 0` keeps a caller that predates the masks
         working, while a caller that passes globals gets an all-true mask --
@@ -221,60 +214,21 @@ def edgebank_score(stream: Stream, window_days: float | None = 30.0) -> FloatArr
     return ((last >= 0) & ((stream.ts_ms - last) <= horizon)).astype("float64")
 
 
-def fanout_score(stream: Stream) -> FloatArray:
-    """Distinct counterparties previously seen on this row's shared entity.
-
-    "How many different cards has this device already been used by?" -- zero
-    parameters, no training, and **no labels at all**, so it is causal by
-    construction rather than by a maturity argument. That last property is why
-    it is worth keeping: it is the only null here that cannot be killed by a
-    test window shorter than the 30-day confirmation delay, which is what
-    flattens recency, persistence and EdgeBank into constants.
-
-    ITS SCORE IS A PROPERTY OF THE WINDOW, NOT OF THE METHOD. See the module
-    header: 0.3083 on one window and 0.00096 on another. Do not carry a number
-    for it in prose -- read it from the run.
-
-    THE ABSENT-DEVICE TRAP. `shared` arrives as a GLOBAL memory id, and
-    `StreamBatcher._globals` maps an absent endpoint to `layout.offsets[type]`,
-    a real node. Without `shared_present` every device-less row lands in one
-    bucket whose distinct-card count only ever grows, so the counter smuggles in
-    a monotone function of stream position. That is why the guard here is the
-    mask and not `d < 0`, which cannot fire on data from this pipeline.
-    """
-    if stream.shared is None or stream.counterpart is None:
-        raise ValueError(
-            "fanout_score needs Stream.shared and Stream.counterpart; without "
-            "them the only nulls available are the degenerate label-based ones"
-        )
-    shared_present = stream.present("shared")
-    counterpart_present = stream.present("counterpart")
-    seen: list[set[int]] = [set() for _ in range(max(stream.n_shared, 1))]
-    out = np.zeros(stream.ts_ms.size, dtype=np.float64)
-    for i in range(stream.ts_ms.size):
-        if not shared_present[i]:
-            # No device edge is no evidence. Scoring it 0 is right; folding it
-            # into local id 0's set would make one bucket's count a proxy for
-            # elapsed time.
-            continue
-        d = int(stream.shared[i])
-        out[i] = len(seen[d])
-        if counterpart_present[i]:
-            seen[d].add(int(stream.counterpart[i]))
-    return out
-
-
 def all_baselines(stream: Stream) -> dict[str, FloatArray]:
-    """Every null baseline, keyed by the name a report should use."""
-    out = {
+    """Every null baseline, keyed by the name a report should use.
+
+    All four read labels, so all four go degenerate on a test window shorter
+    than the confirmation delay. That is a property of the window, not a
+    defect here, and the runner is what refuses to report a margin when it
+    happens -- see the module header on why the structural null that used to
+    sit beside these was removed rather than kept as a fallback.
+    """
+    return {
         "recency_7d": recency_score(stream, halflife_days=7.0),
         "persistence": persistence_score(stream),
         "edgebank_30d": edgebank_score(stream, window_days=30.0),
         "edgebank_unbounded": edgebank_score(stream, window_days=None),
     }
-    if stream.shared is not None and stream.counterpart is not None:
-        out["device_fanout"] = fanout_score(stream)
-    return out
 
 
 def is_degenerate(scores: FloatArray) -> bool:
@@ -314,14 +268,15 @@ def is_uninformative(aucpr: float, prevalence: float) -> bool:
     `_average_precision` returns the prevalence identically. A null at or below
     that number is the constant scorer wearing a hat.
 
-    WHY NOT ALSO DISQUALIFY ROC-AUC <= 0.5. Tempting -- `device_fanout` scored
-    0.414 -- and wrong. The reported delta is in AUC-PR, and a null can rank a
-    handful of positives at the very top (AUC-PR above prevalence) while being
-    anti-correlated through the bulk (ROC below 0.5). Disqualifying it would
-    remove the STRONGEST competitor, and a smaller competitor set makes the
-    model's margin look bigger. That is the wrong direction of error for a
-    guard whose whole purpose is to stop the margin from flattering the model.
-    Sub-chance ROC is recorded as a flag, never as a veto.
+    WHY NOT ALSO DISQUALIFY ROC-AUC <= 0.5. Tempting -- a null measured here
+    once scored 0.414 -- and wrong. The reported delta is in AUC-PR, and a null
+    can rank a handful of positives at the very top (AUC-PR above prevalence)
+    while being anti-correlated through the bulk (ROC below 0.5).
+    Disqualifying it would remove the STRONGEST competitor, and a smaller
+    competitor set makes the model's margin look bigger. That is the wrong
+    direction of error for a guard whose whole purpose is to stop the margin
+    from flattering the model. Sub-chance ROC is recorded as a flag, never as
+    a veto.
 
     NaN (no positives on the window) counts as uninformative.
     """
