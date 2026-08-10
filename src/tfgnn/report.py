@@ -207,9 +207,8 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         # not depend on label maturity.
         title = (
             "Model vs reference model on identical columns\n"
-            f"(all {dropped} null baselines scored under "
-            f"{NULL_PLOT_MIN_LIFT:g}x the {prevalence_now:.3%} prevalence and are\n"
-            "not plotted -- beating a scorer at the base rate is an identity)"
+            f"(all {dropped} nulls scored under {NULL_PLOT_MIN_LIFT:g}x the "
+            f"{prevalence_now:.3%} base rate — not plotted)"
         )
     else:
         title = (
@@ -225,37 +224,159 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
     ax.grid(axis="x", alpha=0.25)
 
 
-def _panel_recall_at_fpr(ax, payload: dict) -> None:
-    run = payload["runs"][0]
-    rec = (run.get("test") or {}).get("recall_at_fpr") or {}
-    if not rec:
+def _seed_stats(payload: dict, block: str) -> dict[str, tuple[float, float]]:
+    """key -> (mean, sd) across seeds for a dict-valued metric in `test`.
+
+    The AUC-PR panel reports the across-seed mean; these panels used to report
+    seed 0 alone, so the same figure quoted two different runs depending on
+    which panel you read.
+    """
+    per_key: dict[str, list[float]] = {}
+    for run in payload.get("runs", []):
+        for key, value in ((run.get("test") or {}).get(block) or {}).items():
+            if isinstance(value, (int, float)):
+                per_key.setdefault(key, []).append(float(value))
+    return {
+        k: (float(np.mean(v)), float(np.std(v, ddof=1)) if len(v) > 1 else 0.0)
+        for k, v in per_key.items()
+    }
+
+
+def _operating_panel(
+    ax, payload: dict, block: str, xlabel: str, title: str, ceiling: bool = False
+) -> None:
+    """Model vs reference model at fixed operating points.
+
+    THIS PANEL CARRIES THE CLAIM, so it has to carry the COMPARISON. It used to
+    draw the model alone, which made the two most business-legible numbers in
+    the figure -- how much fraud is caught at a fixed false-positive budget, and
+    how clean a review queue is -- the only ones with nothing to compare
+    against. The reference model is fitted on identical columns and already
+    records the same metrics; not plotting them was an omission, not a choice.
+    """
+    model = _seed_stats(payload, block)
+    if not model:
         ax.set_visible(False)
         return
-    keys = list(rec)
-    ax.bar(keys, [rec[k] for k in keys], color=MODEL_COLOR)
+    reference = _reference(payload)
+    ref_values = (reference[1].get(block) or {}) if reference else {}
+
+    keys = list(model)
+    index = np.arange(len(keys))
+    width = 0.38 if ref_values else 0.6
+
+    ax.bar(
+        index - (width / 2 if ref_values else 0),
+        [model[k][0] for k in keys],
+        width,
+        yerr=[model[k][1] for k in keys] if any(model[k][1] for k in keys) else None,
+        capsize=3,
+        color=MODEL_COLOR,
+        label=f"model ({payload.get('arm')})",
+    )
     for i, k in enumerate(keys):
-        ax.text(i, rec[k], f"{rec[k]:.3f}", ha="center", va="bottom", fontsize=8)
-    ax.set_ylim(0, max(1.0, max(rec.values()) * 1.15))
-    ax.set_xlabel("false positive rate")
-    ax.set_ylabel("recall")
-    ax.set_title("Recall at fixed FPR\n(the operating point)", fontsize=9)
+        ax.text(
+            i - (width / 2 if ref_values else 0),
+            # Above the whisker, not through it.
+            model[k][0] + model[k][1] + 0.015,
+            f"{model[k][0]:.3f}",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            fontweight="bold",
+        )
+
+    if ref_values:
+        ax.bar(
+            index + width / 2,
+            [ref_values.get(k, 0.0) for k in keys],
+            width,
+            color=REFERENCE_COLOR,
+            label=f"{reference[0]} [reference]",
+        )
+        for i, k in enumerate(keys):
+            value = ref_values.get(k, 0.0)
+            ratio = model[k][0] / value if value else float("inf")
+            ax.text(
+                i + width / 2,
+                value,
+                f"{value:.3f}\n({ratio:.1f}x)" if np.isfinite(ratio) else f"{value:.3f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.5,
+            )
+
+    top = max(
+        [model[k][0] + model[k][1] for k in keys] + [*ref_values.values(), 0.0]
+    )
+
+    # THE CEILING IS NOT 1.0 AND SAYING SO PREVENTS A REAL MISREADING.
+    # Precision at k cannot exceed positives/k: with 3,105 frauds in the window,
+    # reviewing 10,000 alerts caps precision at 0.310 however good the model is.
+    # Without this line, 0.267 beside 0.782 reads as a collapse rather than as
+    # 86% of what is achievable.
+    if ceiling:
+        positives = (payload["runs"][0].get("test") or {}).get("positives")
+        if positives:
+            caps = []
+            for i, k in enumerate(keys):
+                digits = "".join(c for c in k if c.isdigit())
+                if not digits:
+                    caps.append(None)
+                    continue
+                n = int(digits) * (1000 if "k" in k.lower() else 1)
+                cap = min(1.0, positives / n)
+                # A ceiling of 1.0 does not bind and says nothing; drawing it
+                # just puts a red line through the legend.
+                if cap >= 1.0:
+                    caps.append(None)
+                    continue
+                caps.append(cap)
+                ax.plot(
+                    [i - 0.45, i + 0.45], [cap, cap], ls="--", lw=1.4, color=ACCENT
+                )
+                ax.text(
+                    i,
+                    cap,
+                    f"ceiling {cap:.3f} — only {positives:,} frauds exist",
+                    color=ACCENT,
+                    fontsize=7,
+                    ha="center",
+                    va="bottom",
+                )
+            top = max([top] + [c for c in caps if c])
+
+    ax.set_xticks(index)
+    ax.set_xticklabels(keys)
+    ax.set_ylim(0, min(1.05, top * 1.30) if top else 1.0)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(block.split("_")[0])
+    ax.set_title(title, fontsize=9)
+    ax.legend(fontsize=7.5, loc="upper left")
     ax.grid(axis="y", alpha=0.25)
+
+
+def _panel_recall_at_fpr(ax, payload: dict) -> None:
+    _operating_panel(
+        ax,
+        payload,
+        "recall_at_fpr",
+        "false positive rate budget",
+        "Fraud caught at a fixed false-alarm budget\n"
+        "(bars = mean over seeds, whisker = across-seed sd)",
+    )
 
 
 def _panel_precision_at_k(ax, payload: dict) -> None:
-    run = payload["runs"][0]
-    pak = (run.get("test") or {}).get("precision_at_k") or {}
-    if not pak:
-        ax.set_visible(False)
-        return
-    keys = list(pak)
-    ax.bar(keys, [pak[k] for k in keys], color=MODEL_COLOR)
-    for i, k in enumerate(keys):
-        ax.text(i, pak[k], f"{pak[k]:.3f}", ha="center", va="bottom", fontsize=8)
-    ax.set_xlabel("alerts reviewed (k)")
-    ax.set_ylabel("precision")
-    ax.set_title("Precision at k\n(review-queue quality)", fontsize=9)
-    ax.grid(axis="y", alpha=0.25)
+    _operating_panel(
+        ax,
+        payload,
+        "precision_at_k",
+        "alerts sent for review (k highest-scoring transactions)",
+        "Review-queue quality: share of the top k that is real fraud\n"
+        "(dashed = the most any scorer could achieve at this k)",
+        ceiling=True,
+    )
 
 
 def _reference(payload: dict) -> tuple[str, dict] | None:
@@ -291,22 +412,35 @@ def _panel_client_aucpr(ax, payload: dict) -> None:
     bars = ax.barh(labels, values, color=colors, height=0.5)
     ax.invert_yaxis()
 
+    # Same pairing rule as `_panel_vs_nulls`, and for the same reason: the bar
+    # is the ACROSS-SEED mean, so the whisker must be the across-seed spread.
+    # Pairing it with runs[0]'s within-seed bootstrap interval produced a
+    # negative error bar on the ablation control -- seed 0 sits above the
+    # five-seed mean there -- which aborted the whole figure.
     interval = (payload["runs"][0].get("test") or {}).get("aucpr_interval") or {}
+    sd = payload.get("test_aucpr_sd")
     # The label must clear the whisker, not sit on it -- `right` tracks the
     # rightmost ink per bar rather than the bar length.
     right = list(values)
-    if "lower" in interval:
-        mean = values[0]
+    mean = values[0]
+    low_err = high_err = None
+    if sd:
+        low_err = high_err = float(sd)
+    elif "lower" in interval and len(payload.get("runs", [])) == 1:
+        low_err = mean - interval["lower"]
+        high_err = interval["upper"] - mean
+    if low_err is not None:
+        low_err, high_err = max(0.0, low_err), max(0.0, high_err)
         ax.errorbar(
             mean,
             0,
-            xerr=[[mean - interval["lower"]], [interval["upper"] - mean]],
+            xerr=[[low_err], [high_err]],
             fmt="none",
             ecolor="black",
             capsize=4,
             lw=1.2,
         )
-        right[0] = interval["upper"]
+        right[0] = mean + high_err
     span = max(right) if right else 1.0
     for bar, v, edge in zip(bars, values, right):
         ax.text(
@@ -373,21 +507,29 @@ def _panel_learning_curve(ax, payload: dict) -> None:
         epochs = [h["epoch"] for h in history]
         values = [h["validation_aucpr"] for h in history]
         seed = run.get("seed")
-        (line,) = ax.plot(
-            epochs, values, marker="o", ms=3, alpha=0.45, label=f"seed {seed} (raw)"
-        )
+        # ONE LEGEND ENTRY PER SEED, NOT TWO.
+        #
+        # Each seed draws two series -- the per-epoch score and the smoothed
+        # score selection actually reads -- and both used to be labelled, so
+        # five seeds produced a ten-entry legend of "(raw)" and "(mean3,
+        # selected on)". "raw" is internal vocabulary that says nothing to a
+        # reader about what the faint line IS, and the legend ended up larger
+        # than the plot. The distinction now lives in the axis title, where it
+        # is stated in words once.
+        (line,) = ax.plot(epochs, values, marker="o", ms=3, alpha=0.30)
         # The smoothed series is what selection actually reads, so plotting only
-        # the raw one shows a curve whose argmax is not the circled point.
+        # the per-epoch one shows a curve whose argmax is not the circled point.
         smoothed = [h.get("validation_aucpr_smoothed") for h in history]
         if any(s is not None for s in smoothed):
-            window = run.get("config", {}).get("select_window")
             ax.plot(
                 [e for e, s in zip(epochs, smoothed) if s is not None],
                 [s for s in smoothed if s is not None],
                 color=line.get_color(),
                 lw=2.0,
-                label=f"seed {seed} (mean{window}, selected on)",
+                label=f"seed {seed}",
             )
+        else:
+            line.set_label(f"seed {seed}")
         best = run.get("config", {}).get("best_epoch")
         if best:
             match = next((h for h in history if h["epoch"] == best), None)
@@ -430,8 +572,12 @@ def _panel_learning_curve(ax, payload: dict) -> None:
         return
     ax.set_xlabel("epoch")
     ax.set_ylabel("validation AUC-PR")
-    ax.set_title("Learning curve\n(circled = checkpoint used for test)", fontsize=9)
-    ax.legend(fontsize=7)
+    ax.set_title(
+        "Learning curve — validation AUC-PR per epoch\n"
+        "faint = each epoch, bold = 3-epoch average, circle = chosen checkpoint",
+        fontsize=9,
+    )
+    ax.legend(fontsize=7.5, ncol=2)
     ax.grid(alpha=0.25)
 
 
