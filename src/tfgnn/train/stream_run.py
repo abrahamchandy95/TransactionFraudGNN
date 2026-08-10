@@ -871,14 +871,14 @@ def _train_one_seed(
             f"; Card {_coverage['card_window']:.4f} window"
         )
 
-        # ---- seed-invariant products, computed once per config ------------
+        # ---- the per-config cache, and its proof obligation ---------------
         #
-        # Everything in `shared` below is a function of `context` and the
-        # tabular fit alone -- never of `model_scores` -- and the eval pass
+        # Everything placed in `shared` below is a function of `context` and
+        # the tabular fit alone -- never of `model_scores` -- and the eval pass
         # runs on the fixed grid, so it is bit-identical across seeds. The
-        # fingerprint is the proof obligation: if it ever differs between
-        # seeds, reusing seed 0's nulls would be silently wrong, so the run
-        # refuses instead.
+        # fingerprint is what makes that a checked invariant rather than an
+        # argument: if it ever differs between seeds, reusing seed 0's products
+        # would be silently wrong, so the run refuses instead.
         if shared is None:
             shared = {}
         fingerprint = (
@@ -896,6 +896,55 @@ def _train_one_seed(
                 "impossible -- and the seed-invariant cache would silently "
                 "report the first seed's null landscape for every seed if it "
                 "proceeded."
+            )
+
+        # ---- inductive capacity, MEASURED on this corpus -------------------
+        #
+        # The architecture's inductive claim -- no per-node parameter exists,
+        # so an entity never seen during training is still scorable -- is only
+        # as interesting as the share of test traffic it actually covers. That
+        # share lived in a source comment as a figure from an older corpus,
+        # which is precisely the stale cross-run number this project has been
+        # burned by before. It costs nothing to measure properly: `context` is
+        # the whole window in stream order and the test split is last, so
+        # "never appeared before the test window" is one vectorized pass over
+        # arrays already in RAM. No query, no extra pass over the stream.
+        #
+        # Two figures, because they answer different questions. The ROW share
+        # is how much test traffic rides on an entity with no history (the
+        # operational number). The DISTINCT share is what fraction of the
+        # entities themselves are new (the architectural one). Reported for
+        # Card and Device -- the two memory-bearing endpoints the context
+        # carries.
+        if "cold_start" not in shared:
+            cold: dict[str, dict] = {}
+            for name, ids, present in (
+                ("Card", np.concatenate(context["card"]), card_present),
+                ("Device", np.concatenate(context["device"]), device_present),
+            ):
+                before = np.zeros(layout.total, dtype=bool)
+                before[ids[(~test_mask) & present]] = True
+                test_ids = ids[test_mask & present]
+                if test_ids.size == 0:
+                    continue
+                distinct = np.unique(test_ids)
+                cold[name] = {
+                    "test_rows_on_unseen_entity": float(1.0 - before[test_ids].mean()),
+                    "distinct_test_entities_unseen": float(
+                        1.0 - before[distinct].mean()
+                    ),
+                    "distinct_test_entities": int(distinct.size),
+                }
+            shared["cold_start"] = cold
+        payload["cold_start"] = shared["cold_start"]
+        for name, figures in payload["cold_start"].items():
+            print(
+                f"  cold start {name}: "
+                f"{figures['test_rows_on_unseen_entity']:.1%} of test rows are on "
+                f"an entity with no prior history; "
+                f"{figures['distinct_test_entities_unseen']:.1%} of the "
+                f"{figures['distinct_test_entities']:,} distinct test "
+                f"{name.lower()}s are new"
             )
 
         # ---- the reference model, reported BEFORE the nulls ---------------

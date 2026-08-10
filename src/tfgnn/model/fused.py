@@ -143,8 +143,15 @@ class FusedFraudModel(nn.Module):
         # When the relational half does not read memory it needs *some* node
         # input. A per-TYPE embedding (not per node) keeps the model inductive:
         # a learnable per-node id embedding cannot generalize to a card unseen
-        # in training, and 41% of test cards were unseen in the previous era's
-        # measurement.
+        # in training, and it would also grow with the entity count rather than
+        # staying at 3 x memory_dim.
+        #
+        # HOW MUCH that inductive capacity is worth on a given corpus is a
+        # MEASUREMENT, not a constant, and this comment used to assert a
+        # percentage carried over from an older corpus with different data.
+        # `stream_run` now measures it on the window actually being run and
+        # writes it to the metrics JSON under `cold_start`; read it there
+        # rather than trusting a number frozen into a source comment.
         self.type_embedding = nn.ParameterDict(
             {t: nn.Parameter(torch.randn(config.memory_dim) * 0.02)
              for t in config.memory_node_types}
