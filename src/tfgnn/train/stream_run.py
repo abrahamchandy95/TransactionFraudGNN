@@ -232,15 +232,28 @@ def _step(
     batcher.commit(batch)
     model.detach_memory()
 
-    supervised = int(training_label_known.sum()) if training and split != "warmup" else 0
+    labeled = training_label_known.sum()
+    supervised = int(labeled) if training and split != "warmup" else 0
 
+    # The loss and its denominator leave as DETACHED TENSORS, not floats. The
+    # caller averages them once per epoch, so recording a loss curve costs one
+    # host sync per epoch rather than one per batch -- the same reason
+    # `Trainer.step` hands back grad_norm as a tensor.
+    #
+    # Validation batches reach here with `training=False`, so they compute a
+    # loss under no_grad and never backprop (`training` is
+    # `split in {warmup, train} and not eval_only`). That is what makes a
+    # validation loss curve available at all, and it is also why `supervised`
+    # stays 0 for them: it counts rows that produced GRADIENT, which is a
+    # different question from rows that had a label.
+    loss_out = loss.detach()
     if not collect:
-        return None, supervised
+        return None, supervised, loss_out, labeled
 
     return (
         torch.sigmoid(logits.detach()).cpu().numpy(),
         batch.y.detach().cpu().numpy(),
-    ), supervised
+    ), supervised, loss_out, labeled
 
 
 def _epoch_pass(
@@ -297,6 +310,18 @@ def _epoch_pass(
 
     supervised_rows = 0
 
+    #: Per-split loss, accumulated as tensors and averaged once at the end.
+    #: WHY THE LOSS IS RECORDED AT ALL: checkpoint selection runs on validation
+    #: AUC-PR, which is the right criterion (the loss is a pos_weight-reweighted
+    #: surrogate dominated by the 99.9% negatives, and a model can lower it
+    #: while ranking positives WORSE). But that left no way to tell an
+    #: underfit run from an overfit one -- "validation AUC-PR still climbing at
+    #: epoch 55" and "training loss flat for 20 epochs" call for opposite
+    #: actions, and neither was observable. Recording both curves costs one
+    #: host sync per epoch and settles it.
+    loss_sum: dict[str, object] = {name: None for name in split_names}
+    loss_rows: dict[str, object] = {name: None for name in split_names}
+
     scores: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
 
     labels: dict[str, list[np.ndarray]] = {name: [] for name in split_names}
@@ -340,7 +365,7 @@ def _epoch_pass(
                     straddles.get(f"{split}->{tail_split}", 0) + int(batch.size())
                 )
 
-            output, supervised = _step(
+            output, supervised, batch_loss, batch_labeled = _step(
                 trainer=trainer,
                 model=model,
                 batcher=batcher,
@@ -352,6 +377,21 @@ def _epoch_pass(
             )
 
             supervised_rows += supervised
+
+            # Accumulate as tensors; averaged once after the pass. Skipped for
+            # warmup (loss is a hardcoded zero there) and for the evaluation
+            # pass (same -- `eval_only` short-circuits `_bce`), because
+            # recording those would put a meaningless 0.0 on the curve and
+            # invite it to be read as a converged loss.
+            if not eval_only and split != "warmup":
+                weight = batch_labeled.to(batch_loss.dtype)
+                weighted = batch_loss * weight
+                loss_sum[split] = (
+                    weighted if loss_sum[split] is None else loss_sum[split] + weighted
+                )
+                loss_rows[split] = (
+                    weight if loss_rows[split] is None else loss_rows[split] + weight
+                )
 
             seen[split] += batch.size()
 
@@ -392,7 +432,17 @@ def _epoch_pass(
             "returned nothing for this window."
         )
 
-    return seen, scores, labels, context, straddles
+    # One sync per split per pass, not per batch.
+    losses = {
+        name: (
+            float(loss_sum[name] / loss_rows[name])
+            if loss_sum[name] is not None and float(loss_rows[name]) > 0
+            else None
+        )
+        for name in split_names
+    }
+
+    return seen, scores, labels, context, straddles, losses
 
 
 def _dropped_width(encoder: Encoder, drop: tuple[str, ...]) -> list[str]:
@@ -556,7 +606,7 @@ def _train_one_seed(
         started = time.time()
         trainer.begin_epoch(epoch)
 
-        _, epoch_scores, epoch_labels, _, _ = _epoch_pass(
+        _, epoch_scores, epoch_labels, _, _, epoch_losses = _epoch_pass(
             trainer=trainer,
             model=model,
             batcher=batcher,
@@ -597,6 +647,14 @@ def _train_one_seed(
         history.append(
             {
                 "epoch": epoch,
+                # Both losses, so an UNCONVERGED run can be diagnosed rather
+                # than guessed at. Training loss still falling with validation
+                # loss following it down means UNDERFIT -- raise --max-epochs.
+                # Training loss falling while validation loss turns up means
+                # the usual overfit, and the AUC-PR selection is what protects
+                # the checkpoint. The two call for opposite actions.
+                "train_loss": epoch_losses.get("train"),
+                "validation_loss": epoch_losses.get("validation"),
                 "validation_aucpr": validation_aucpr,
                 "validation_aucpr_smoothed": smoothed,
                 "selection_window": len(recent),
@@ -605,6 +663,8 @@ def _train_one_seed(
             }
         )
 
+        train_loss = epoch_losses.get("train")
+        val_loss = epoch_losses.get("validation")
         print(
             f"  epoch {epoch:>2}  "
             f"val AUC-PR {displayed_aucpr:.4f}"
@@ -613,6 +673,8 @@ def _train_one_seed(
                 if smoothed is not None and args.select_window > 1
                 else ""
             )
+            + (f"  loss {train_loss:.4f}" if train_loss is not None else "")
+            + (f"/{val_loss:.4f}" if val_loss is not None else "")
             + f"  [{seconds:.0f}s]",
             flush=True,
         )
@@ -691,7 +753,7 @@ def _train_one_seed(
         )
     )
 
-    _, evaluation_scores, evaluation_labels, context, straddles = _epoch_pass(
+    _, evaluation_scores, evaluation_labels, context, straddles, _ = _epoch_pass(
         trainer=trainer,
         model=model,
         batcher=batcher,
