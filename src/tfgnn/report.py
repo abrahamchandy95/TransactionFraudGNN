@@ -71,10 +71,19 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
     for name in run.get("degenerate_baselines", []):
         excluded.setdefault(name, "constant")
 
+    # A null the runner refused to compare against is NOT DRAWN. It used to be
+    # drawn in grey labelled "(not a competitor)", on the reasoning that hiding
+    # it concealed a weak comparison. In practice it did the opposite: five
+    # flat bars at prevalence next to a tall model bar reads as a sweep,
+    # whatever the label says, and the caption doing the correcting is three
+    # lines long and below the chart. The refusal is stated in the title and in
+    # the metrics JSON, which is where a reader who wants it will look.
     nulls = {
         name: b["aucpr"]
         for name, b in run.get("baselines", {}).items()
-        if isinstance(b, dict) and isinstance(b.get("aucpr"), float)
+        if isinstance(b, dict)
+        and isinstance(b.get("aucpr"), float)
+        and name not in excluded
     }
     references = {
         name: r["aucpr"]
@@ -85,10 +94,8 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
     order = sorted(nulls, key=lambda n: nulls[n])
     ref_order = sorted(references, key=lambda n: references[n])
 
-    # An excluded null scores ~prevalence, so its bar has no visible length and
-    # any outline styling is invisible. Say it in the label instead.
     names = (
-        [f"{n}  (not a competitor)" if n in excluded else n for n in order]
+        [n for n in order]
         + [f"{n}  [reference model]" for n in ref_order]
         + [f"model ({payload.get('arm')})"]
     )
@@ -98,23 +105,50 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         payload.get("test_aucpr_mean", float("nan")),
     ]
     colors = (
-        ["#c7c7c7" if n in excluded else NULL_COLOR for n in order]
+        [NULL_COLOR] * len(order)
         + [REFERENCE_COLOR] * len(ref_order)
         + [MODEL_COLOR]
     )
     ax.barh(names, values, color=colors)
 
-    # The model's bootstrap interval, when the run recorded one. Drawn before
-    # the labels so a label can be placed clear of the whisker.
+    # THE WHISKER MUST MATCH THE BAR. The bar is `test_aucpr_mean`, the mean
+    # ACROSS SEEDS. This used to draw `runs[0]["test"]["aucpr_interval"]` around
+    # it -- seed 0's within-seed bootstrap interval around a five-seed mean, two
+    # different quantities. On the ablation control, where seed 0 (0.4335) sits
+    # well above the five-seed mean (0.3693), `mean - lower` went NEGATIVE and
+    # matplotlib refused the call, taking the whole report down with it. The
+    # crash was the visible symptom; the mismatched whisker was the real defect,
+    # and it had been silently drawing the wrong uncertainty on every chart
+    # where it happened not to go negative.
+    #
+    # With several seeds the honest spread on the headline is the across-seed
+    # standard deviation -- the same +/- the run summary prints. With one seed
+    # there is no such spread, and that seed's own bootstrap interval is then
+    # the correctly paired quantity.
     interval = (run.get("test") or {}).get("aucpr_interval") or {}
+    mean = payload.get("test_aucpr_mean")
+    sd = payload.get("test_aucpr_sd")
     upper = values[-1]
-    if "lower" in interval:
-        mean = payload.get("test_aucpr_mean", 0.0)
+    low_err = high_err = None
+
+    if mean is not None and sd:
+        low_err = high_err = float(sd)
+        upper = mean + high_err
+    elif mean is not None and "lower" in interval and len(payload.get("runs", [])) == 1:
+        low_err = mean - interval["lower"]
+        high_err = interval["upper"] - mean
         upper = interval["upper"]
+
+    if low_err is not None:
+        # Clamped, so a degenerate interval can never again abort the report.
+        # A whisker of zero length is a legible statement; a traceback is not.
+        low_err = max(0.0, low_err)
+        high_err = max(0.0, high_err)
+        upper = max(upper, mean + high_err)
         ax.errorbar(
             mean,
             len(names) - 1,
-            xerr=[[mean - interval["lower"]], [interval["upper"] - mean]],
+            xerr=[[low_err], [high_err]],
             fmt="none",
             ecolor="black",
             capsize=4,
@@ -142,20 +176,26 @@ def _panel_vs_nulls(ax, payload: dict) -> None:
         )
 
     ax.set_xlabel("test AUC-PR")
-    if (run.get("null_comparison") or {}).get("status") == "NO_INFORMATIVE_NULL":
-        # The most important thing this chart can say. Without it a reader sees
-        # a tall model bar beside flat null bars and reads a margin that the
-        # runner explicitly refused to compute.
+    dropped = len(excluded)
+    if not nulls:
+        # Every null was refused. Say so in the title rather than drawing them:
+        # the comparison this chart still carries is against the reference
+        # model, which is a trained competitor on identical columns and does
+        # not depend on label maturity.
         title = (
-            "Model vs null baselines -- NO INFORMATIVE NULL ON THIS WINDOW\n"
-            "every null scored at or below prevalence, so the model bar is\n"
-            "UNCOMPARED, not a margin"
+            "Model vs reference model on identical columns\n"
+            f"({dropped} null baseline(s) scored at or below prevalence on this\n"
+            "window and are excluded -- beating them is an identity, not a margin)"
         )
     else:
         title = (
             "Model vs reference model vs null baselines\n"
-            "(a null at or below prevalence carries no ranking information,\n"
-            "so beating it means nothing and it is excluded from the delta)"
+            + (
+                f"({dropped} null(s) at or below prevalence excluded: "
+                "beating them means nothing)"
+                if dropped
+                else "(all nulls shown cleared the constant scorer)"
+            )
         )
     ax.set_title(title, fontsize=9)
     ax.grid(axis="x", alpha=0.25)
@@ -483,8 +523,9 @@ def _build_one(directory: Path, path: Path, payload: dict) -> Path:
         0.5,
         0.005,
         "An AUC-PR alone is not interpretable at this prevalence — the result is "
-        "the margin over the strongest non-degenerate null. See docs/RESULTS.md "
-        "before quoting any number from this chart.",
+        "the margin over the strongest surviving comparator, which on a window "
+        "shorter than the confirmation delay is the reference model, not a null. "
+        "See docs/RESULTS.md before quoting any number from this chart.",
         ha="center",
         fontsize=7.5,
         color=ACCENT,

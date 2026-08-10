@@ -2036,29 +2036,58 @@ def run(args: argparse.Namespace) -> dict:
             if tree_base and tree_got is not None:
                 gnn_retained = got / base
                 tree_retained = tree_got / tree_base
-                if gnn_retained < 0.6 and tree_retained < 0.6:
-                    reading = (
-                        "both collapse -> this is a property of the DATA, not "
-                        "of the architecture"
-                    )
+                # THE COMPARISON IS THE RATIO, NOT TWO INDEPENDENT THRESHOLDS.
+                #
+                # Asking "did each side fall below 60%?" separately reports
+                # "both collapse" when one side keeps 56% and the other keeps
+                # 1% -- a FIFTYFOLD difference flattened into a single word,
+                # and the conclusion drawn from it ("a property of the DATA,
+                # not of the architecture") is the exact opposite of what those
+                # numbers say. Measured on the 17.4M-row causal run: GNN 56%,
+                # tree 1%, and the old rule called that a data property.
+                #
+                # What the control is actually asking is whether the two models
+                # depend on the column to the SAME degree. That is a ratio.
+                ratio = (
+                    gnn_retained / tree_retained
+                    if tree_retained > 0
+                    else float("inf")
+                )
+                if gnn_retained >= 0.6 and tree_retained >= 0.6:
+                    reading = "both held up -> this column was not load-bearing"
                 elif tree_retained >= 0.6 > gnn_retained:
                     reading = (
                         "the tree held up where the GNN did not -> MODEL "
                         "DEFECT: the remaining columns carry signal the GNN "
                         "failed to use"
                     )
-                elif gnn_retained >= 0.6 > tree_retained:
+                elif ratio >= 3.0:
                     reading = (
-                        "the GNN held up where the tree did not -> the "
-                        "memory/relational path is contributing beyond the row"
+                        f"the GNN keeps {ratio:.0f}x more of its performance "
+                        "than the tree -> the memory/relational path carries "
+                        "signal the columns alone do not"
                     )
                 else:
-                    reading = "both held up -> this column was not load-bearing"
+                    reading = (
+                        "both lose a comparable share -> this is a property of "
+                        "the DATA, not of the architecture"
+                    )
                 print(
                     f"    attribution: GNN retains {gnn_retained:.0%}, "
                     f"hgb_raw retains {tree_retained:.0%} "
                     f"({tree_got:.4f} vs {tree_base:.4f}) -- {reading}"
                 )
+                # THRESHOLD-FREE, and the strongest form of the result when it
+                # holds: the ablated model beating the tree that still HAS the
+                # column cannot be explained by the column at all.
+                if got > tree_base:
+                    print(
+                        f"    and the ABLATED model ({got:.4f}) still beats the "
+                        f"FULL-column tree ({tree_base:.4f}) by "
+                        f"{got / tree_base:.1f}x -- whatever the graph and the "
+                        "memory contribute, the tree cannot reach it with the "
+                        "dropped column still in hand"
+                    )
 
         print(f"wrote {control_path}")
         result.setdefault("controls", {})[column] = {
