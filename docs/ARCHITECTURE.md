@@ -27,13 +27,34 @@ setup):
 
 ---
 
-## 1. How the data reaches the model
+## 1. Preprocessing
 
-A `Payment_Transaction` vertex in TigerGraph becomes a row of a float32 matrix,
-a dense endpoint id per memory node type, and a handful of sampled edges,
-inside a batch that is scored and then discarded. **No stage between the
-database and the tensor is a file.** The selected window is walked twice, and
-both walks are REST pages encoded in flight.
+**Preprocessing turns one payment into numbers the model can read.**
+
+A transaction leaves TigerGraph as an ordinary record: some text ids, a decimal
+amount, a category code, a timestamp. None of it can be fed to a neural network
+as it stands. Three things have to be built first, and **none of the three
+exists in the database**:
+
+1. **A feature vector for the payment itself.** Its own fields, encoded into a
+   fixed-width row of float32. Built by `Encoder.transform`.
+2. **A row number for each entity it touches.** The card, merchant and device
+   arrive as text ids, while the memory table is a plain tensor, so every id has
+   to become an integer index into that tensor. Built once, up front.
+3. **A slice of its neighborhood.** The earlier payments the model is allowed to
+   look at, which for a leak-free model means *strictly* earlier ones. Built
+   from the stream as it flows, never queried.
+
+Doing that for every payment in the selected window, in time order, is what this
+section covers, including how much of the work evaluation has to repeat.
+
+Two properties shape how it is done:
+
+- **Nothing is written to disk.** Pages arrive over the API, become arrays, and
+  are consumed. There is no intermediate file at any stage.
+- **The window is read twice by default.** The first read exists only to fit the
+  encoder, and fitting it cannot happen in the same pass that uses it. One
+  opt-in path collapses the two, and it is covered below.
 
 **To *page* a window is to read it in fixed-size chunks**, each request carrying
 a cursor that says where the previous one stopped, until a response comes back
@@ -48,6 +69,9 @@ same procedure repeat across corpus versions and window choices. Numbers
 measured off a particular instance belong in
 [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md); numbers a particular run produced
 belong in its metrics JSON; neither belongs here.
+
+Top to bottom, each stage below names what the payment *is* at that point. The
+last box is where preprocessing stops and "The model" takes over.
 
 ```
 TigerGraph · the graph of record
@@ -93,7 +117,7 @@ columns the encoder finds on the train window; every run records the value it
 got under `encoder_features` in its metrics payload. `page_size` and
 `batch_size` are flags with Makefile defaults.
 
-### 1.1 Pass one buys three things and keeps nothing else
+### 1.1 Pass one: fitting the encoder, before anything is encoded
 
 `stream.source.bootstrap_remote` walks the window with **two REST calls per
 page** and never asks for the label query at all. It learns exactly three
@@ -132,7 +156,7 @@ data passes then collapse into one. It is opt-in, and
 short window and diffs every product; until that prints agreement on a given
 instance, the fast path is a hypothesis rather than a speedup.
 
-### 1.2 Pass two: one ordered walk, three payloads, whatever contract is cheapest
+### 1.2 Pass two: one ordered walk, and the cheapest contract installed
 
 The fill source is three layers, each adding one thing:
 
@@ -178,7 +202,7 @@ milliseconds against a page that took seconds to transport:
    will see. The fused and split assembly paths share this tail deliberately, so
    the two cannot drift.
 
-### 1.3 The window is deliberately held in RAM, and that is the point of the replay
+### 1.3 Why the encoded window is held in RAM
 
 A run is up to `seeds × (max_epochs + 1)` ordered passes over the same window;
 re-reading it that many times over REST is a workload no database should serve.
@@ -200,7 +224,7 @@ but nothing that duplicates the stream. That is what makes the export optional,
 and it is a different claim from "nothing is resident":
 [`STREAMING.md`](STREAMING.md) holds the resident budget.
 
-### 1.4 Training reads the stream, in order, once per epoch
+### 1.4 What training reads, once per epoch
 
 An epoch is one ordered pass over all four windows, warm-up through test, and a
 `Batch` reaches the model in the same order the database produced it. **A TGN's
@@ -223,7 +247,7 @@ Three things happen around each pass rather than inside the model:
 The write is strictly after the score: `model.commit` then `batcher.commit`, so
 an event cannot enter the memory or the neighborhood that scored it.
 
-### 1.5 Evaluation is a whole second pass, at nearly full preprocessing cost
+### 1.5 What evaluation has to repeat, and it is nearly all of it
 
 The eval pass is not a cheap tail on training. It reloads the best-validation
 checkpoint, **resets the memory table and the neighbor buffers, and replays the
