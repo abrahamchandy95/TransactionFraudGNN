@@ -431,7 +431,7 @@ class EventPage:
     transaction_id: list[str]
     event_seq: IntArray
     ts_ms: IntArray
-    raw: npt.NDArray[np.float32]
+    event_features: npt.NDArray[np.float32]
     label: npt.NDArray[np.bool_]
     label_available_ts_ms: IntArray
     #: node type -> dense entity index per row (-1 where absent)
@@ -724,14 +724,14 @@ class RemoteStreamSource(StreamSource):
         drifted copy would hide.
         """
         table = pa.Table.from_pylist(rows)
-        raw, raw_columns = self.encoder.transform(table)
+        event_features, feature_names = self.encoder.transform(table)
         contract.assert_no_forbidden(
-            raw_columns,
-            "EventPage.raw",
+            feature_names,
+            "EventPage.event_features",
         )
         contract.assert_no_raw_clocks(
-            raw_columns,
-            "EventPage.raw",
+            feature_names,
+            "EventPage.event_features",
         )
 
         return EventPage(
@@ -744,7 +744,7 @@ class RemoteStreamSource(StreamSource):
                 [int(row["event_ts_ms"]) for row in rows],
                 dtype=np.int64,
             ),
-            raw=raw,
+            event_features=event_features,
             label=label,
             label_available_ts_ms=available,
             endpoints=endpoints,
@@ -948,14 +948,14 @@ class CachedStreamSource(StreamSource):
             count=n,
         )
 
-        raw, raw_columns = self.encoder.transform(table)
+        event_features, feature_names = self.encoder.transform(table)
         contract.assert_no_forbidden(
-            raw_columns,
-            "EventPage.raw",
+            feature_names,
+            "EventPage.event_features",
         )
         contract.assert_no_raw_clocks(
-            raw_columns,
-            "EventPage.raw",
+            feature_names,
+            "EventPage.event_features",
         )
 
         return EventPage(
@@ -968,7 +968,7 @@ class CachedStreamSource(StreamSource):
                 table.column("event_ts_ms").to_pylist(),
                 dtype=np.int64,
             ),
-            raw=raw,
+            event_features=event_features,
             label=label,
             label_available_ts_ms=available,
             endpoints=endpoints,
@@ -1014,7 +1014,7 @@ class ReplayStreamSource(StreamSource):
     def _bytes(self) -> int:
         total = 0
         for page in self._pages:
-            total += page.raw.nbytes + page.event_seq.nbytes + page.ts_ms.nbytes
+            total += page.event_features.nbytes + page.event_seq.nbytes + page.ts_ms.nbytes
             total += page.label.nbytes + page.label_available_ts_ms.nbytes
             total += sum(v.nbytes for v in page.endpoints.values())
         return total
@@ -1048,7 +1048,7 @@ class ReplayStreamSource(StreamSource):
                             transaction_id=[],
                             event_seq=page.event_seq,
                             ts_ms=page.ts_ms,
-                            raw=page.raw,
+                            event_features=page.event_features,
                             label=page.label,
                             label_available_ts_ms=page.label_available_ts_ms,
                             endpoints=page.endpoints,
@@ -1086,7 +1086,7 @@ class MaskedStreamSource(StreamSource):
     """
 
     inner: StreamSource
-    #: Column positions to KEEP, as indices into the inner source's `raw`.
+    #: Column positions to KEEP, as indices into `EventPage.event_features`.
     keep: npt.NDArray[np.int64]
 
     def reset(self) -> None:
@@ -1098,7 +1098,7 @@ class MaskedStreamSource(StreamSource):
                 transaction_id=page.transaction_id,
                 event_seq=page.event_seq,
                 ts_ms=page.ts_ms,
-                raw=page.raw[:, self.keep],
+                event_features=page.event_features[:, self.keep],
                 label=page.label,
                 label_available_ts_ms=page.label_available_ts_ms,
                 endpoints=page.endpoints,

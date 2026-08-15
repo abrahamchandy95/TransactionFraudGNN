@@ -25,7 +25,7 @@
 # CHANGING THE RUN: VARIABLES, NOT MORE TARGETS
 # ======================================================================
 #
-#     make ARM=raw_relational        one ablation arm
+#     make ARM=event_relational      one ablation arm
 #     make SEEDS=0,1,2               three seeds instead of two
 #     make DEVICE=cuda               force CUDA (auto already finds it)
 #     make START_AFTER_SEQ=... STOP_AFTER_SEQ=...   a different live window
@@ -374,7 +374,7 @@ report:
 # test window shorter than the corpus's label-confirmation delay they are
 # uninformative by construction, so a reader who has not been walked through
 # why reads flat bars as a weakness of the model. The claim was never resting
-# on them -- it rests on delta_vs_hgb_raw, which is on the chart.
+# on them -- it rests on delta_vs_hgb, which is on the chart.
 client:
 	$(RUN) tfgnn.report $(OUT) --client
 
@@ -429,9 +429,9 @@ for p in paths:
         for name, ref in sorted(r.get("reference_models", {}).items()):
             print("      REFERENCE %-16s %.4f  (no graph, no memory, same columns)"
                   % (name, ref.get("aucpr", float("nan"))))
-        hgb = r.get("delta_vs_hgb_raw") or {}
+        hgb = r.get("delta_vs_hgb") or {}
         if "lower" in hgb:
-            print("      paired delta vs hgb_raw: [%.4f, %.4f]" % (hgb["lower"], hgb["upper"]))
+            print("      paired delta vs tree: [%.4f, %.4f]" % (hgb["lower"], hgb["upper"]))
         excluded = r.get("uninformative_baselines", {})
         for name, b in sorted(r.get("baselines", {}).items()):
             if isinstance(b, dict) and isinstance(b.get("aucpr"), float):
@@ -524,4 +524,4 @@ help:
 	@echo
 	@echo "variables: ARM SEEDS DEVICE EPOCHS PATIENCE LR_DECAY_EPOCHS"
 	@echo "           START_AFTER_SEQ STOP_AFTER_SEQ OUT CONTROLS ARGS"
-	@echo "e.g. make ARM=raw_relational SEEDS=0,1,2 DEVICE=cuda"
+	@echo "e.g. make ARM=event_relational SEEDS=0,1,2 DEVICE=cuda"

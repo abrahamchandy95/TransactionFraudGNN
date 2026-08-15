@@ -493,7 +493,7 @@ def _train_one_seed(
     counts = {node_type: len(index[node_type]) for node_type in MEMORY_NODE_TYPES}
 
     layout = MemoryLayout.build(counts)
-    raw_dim = encoder.width() - len(_dropped_width(encoder, dropped_columns))
+    event_dim = encoder.width() - len(_dropped_width(encoder, dropped_columns))
 
     model_config = ModelConfig(
         memory_dim=args.memory_dim,
@@ -513,7 +513,7 @@ def _train_one_seed(
     model = FusedFraudModel(
         model_config,
         counts,
-        raw_dim=raw_dim,
+        event_dim=event_dim,
     ).to(args.device)
 
     batcher = StreamBatcher(
@@ -548,7 +548,7 @@ def _train_one_seed(
         f"arm={args.arm} "
         f"hops={args.hops} "
         f"layers={args.layers} "
-        f"raw_dim={raw_dim} "
+        f"event_dim={event_dim} "
         f"params={parameter_count:,}"
     )
 
@@ -856,7 +856,7 @@ def _train_one_seed(
             },
             "training_labels_as_of_ts_ms": (plan.training_labels_as_of_ts_ms),
             "evaluation_labels_as_of_ts_ms": (plan.evaluation_labels_as_of_ts_ms),
-            "encoder_features": raw_dim,
+            "encoder_features": event_dim,
             "dropped_columns": list(dropped_columns),
             "encoder_dropped": list(encoder.dropped),
         },
@@ -1022,7 +1022,7 @@ def _train_one_seed(
             hgb_test = tabular.scores[test_mask]
             if "hgb_report" not in shared:
                 shared["hgb_report"] = metrics.report(y, hgb_test, resamples=400)
-            payload["reference_models"]["hgb_raw"] = {
+            payload["reference_models"]["hgb_event_features"] = {
                 **shared["hgb_report"],
                 "best_iter": tabular.best_iter,
                 "selection_grid": list(tabular.grid),
@@ -1034,12 +1034,12 @@ def _train_one_seed(
                 "fit_predicate": tabular.fit_predicate,
             }
             hgb_delta = metrics.paired_delta(y, hgb_test, model_scores, resamples=400)
-            payload["delta_vs_hgb_raw"] = hgb_delta
-            hgb_aucpr = payload["reference_models"]["hgb_raw"]["aucpr"]
+            payload["delta_vs_hgb"] = hgb_delta
+            hgb_aucpr = payload["reference_models"]["hgb_event_features"]["aucpr"]
             verdict = "BEATS" if hgb_delta["lower"] > 0 else "does NOT beat"
             print(
                 f"  test AUC-PR {payload['test']['aucpr']:.4f} "
-                f"vs hgb_raw {hgb_aucpr:.4f}  "
+                f"vs hgb_event_features {hgb_aucpr:.4f}  "
                 f"delta [{hgb_delta['lower']:+.4f}, {hgb_delta['upper']:+.4f}]  "
                 f"-> {verdict} the tree on the same columns"
             )
@@ -1899,7 +1899,7 @@ def run(args: argparse.Namespace) -> dict:
             started = time.monotonic()
             tabular = fit_hgb(source_factory(), plan, training_as_of_ts_ms)
             print(
-                f"  reference model hgb_raw: fit {tabular.n_fit_rows:,} train "
+                f"  reference model hgb_event_features: fit {tabular.n_fit_rows:,} train "
                 f"rows ({tabular.n_fit_positives} positives, "
                 f"{tabular.n_features} features), stage {tabular.best_iter} of "
                 f"{tabular.grid[-1] if tabular.grid else 0}, val AUC-PR "
@@ -1914,15 +1914,15 @@ def run(args: argparse.Namespace) -> dict:
             "dropped_columns": list(drop),
         }
         hgb = [
-            payload["reference_models"]["hgb_raw"]["aucpr"]
+            payload["reference_models"]["hgb_event_features"]["aucpr"]
             for payload in runs
-            if "hgb_raw" in payload.get("reference_models", {})
+            if "hgb_event_features" in payload.get("reference_models", {})
         ]
         if hgb:
             # Seed-invariant by construction (one fit per config), so this is a
             # single number rather than a mean -- recorded per config so the
             # control loop can compute the tree's own retention ratio.
-            config_result["hgb_raw_aucpr"] = hgb[0]
+            config_result["hgb_aucpr"] = hgb[0]
         return config_result
 
     result: dict = _run_config(make_source, f"{args.arm}_h{args.hops}l{args.layers}")
@@ -2031,8 +2031,8 @@ def run(args: argparse.Namespace) -> dict:
             #                                and the GNN did not use it
             #   GNN holds, tree collapses -> the relational path is doing real
             #                                work
-            tree_base = result.get("hgb_raw_aucpr")
-            tree_got = control.get("hgb_raw_aucpr")
+            tree_base = result.get("hgb_aucpr")
+            tree_got = control.get("hgb_aucpr")
             if tree_base and tree_got is not None:
                 gnn_retained = got / base
                 tree_retained = tree_got / tree_base
@@ -2074,7 +2074,7 @@ def run(args: argparse.Namespace) -> dict:
                     )
                 print(
                     f"    attribution: GNN retains {gnn_retained:.0%}, "
-                    f"hgb_raw retains {tree_retained:.0%} "
+                    f"hgb_event_features retains {tree_retained:.0%} "
                     f"({tree_got:.4f} vs {tree_base:.4f}) -- {reading}"
                 )
                 # THRESHOLD-FREE, and the strongest form of the result when it
@@ -2092,7 +2092,7 @@ def run(args: argparse.Namespace) -> dict:
         print(f"wrote {control_path}")
         result.setdefault("controls", {})[column] = {
             "gnn": got,
-            "hgb_raw": control.get("hgb_raw_aucpr"),
+            "hgb_event_features": control.get("hgb_aucpr"),
         }
 
     return result
@@ -2286,7 +2286,7 @@ def main(
         "--no-tabular",
         action="store_true",
         help=(
-            "skip the hgb_raw reference model. It costs one extra pass over "
+            "skip the hgb_event_features reference model. It costs one extra pass over "
             "the stream, which is free when --max-replay-rows covers the "
             "window and a full REST re-paging when it does not"
         ),

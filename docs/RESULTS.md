@@ -8,7 +8,7 @@
 > | | 0.4279 | 0.8532 ± 0.0054 |
 > |---|---|---|
 > | artifact | `artifacts/run2m_long/` | `artifacts/tuned/` |
-> | arm | `raw_relational` | `fused` |
+> | arm | `event_relational` | `fused` |
 > | test eval | final epoch | best-validation checkpoint |
 > | seeds | 1 | 2 |
 > | `amount` encoding | z-score | z-score + log + PLE bins |
@@ -52,6 +52,31 @@ three independent adversarial passes before being written down, and **the audit
 killed most of the framing while leaving the number intact.** Both halves of that
 sentence matter.
 
+### A note on names, because the artifacts predate them
+
+The per-event attribute tensor was called `raw` when the runs on this page were
+produced. That name said "unprocessed, straight from the database" about the
+single most processed tensor in the pipeline, so it was retired. Nothing about
+any configuration or any number changed; only labels did.
+
+| in an artifact written before the rename | in this document, and in the code now |
+|---|---|
+| `raw_only` · `raw_memory` · `raw_relational` | `event_only` · `event_memory` · `event_relational` |
+| `reference_models.hgb_raw` | `reference_models.hgb_event_features` |
+| `delta_vs_hgb_raw` | `delta_vs_hgb` |
+| `use_raw` · `raw_dim` | `use_event_features` · `event_dim` |
+| `Batch.raw` · buffer `pend_raw` | `Batch.event_features` · `pend_event_features` |
+
+**Metrics files written before the rename are not translated on read.** No
+compatibility layer exists, deliberately: no such file survives in this
+repository, and carrying a translator for artifacts that may not exist anywhere
+is worse than a reader consulting the table above. A pre-rename metrics JSON
+will still load and plot, since both readers index by key and simply find
+nothing under the new names; the affected panels go empty rather than wrong.
+Checkpoints are the one exception, because `pend_raw` was a registered buffer
+and its old name is inside the file: `FusedFraudModel` remaps it on load
+(`model/fused.py:337`), so a pre-rename `.pt` still restores.
+
 ---
 
 ## 1. The honest statement
@@ -94,7 +119,7 @@ training, no parameters. Independently reproduced:
 
 | | AUC-PR | recall@0.1%FPR |
 |---|---:|---:|
-| best model arm (`raw_relational`, 8 ep) | 0.4279 | 0.451 |
+| best model arm (`event_relational`, 8 ep) | 0.4279 | 0.451 |
 | **label-free device fan-out counter** | **0.3083** | 0.337 |
 
 | counter threshold | rows | fraud | precision |
@@ -112,7 +137,7 @@ A *label-using* device fraud-rate aggregate scores **0.4680** — above the mode
 
 ### 2.3 "Row features are near-useless" was false
 
-`raw_only = 0.0031` (ROC 0.592) was reported as a property of the data. It is
+`event_only = 0.0031` (ROC 0.592) was reported as a property of the data. It is
 not: a single monotone threshold on `amount` scores **0.1378** on the same rows
 (44× the reported arm), and `amount < 2` is 24 of 25 fraud. The arm is
 undertrained and the linear head cannot express the low-tail split. Every
@@ -126,10 +151,10 @@ is six columns, not nine.
 ### 2.4 The ablations do not support component attribution
 
 - They are **3-epoch** measurements compared against an **8-epoch** headline.
-  `structure_only`, `fused_no_mem_input`, `raw_only`, `memory_only` and
-  `raw_memory` have never been run at the reported budget.
+  `structure_only`, `fused_no_mem_input`, `event_only`, `memory_only` and
+  `event_memory` have never been run at the reported budget.
 - They are **non-monotone**: `memory_only` 0.1054 → `fused_no_mem_input` 0.0685.
-  Adding raw *and* a relational block *lost* 0.037. If adding information can
+  Adding event features *and* a relational block *lost* 0.037. If adding information can
   cost 0.19 AUC-PR, then the 0.21 drop from `relational_only` → `structure_only`
   cannot be read as information content.
 - There are **no seed replicates**. One run per arm.
@@ -139,7 +164,7 @@ topology" is **not established**. It remains the most plausible reading of the
 matched pairs, and it is now a hypothesis with a stated test (see "What would
 be required to trust this"), not a finding.
 
-- The best arm is also mislabeled: **`raw_relational` is not memory-free.** It
+- The best arm is also mislabeled: **`event_relational` is not memory-free.** It
   sets `use_memory=False` but `relational_reads_memory=True`, routing the seed's
   own memory to the head through the relational block.
 
@@ -179,7 +204,7 @@ Ranked.
    legitimate rows and only 797 frauds are adjudicated by test start.
 5. **Take test from the best-validation checkpoint**, not the final epoch.
 6. **Fix the encoder for `amount`** (quantile or log transform) and re-run
-   `raw_only`, before any claim about what the row features do or do not carry.
+   `event_only`, before any claim about what the event features do or do not carry.
 
 ---
 
@@ -238,9 +263,9 @@ Two consequences for reading section 2.2:
 ### 4.3 There is now a reference model, and it is the comparison that bounds the claim
 
 Because every null can degenerate at once, the nulls alone cannot bound what the
-architecture adds. `reference_models.hgb_raw` — a gradient-boosted tree on the
+architecture adds. `reference_models.hgb_event_features` — a gradient-boosted tree on the
 same encoder columns, the same causal split, the same label clock, no graph, no
-memory, no sequence — is reported alongside them, with `delta_vs_hgb_raw` as a
+memory, no sequence — is reported alongside them, with `delta_vs_hgb` as a
 paired bootstrap on the same test rows. See `docs/DECISIONS.md` D-A1 for why
 this is not `D-R4` returning.
 
@@ -260,4 +285,4 @@ Not comparable across the fix boundary, so do not diff them against a new run:
 | time-encoder frequency ladder | the old default init aliased log-age (1 minute encoded as *less* similar to 1 day than to 30 days) |
 | head age slot scaled to [0, 1] | three coordinates no longer enter the head at ~20× every other |
 | output bias init at the prior | first-epoch score no longer starts at p ≈ 0.5 on a 0.1% stream |
-| `use_raw` now gates the memory message | changes `memory_only`, `relational_only`, `structure_only` only |
+| `use_event_features` now gates the memory message | changes `memory_only`, `relational_only`, `structure_only` only |

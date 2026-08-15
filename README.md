@@ -74,7 +74,7 @@ isolates structure from state and is one of the ablation cells.
 
 ### Ablations are configuration, not code paths
 
-`use_raw`, `use_memory`, `use_relational` are floats in `{0.0, 1.0}` multiplied
+`use_event_features`, `use_memory`, `use_relational` are floats in `{0.0, 1.0}` multiplied
 into the head input. Every arm runs the identical forward pass, so no arm can
 differ from another by an accidental code difference.
 
@@ -98,7 +98,7 @@ where all five landed at or below prevalence.
 Because the nulls above *can* all degenerate, they are not sufficient on their
 own. `src/tfgnn/train/tabular.py` fits a `HistGradientBoostingClassifier` on the
 same encoder columns, the same causal split and the same label clock, reported
-as `reference_models.hgb_raw`.
+as `reference_models.hgb_event_features`.
 
 **This supersedes an earlier claim in this file that a tabular baseline was
 deliberately absent because the nulls were "harder to beat".** That premise was
@@ -177,7 +177,7 @@ text summary and the charts — one command, and everything lands in
 **On which number it produces, read [`docs/RESULTS.md`](docs/RESULTS.md)
 first** — start with "Amendments", which records what later runs changed about
 how to read the rest of that file. The comparison that bounds the claim is
-`test AUC-PR vs hgb_raw`, not the margin over a null. The rest:
+`test AUC-PR vs hgb_event_features`, not the margin over a null. The rest:
 
 ```bash
 make help
@@ -187,7 +187,7 @@ make help
 the interpreter, CUDA and TigerGraph auth without paging; `make train` is
 training with no summary or charts; `make results` and `make report` re-read
 artifacts that already exist. Anything else goes through variables rather than
-new targets — `make ARM=raw_relational SEEDS=0,1,2`,
+new targets — `make ARM=event_relational SEEDS=0,1,2`,
 `make ARGS="--hops 2 --layers 2"`.
 
 The steps below are the ones `make` does *not* do, because they need `.env` and

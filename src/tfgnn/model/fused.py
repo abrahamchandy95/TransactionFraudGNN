@@ -13,7 +13,7 @@ than a predicate: there is no filter to forget.
 
 ABLATIONS ARE CONFIG, NOT CODE PATHS
 ------------------------------------
-`use_raw`, `use_memory`, `use_relational` are floats in {0.0, 1.0} multiplied
+`use_event_features`, `use_memory`, `use_relational` are floats in {0.0, 1.0} multiplied
 into the head input. Every arm runs the identical forward pass, so an arm cannot
 differ from another by an accidental code difference, and a gated-off block is
 bit-exactly zero (asserted in the tests). The measured question this exists to
@@ -51,7 +51,7 @@ class ModelConfig:
     layers: int = 1
 
     # Ablation gates. Exactly one forward pass serves every arm.
-    use_raw: bool = True
+    use_event_features: bool = True
     use_memory: bool = True
     use_relational: bool = True
     #: When true the R-GCN's node input IS the memory vector (TGN's own
@@ -91,8 +91,10 @@ class Batch:
     t_ms: Tensor
     #: `[B]` int64 stream position, strictly increasing.
     event_seq: Tensor
-    #: `[B, raw_dim]` row features (never a label, never a label clock).
-    raw: Tensor
+    #: `[B, event_dim]` the event's OWN attributes, encoded. Named for where
+    #: they come from (this row) rather than for their state: they are the most
+    #: processed tensor here, not the least. Never a label, never a label clock.
+    event_features: Tensor
     #: `[B]` float target, and `[B]` bool mask of which targets are mature.
     y: Tensor
     y_known: Tensor
@@ -122,11 +124,11 @@ class Batch:
 
 class FusedFraudModel(nn.Module):
     def __init__(
-        self, config: ModelConfig, node_counts: dict[str, int], raw_dim: int
+        self, config: ModelConfig, node_counts: dict[str, int], event_dim: int
     ) -> None:
         super().__init__()
         self.config = config
-        self.raw_dim = raw_dim
+        self.event_dim = event_dim
 
         counts = {t: node_counts[t] for t in config.memory_node_types}
         self.layout = MemoryLayout.build(counts)
@@ -135,7 +137,7 @@ class FusedFraudModel(nn.Module):
         self.memory = EventMemory(
             layout=self.layout,
             memory_dim=config.memory_dim,
-            raw_dim=raw_dim,
+            event_dim=event_dim,
             time_dim=config.time_dim,
             time_encoder=self.time_encoder,
         )
@@ -170,7 +172,7 @@ class FusedFraudModel(nn.Module):
 
         n_slots = len(config.memory_node_types)
         head_in = (
-            raw_dim
+            event_dim
             # per slot: memory vector, its log-age, its seen bit, its presence bit
             + n_slots * (config.memory_dim + 3)
             + n_slots * config.hidden_dim
@@ -221,7 +223,7 @@ class FusedFraudModel(nn.Module):
                         # SCALED to [0, 1], to sit on the same footing as the
                         # `seen` and `present` bits beside it. `age` is
                         # log1p(ms) spanning [0, 24.27] and used to be
-                        # concatenated raw, next to standardized row features
+                        # concatenated unscaled, next to standardized features
                         # (~N(0,1)) and LayerNorm'd relational output. Three
                         # coordinates therefore entered the head at ~20x the
                         # scale of the other 807, giving them ~20x the
@@ -276,7 +278,7 @@ class FusedFraudModel(nn.Module):
         # ---- 4. the head ----
         z = torch.cat(
             [
-                batch.raw * float(cfg.use_raw),
+                batch.event_features * float(cfg.use_event_features),
                 memory_block * float(cfg.use_memory),
                 relational_block * float(cfg.use_relational),
             ],
@@ -292,9 +294,9 @@ class FusedFraudModel(nn.Module):
         The card-merchant pair is the payment itself; card-device is the same
         event observed through its device. Both update state.
 
-        `use_raw` IS APPLIED HERE TOO, and it was not before. The gate at the
-        head input zeroed the raw block on the way into `self.head`, but
-        `batch.raw` went ungated into the GRU message below -- so the
+        `use_event_features` IS APPLIED HERE TOO, and it was not before. The
+        gate at the head input zeroed that block on the way into `self.head`,
+        but `batch.event_features` went ungated into the GRU message -- so the
         `memory_only`, `relational_only` and `structure_only` arms all still
         consumed `amount` through memory, and their scores could not be read as
         "without row features". That is an ablation-interpretability defect
@@ -306,7 +308,7 @@ class FusedFraudModel(nn.Module):
         prior `forward` over the identical batch, and fail silently otherwise.
         """
         cfg = self.config
-        raw_eff = batch.raw * float(cfg.use_raw)
+        event_eff = batch.event_features * float(cfg.use_event_features)
         pairs = [("Card", "Merchant"), ("Card", "Device")]
         for a, b_type in pairs:
             if a not in batch.endpoints or b_type not in batch.endpoints:
@@ -318,7 +320,7 @@ class FusedFraudModel(nn.Module):
                 src=batch.endpoints[a][mask],
                 dst=batch.endpoints[b_type][mask],
                 t_ms=batch.t_ms[mask],
-                raw=raw_eff[mask],
+                event_features=event_eff[mask],
                 order=batch.event_seq[mask],
             )
 
@@ -327,6 +329,26 @@ class FusedFraudModel(nn.Module):
 
     def detach_memory(self) -> None:
         self.memory.detach()
+
+    #: Buffers renamed since a checkpoint may have been written. The key is what
+    #: the old file holds, the value is what this class registers now.
+    LEGACY_BUFFERS = {"memory.pend_raw": "memory.pend_event_features"}
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        """Accept checkpoints written before the `raw` -> `event_features` rename.
+
+        `pend_raw` was a REGISTERED BUFFER, so its name is baked into every
+        checkpoint produced up to that rename. Without this, loading one raises
+        on a missing key and an unexpected key at once, which reads as a
+        corrupt file rather than as a vocabulary change. The remap is applied
+        in place before the normal load, so a renamed checkpoint and a current
+        one take the identical path afterwards.
+        """
+        for old, new in self.LEGACY_BUFFERS.items():
+            old_key, new_key = prefix + old, prefix + new
+            if old_key in state_dict and new_key not in state_dict:
+                state_dict[new_key] = state_dict.pop(old_key)
+        return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 def _edge_age(

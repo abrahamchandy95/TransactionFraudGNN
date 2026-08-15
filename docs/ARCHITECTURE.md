@@ -27,96 +27,259 @@ setup):
 
 ---
 
-## 1. End-to-end flow
+## 1. How the data reaches the model
 
-`make` is the whole pipeline. It makes **two passes** over the selected window —
-a label-free bootstrap that learns how to encode the stream, then the fill pass
-that trains on it.
+A `Payment_Transaction` vertex in TigerGraph becomes a row of a float32 matrix,
+a dense endpoint id per memory node type, and a handful of sampled edges,
+inside a batch that is scored and then discarded. **No stage between the
+database and the tensor is a file.** The selected window is walked twice, and
+both walks are REST pages encoded in flight.
+
+**To *page* a window is to read it in fixed-size chunks**, each request carrying
+a cursor that says where the previous one stopped, until a response comes back
+empty. No response ever holds the whole window. The vocabulary is the code's
+own: `page_size`, `EventPage`, `StreamSource.pages()`.
+
+The window is an `event_seq` range chosen at invocation, and nothing below
+depends on its size. Every quantity a run needs (row count, split cuts, encoder
+width, resident cost, transport rate) is **measured during the run and recorded
+in its artifacts**, never assumed from a previous corpus. That is what lets the
+same procedure repeat across corpus versions and window choices. Numbers
+measured off a particular instance belong in
+[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md); numbers a particular run produced
+belong in its metrics JSON; neither belongs here.
 
 ```
-   make                                   ← 397-day / 17.4M-row window by default
-   │
-   ▼
-   TigerGraph 4.2 · graph TransactionFraud_GNN
-   │  43,798,919 transactions over three calendar years, resident.
-   │  Loaded outside this repository; entity resolution ran there too.
-   │
-   ▼
-   PASS 1 · BOOTSTRAP — stream.source.bootstrap_remote
-   │  two REST calls per page, label-free, no corpus copy kept.
-   │  Learns exactly three things and keeps nothing else:
-   │    · the dense entity index    external id → row, minted once
-   │    · the split cuts            row quantiles 15 / 55 / 15 / 15
-   │    · the Encoder               fitted on the TRAIN window ONLY
-   │  summary cached to artifacts/bootstrap_cache.json
-   │
-   ▼
-   PASS 2 · FILL — RemoteStreamSource
-   │                → ParallelRemoteStreamSource
-   │                  → ReplayStreamSource
-   │  transactions ⋈ event relations ⋈ mature labels, one ordered walk.
-   │  The catalog probe picks the cheapest installed page contract:
-   │    fused (1 call/page, indexed, joins on event_seq)
-   │    → range (3 calls, indexed)  → keyset (3 calls, no index)
-   │  Replay retains the ENCODED window in RAM, so epochs 2..N make
-   │  no REST calls at all.
-   │
-   ▼
-   stream.batching · StreamBatcher
-   │  batches cut on event_ts_ms, never splitting a tied ms within a page
-   │  two neighbor stores, 16 slots per entity, every read strictly < t
-   │
-   ▼
-   model.fused · FusedFraudModel           ← one time-ordered pass per epoch
-   │  READ memory → SAMPLE neighbors → R-GCN → HEAD → COMMIT
-   │  Card · Merchant · Device memory, four typed relations, one logit
-   │  warm-up → train → val → test, memory never reset between
-   │
-   ▼
-   artifacts/train/
-      metrics_fused_h1l1.json            config, manifest, history, test
-      metrics_fused_h1l1_no_amount.json  one per --controls column
-      fused_h1l1.s<seed>.pt              one checkpoint per seed
-      report.png · report_<tag>.png      make report
-      client_<tag>.png                   make client
-      run.log                            the Makefile's tee, not Python
+TigerGraph · the graph of record
+│  transactions resident; loaded outside this repository, and entity
+│  resolution ran there too. A run selects a contiguous event_seq window.
+│
+│  ONE PAGE = page_size transactions, three payloads, one shared cursor
+▼
+   transaction rows   the declared feature columns, event_seq, event_ts_ms
+   endpoint rows      transaction → Card / Merchant / Device external ids
+   label rows         MATURE labels only, filtered server-side
+│
+│  JOIN POSITIONALLY · RESOLVE IDS · ENCODE   (numpy, ms per page)
+▼
+EventPage                                       page-local; kept or replayed
+   event_features  [page, event_dim]  float32   Encoder.transform, TRAIN-fitted
+   ts_ms           [page]             int64
+   event_seq       [page]             int64
+   endpoints       {type: [page]}     int64     dense row, or -1 for absent
+   label           [page]             bool
+   label_available_ts_ms              int64     0 where not yet adjudicated
+│
+│  CUT ON event_ts_ms, never inside a tied millisecond within a page
+▼
+Batch                                       batch_size events
+   the page's arrays, sliced [lo:hi], plus
+   n_id         the sampled subgraph per type, SEEDS FIRST
+   edge_index   four typed relations, read out of two ring buffers
+   edge_attr_ms every sampled edge strictly EARLIER than its seed
+│
+▼
+model.fused · FusedFraudModel
+   READ memory → SAMPLE neighbors → R-GCN → HEAD → COMMIT
+   Card · Merchant · Device memory, four typed relations, one logit
+   warm-up → train → val → test, memory never reset between
 ```
+
+`event_features` is named for where the numbers come from, this event's own
+row, rather than for any state they are in: it is the most processed tensor in
+the pipeline, not the least. `event_dim` is its width, measured at runtime and
+never a fixed constant, because it depends on the vocabularies and the dead
+columns the encoder finds on the train window; every run records the value it
+got under `encoder_features` in its metrics payload. `page_size` and
+`batch_size` are flags with Makefile defaults.
+
+### 1.1 Pass one buys three things and keeps nothing else
+
+`stream.source.bootstrap_remote` walks the window with **two REST calls per
+page** and never asks for the label query at all. It learns exactly three
+things:
+
+| product | what it is | how it is derived |
+|---|---|---|
+| the dense entity index | external id → row, minted once | sorted union of the Card/Merchant/Device ids seen on the endpoint pages, so it covers entities *active in the window* |
+| the split cuts | row quantiles 15 / 55 / 15 / 15 | the `event_ts_ms` observed at those row positions, learned rather than computed from the sequence bounds |
+| the `Encoder` | means, vocabularies, dead-column detection, `amount` quantile edges | `EncoderFitter`, fitted on the TRAIN window only |
+
+**It retains no rows.** The fitter holds running moments, exact category sets,
+and a bounded quantile reservoir for `amount` whose size is a flag, so its
+footprint is a function of the schema rather than of the window length. The
+summary is cached to `artifacts/bootstrap_cache.json`, keyed by the window
+*and* by which implementation produced it, because the two mint different dense
+ids for the same entity.
+
+**Why this cannot be folded into the training pass.** The encoder must be fitted
+on train rows only, or a mean computed over the test period silently encodes the
+future into every training row. The train window is a row quantile, so the cuts
+have to exist before the first column statistic is fitted, and the cuts are not
+known until the window has been counted. The separate pass is what buys that
+ordering.
+
+The walk also asserts, row by row, that `event_seq` is dense and gap-free, and
+raises otherwise. That single measured fact is what later lets the fill pass
+split the window by arithmetic instead of by a shared cursor.
+
+`--fast-bootstrap` computes the same three products without shipping the rows:
+the node pages (which are O(entities), not O(events)), a few `page_size=1`
+point lookups for the cut timestamps (possible only because the sequence is
+dense), and one server-side aggregate query for the encoder statistics. The two
+data passes then collapse into one. It is opt-in, and
+`python -m tfgnn.stream.verify_bootstrap` runs both implementations over a
+short window and diffs every product; until that prints agreement on a given
+instance, the fast path is a hypothesis rather than a speedup.
+
+### 1.2 Pass two: one ordered walk, three payloads, whatever contract is cheapest
+
+The fill source is three layers, each adding one thing:
+
+```
+RemoteStreamSource          pages the instance; O(page_size) resident
+  → ParallelRemoteStreamSource   probes the catalog, fetches N ranges, delivers ONE order
+    → ReplayStreamSource         retains the ENCODED pages; epochs 2..N make no REST calls
+```
+
+The catalog probe picks the cheapest installed page contract: **fused** (one
+call per page, indexed, joins on `event_seq`), then **range** (three calls,
+indexed), then **keyset** (three calls, no index). The delivered stream is
+identical in all three, and `verify_parallel_reader` proves it offline for each
+mode. `--readers` defaults to 1, which is one connection and therefore no
+concurrency and no extra load on the instance; it still goes through the ordered
+reader, because that is the only path that probes the catalog.
+
+Parallel *fetch* is fine and parallel *delivery* is not, so `_verify_dense` runs
+unconditionally on every page: the first row must be the previous page's last
+row plus one, and every step inside a page must be exactly one. A reordering, a
+gap, an overlap, and a duplicated row each violate one of those two, and there
+is no fourth failure mode this design can produce.
+
+**What the client does to a page, once it arrives.** Four things, all of them
+milliseconds against a page that took seconds to transport:
+
+1. **Join the three payloads positionally.** All three queries take the same
+   cursor and advance by transaction, so page *k* of one covers exactly the
+   transactions of page *k* of the others. Under the fused contract the join key
+   is `event_seq` instead. The label payload is legitimately shorter, since it
+   is filtered to mature rows server-side, and its cursor is realigned to the
+   transaction cursor every page so the three walks stay over one window.
+2. **Resolve external ids to dense rows** through the bootstrap index. An id
+   absent from that index raises: it means the graph changed between passes.
+   A transaction with no endpoint of some type gets `-1`, which the batcher
+   later parks at that type's own block offset with a presence mask zeroing its
+   contribution, rather than letting it index another type's rows.
+3. **Encode**, with the train-fitted encoder, into `[rows, event_dim]` float32.
+   This is the only place feature preprocessing happens, and it happens
+   identically for every split.
+4. **Assert the contract on the encoded column names**, both
+   `assert_no_forbidden` and `assert_no_raw_clocks`, on every page the model
+   will see. The fused and split assembly paths share this tail deliberately, so
+   the two cannot drift.
+
+### 1.3 The window is deliberately held in RAM, and that is the point of the replay
+
+A run is up to `seeds × (max_epochs + 1)` ordered passes over the same window;
+re-reading it that many times over REST is a workload no database should serve.
+The first pass pays the transport; `ReplayStreamSource` retains the encoded
+pages (`transaction_id` dropped, the rest float32 and int64 apart from the bool
+label), and every later pass reads memory instead of REST. The resident cost is
+`rows × a per-row constant` fixed by the encoder width, and the run **prints
+the exact figure** the moment retention completes, alongside a projected
+worst-case transport time for the branch not taken. **The `--max-replay-rows`
+ceiling must exceed the window's row count**; the Makefile default is sized to
+cover the default window. If it does not, the retained copy is dropped
+mid-pass and every epoch re-pages, printed loudly; that also disables
+`--parallel-seeds`, since forked seeds would otherwise re-page concurrently.
+
+**No copy of the corpus is written to disk** at any point in this path. Remote
+training creates no Parquet cache and no snapshot. It writes its own outputs
+(checkpoints, metrics, the bootstrap cache, `run.log`) into `artifacts/train/`,
+but nothing that duplicates the stream. That is what makes the export optional,
+and it is a different claim from "nothing is resident":
+[`STREAMING.md`](STREAMING.md) holds the resident budget.
+
+### 1.4 Training reads the stream, in order, once per epoch
+
+An epoch is one ordered pass over all four windows, warm-up through test, and a
+`Batch` reaches the model in the same order the database produced it. **A TGN's
+memory at event *n* depends on event *n−1***, so every event must be *visited*
+in order, which is a streaming requirement rather than a download requirement.
+Ordering is enforced, not assumed: see "Time".
+
+Three things happen around each pass rather than inside the model:
+
+- **The memory table and both ring buffers reset together at epoch start.**
+  Resetting one without the other yields warm per-entity state with empty
+  neighborhoods, which raises nothing and scores plausibly.
+- **The batch boundaries are re-cut each epoch** by a per-epoch offset derived
+  from `(seed, epoch)`, TGL's Algorithm 2, so a given pair of events does not
+  share a batch in every epoch. The evaluation pass uses the fixed grid instead,
+  so a reported number is never a function of which boundaries were drawn.
+- **Split membership is derived, never stored.** No `split_id` column exists on
+  either side; the trainer labels each batch from its first row's timestamp.
+
+The write is strictly after the score: `model.commit` then `batcher.commit`, so
+an event cannot enter the memory or the neighborhood that scored it.
+
+### 1.5 Evaluation is a whole second pass, at nearly full preprocessing cost
+
+The eval pass is not a cheap tail on training. It reloads the best-validation
+checkpoint, **resets the memory table and the neighbor buffers, and replays the
+entire window from the first warm-up row**, under `no_grad` and on the fixed
+batch grid. It scores only the validation and test windows, and it streams,
+samples, and commits **every row in the window** to produce those scores.
+
+That is not overhead, it is the definition of the quantity being measured. The
+memory a test event reads is the product of every earlier event in the window,
+and the neighbor slots that supply its subgraph are filled by the same walk.
+Scoring the test window against a table left warm from the training pass would
+score it against state a live system could not have held at that instant, and
+scoring it from cold memory would depress the metric instead. Replaying is the
+only thing that reconstructs the state the model would actually have had.
+
+So the per-seed budget is `max_epochs + 1` ordered passes, and the run prints it
+that way before the first epoch.
+
+**What evaluation does not repeat.** The encoder is never refitted; it stays the
+train-only fit from the bootstrap, and under replay the val and test rows were
+already encoded during epoch 1, so the eval pass pays no encoding cost at all.
+No new query is issued and no snapshot is read.
+
+**What evaluation adds, and only evaluation.** It is the one pass that collects
+the context arrays (Card and Device ids with their presence masks, timestamps,
+labels, and label-availability stamps) for the **whole window in stream order**.
+Three products need them, and each needs more than the test rows:
+
+- the **label-based nulls**, which need the full chronological history before the
+  test mask is applied;
+- **`endpoint_coverage`**, the share of window and test rows whose Card and
+  Device endpoints resolved at all;
+- the **cold-start measurement**, where "unseen" means unseen across everything
+  before test, so it is a vectorized pass over the window's own arrays rather
+  than a query.
+
+Because that pass runs on the fixed grid, everything derived from the context
+alone is bit-identical across seeds and is computed once per configuration.
+A fingerprint over the context is asserted per seed, so "identical across seeds"
+is a checked invariant rather than an argument.
+
+Separately, the **tree reference model does its own full pass** over the same
+encoded pages before any seed starts, reusing the replay's page blocks as
+no-copy views rather than materializing the full window-by-width feature
+matrix. `--no-tabular` removes that pass; `--controls <column>` adds one per
+control, since the reference is refitted on the same ablated columns.
+
+### 1.6 The offline branch, and what the corpus cannot tell you
 
 There is an offline branch, and it is a convenience rather than a stage:
 `python -m tfgnn.export.run` writes a gated, manifest-reconciled Parquet
 snapshot to `data/snapshot/`, which `--source cached` can train from. The
-Makefile says it plainly — *training does not call it and does not require
-`data/snapshot/`* — and the flag's own help calls the cached path "retained only
+Makefile says it plainly: *training does not call it and does not require
+`data/snapshot/`*, and the flag's own help calls the cached path "retained only
 for explicit compatibility runs". No `data/` directory exists in a fresh
 checkout; both `data/` and `artifacts/` are created on demand.
-
-Four things about this flow are load-bearing.
-
-**No copy of the corpus is written to disk.** The window is paged over the API
-and encoded in flight; remote training creates no Parquet cache and no snapshot.
-It does write its own outputs — checkpoints, metrics, the bootstrap cache — but
-nothing that duplicates the stream. That is what makes the export optional, and
-it is a different claim from "nothing is resident": see below.
-
-**The window is deliberately held in RAM, and that is the point of the replay.**
-A default run is five seeds × up to 61 passes; re-reading the window that many
-times is a workload no database should serve. The first pass pays the transport;
-`ReplayStreamSource` retains the encoded pages — `transaction_id` dropped, the
-rest float32 and int64 apart from the bool label — at roughly **180 B/row**, so
-the 17.4M-row default window is about **3.1 GB**, and every later epoch reads
-memory instead of REST. **The `--max-replay-rows` ceiling must exceed the
-window**; the Makefile sets it to 20M (~3.5 GB at that rate). If it does not,
-the retained copy is dropped mid-pass and every epoch re-pages, printed loudly;
-that also disables `--parallel-seeds`, since forked seeds would otherwise
-re-page concurrently.
-
-**A TGN's memory at event *n* depends on event *n−1*.** Every event must be
-*visited* in order, which is a streaming requirement rather than a download
-requirement. Ordering is enforced, not assumed: see "Time".
-
-**The encoder is fitted on the train window only.** That is why the bootstrap
-exists as a separate pass — the split cuts have to be known before any column
-statistic is fitted, or the encoder would carry information from val and test.
 
 The corpus carries **no mechanism labels**: fraud is labeled, but *why* a row is
 fraud is not, so mechanism-stratified recall is unavailable and every reported
@@ -157,7 +320,9 @@ conv = HeteroConv({rel: TransformerConv(memory_dim, hidden_dim // heads,
 h = norm(ELU(root(x) + conv(...)))            # per layer, per node type
 
 # ---- 4. the head ----
-logit = MLP([raw * use_raw, memory_block * use_memory, rel_out * use_relational])
+logit = MLP([event_features * use_event_features,
+             memory_block   * use_memory,
+             rel_out        * use_relational])
 
 # ---- 5. WRITE: only now do these events exist ----
 memory.commit(...)          # t is INT64 EPOCH MILLISECONDS, not seconds
@@ -172,10 +337,10 @@ because the merchant's memory already aggregates every card that transacted
 there; the second hop happened in event time rather than in message-passing
 depth, which is TGN's own finding that memory substitutes for depth.
 
-**The ablation gates are configuration, not code paths.** `use_raw`,
+**The ablation gates are configuration, not code paths.** `use_event_features`,
 `use_memory` and `use_relational` are floats in `{0.0, 1.0}` multiplied into the
 head input, so every configuration runs the identical forward pass and none can
-differ from another by an accidental code difference. `use_raw` gates the memory
+differ from another by an accidental code difference. `use_event_features` gates the memory
 path as well as the head (`fused.py:295-301`); without that, a
 "without row features" configuration would still be feeding `amount` to the GRU.
 
@@ -195,9 +360,10 @@ This is the whole architecture in one sentence, and it has a consequence that
 decides several other things: concatenating static node features would move each
 conv's `in_channels` off `memory_dim`, which `EventMemory`'s `GRUCell`
 (`src/tfgnn/model/memory.py:121`) couples end to end — input
-`2 * memory_dim + time + raw`, output `memory_dim`. So there is no place for a
-static node feature to enter, and per-event facts reach the model through the
-single `raw` tensor instead (see "What reaches the model per event").
+`2 * memory_dim + time + event`, output `memory_dim`. So there is no place for
+a static node feature to enter, and per-event facts reach the model through the
+single `event_features` tensor instead (see "What reaches the model per
+event").
 
 **There is no per-*node* id embedding** — `D3d` forbids it, and it could not
 generalize to a card unseen in training anyway. A per-*type* embedding does
@@ -315,19 +481,19 @@ reverse name to mis-key.
 ### 2.4 What reaches the model per event
 
 **There is ONE row tensor, and it goes to both destinations unchanged.**
-`Batch.raw` is `[B, raw_dim]` (`src/tfgnn/model/fused.py:95`) and it is the only
+`Batch.event_features` is `[B, event_dim]` (`src/tfgnn/model/fused.py:95`) and it is the only
 row-feature tensor in the model. It reaches the head at `fused.py:279` and the
 GRU message at `fused.py:309` → `:321` → `memory.py:258` (`pend_raw`) →
-`memory.py:191`. Same content, same scaling, same gate. A single scalar `raw_dim`
-sizes both consumers — `msg_dim = 2 * memory_dim + time_encoder.dim + raw_dim`
+`memory.py:191`. Same content, same scaling, same gate. A single scalar `event_dim`
+sizes both consumers — `msg_dim = 2 * memory_dim + time_encoder.dim + event_dim`
 (`memory.py:120`) and
-`head_in = raw_dim + n_slots * (memory_dim + 3) + n_slots * hidden_dim`
+`head_in = event_dim + n_slots * (memory_dim + 3) + n_slots * hidden_dim`
 (`fused.py:172-177`) — so there is one width, and one width cannot express two
 column lists.
 
-The GRU message is `[own state, counterpart state, time encoding, raw event]`, so
-`raw` is the only per-event information reaching memory and the only channel with
-no learnable transform in front of it.
+The GRU message is `[own state, counterpart state, time encoding, event
+features]`, so `event_features` is the only per-event information reaching
+memory and the only channel with no learnable transform in front of it.
 
 **What the row tensor contains.** The chain is
 `contract.model_feature_columns()` (`contract.py:235`), minus the columns
@@ -356,7 +522,7 @@ sentinel-presence machinery (`SENTINEL_NUMERIC`, `load.py:38`) covers only the
 two risk-score columns, which is why it leaves no trace here — they are the ones
 that dropped.
 
-**`raw_dim` is measured at runtime** (`stream_run.py:496`), never a fixed
+**`event_dim` is measured at runtime** (`stream_run.py:496`), never a fixed
 formula, because it depends on the vocabularies the encoder fits on the train
 window. On the shipped configuration it is **33** (`tabular.py:115-118` sizes the
 reference model's block as 17.4M × 33 float32), and every run records the exact
@@ -367,8 +533,8 @@ value in its metrics payload under `encoder_features`.
 **TGN's memory is per-NODE, not per-PAIR.** It tracks when this card last
 transacted and when this merchant was last active. It has no slot for *"when did
 this card last use THIS merchant"* — and nothing in the shipped model fills that
-slot. The head's input is exactly `[raw, memory, relational]`
-(`model/fused.py:277-285`), and `raw` holds no pair quantity. That same tensor is
+slot. The head's input is exactly `[event_features, memory, relational]`
+(`model/fused.py:277-285`), and `event_features` holds no pair quantity. That same tensor is
 everything memory gets, and the pending store keeps exactly **one** message per
 node (`model/memory.py:134-137,239-258`), so a card carries whichever merchant
 came last rather than a slot per merchant.

@@ -160,16 +160,16 @@ class EventStream:
 
     event_seq: IntArray
     ts_ms: IntArray
-    raw: npt.NDArray[np.float32]
+    event_features: npt.NDArray[np.float32]
     label: npt.NDArray[np.bool_]
     label_available_ts_ms: IntArray
     endpoints: dict[str, IntArray]
     present: dict[str, npt.NDArray[np.bool_]]
-    raw_columns: tuple[str, ...]
+    feature_names: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        contract.assert_no_forbidden(self.raw_columns, "EventStream.raw")
-        contract.assert_no_raw_clocks(self.raw_columns, "EventStream.raw")
+        contract.assert_no_forbidden(self.feature_names, "EventStream.event_features")
+        contract.assert_no_raw_clocks(self.feature_names, "EventStream.event_features")
         if np.any(np.diff(self.ts_ms) < 0):
             raise BuildError(
                 "the stream is not sorted by event_ts_ms. Every temporal "
@@ -261,7 +261,7 @@ class BatchBuilder:
             endpoint_present=present,
             t_ms=t_ms,
             event_seq=torch.as_tensor(self.stream.event_seq[sl], device=self.device),
-            raw=torch.as_tensor(self.stream.raw[sl], device=self.device),
+            event_features=torch.as_tensor(self.stream.event_features[sl], device=self.device),
             y=torch.as_tensor(
                 self.stream.label[sl].astype(np.float32), device=self.device
             ),

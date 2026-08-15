@@ -230,7 +230,7 @@ class Encoder:
     `amount < 2` is 24/25 fraud -- so z-scoring put amount=0.5 (fraud) and
     amount=50 (base rate) within 0.43 sd of each other and a linear layer could
     not see the threshold a stump finds instantly. The reported
-    `raw_only = 0.0031` was this encoding failure, not the data. log1p separates
+    `event_only = 0.0031` was this encoding failure, not the data. log1p separates
     the tail (-4 sd), and the PLE bins (Gorishniy et al., "On Embeddings for
     Numerical Features") make ANY train-quantile threshold linearly readable.
 
@@ -431,12 +431,12 @@ class Encoder:
 
         for col in self.categorical:
             table_vocab = self.vocab[col]
-            raw = np.asarray(
+            values = np.asarray(
                 table.column(col).to_pylist(),
                 dtype=object,
             )
             idx = np.fromiter(
-                (table_vocab.get(str(x), 0) for x in raw),
+                (table_vocab.get(str(x), 0) for x in values),
                 dtype=np.int64,
                 count=n,
             )
@@ -621,9 +621,9 @@ def load_snapshot(
         numeric,
         train_mask,
     )
-    raw, raw_columns = encoder.transform(tx)
+    event_features, feature_names = encoder.transform(tx)
     print(
-        f"  feature width: {raw.shape[1]} "
+        f"  feature width: {event_features.shape[1]} "
         f"({len(numeric)} numeric + "
         f"{len(categorical)} categorical)"
     )
@@ -631,12 +631,12 @@ def load_snapshot(
     stream = EventStream(
         event_seq=event_seq,
         ts_ms=ts_ms,
-        raw=raw,
+        event_features=event_features,
         label=label,
         label_available_ts_ms=label_avail,
         endpoints=endpoints,
         present=present,
-        raw_columns=raw_columns,
+        feature_names=feature_names,
     )
 
     # -- time-sorted adjacency, one per message-passing relation ----------

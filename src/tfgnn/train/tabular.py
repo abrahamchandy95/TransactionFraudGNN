@@ -111,7 +111,7 @@ def fit_hgb(
 
     from tfgnn.train import metrics
 
-    # THE FULL FEATURE MATRIX IS NEVER MATERIALIZED. `np.concatenate(raw_pages)`
+    # THE FULL FEATURE MATRIX IS NEVER MATERIALIZED. `np.concatenate(feature_pages)`
     # used to build one contiguous 17.4M x 33 float32 block (2.30 GB) that was
     # only ever consumed as three subsets -- fit (~25% of rows under causal
     # supervision), validation (15%), and a chunked prediction walk. On the
@@ -121,14 +121,14 @@ def fit_hgb(
     # pages ARE copies) it was a second 2.2 GB on top of the first. Measured:
     # this concat plus the float64 walk below were the two largest allocations
     # in the whole run.
-    raw_pages: list[np.ndarray] = []
+    feature_pages: list[np.ndarray] = []
     ts_pages: list[np.ndarray] = []
     label_pages: list[np.ndarray] = []
     avail_pages: list[np.ndarray] = []
 
     for page in source.pages():
-        block = page.raw if keep is None else page.raw[:, keep]
-        raw_pages.append(np.asarray(block, dtype=np.float32))
+        block = page.event_features if keep is None else page.event_features[:, keep]
+        feature_pages.append(np.asarray(block, dtype=np.float32))
         ts_pages.append(np.asarray(page.ts_ms, dtype=np.int64))
         label_pages.append(np.asarray(page.label, dtype=bool))
         avail_pages.append(np.asarray(page.label_available_ts_ms, dtype=np.int64))
@@ -138,7 +138,7 @@ def fit_hgb(
     available = np.concatenate(avail_pages)
     del ts_pages, label_pages, avail_pages
 
-    n_features = int(raw_pages[0].shape[1]) if raw_pages else 0
+    n_features = int(feature_pages[0].shape[1]) if feature_pages else 0
 
     def _subset(mask: npt.NDArray[np.bool_]) -> np.ndarray:
         """Rows of the (virtual) feature matrix where `mask` is set.
@@ -149,7 +149,7 @@ def fit_hgb(
         """
         parts: list[np.ndarray] = []
         row = 0
-        for block in raw_pages:
+        for block in feature_pages:
             page_mask = mask[row : row + len(block)]
             if page_mask.any():
                 parts.append(block[page_mask])
@@ -255,7 +255,7 @@ def fit_hgb(
                     )
                     break
 
-        for block in raw_pages:
+        for block in feature_pages:
             chunk.append(block)
             chunk_rows += len(block)
             if chunk_rows >= chunk_target:

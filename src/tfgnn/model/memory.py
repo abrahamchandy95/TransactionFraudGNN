@@ -106,18 +106,18 @@ class EventMemory(nn.Module):
         self,
         layout: MemoryLayout,
         memory_dim: int,
-        raw_dim: int,
+        event_dim: int,
         time_dim: int,
         time_encoder: TimeEncoder | None = None,
     ) -> None:
         super().__init__()
         self.layout = layout
         self.memory_dim = memory_dim
-        self.raw_dim = raw_dim
+        self.event_dim = event_dim
 
         self.time_encoder = time_encoder or TimeEncoder(time_dim)
-        # message = [own state, counterpart state, time encoding, raw event]
-        msg_dim = 2 * memory_dim + self.time_encoder.dim + raw_dim
+        # message = [own state, counterpart state, time encoding, event features]
+        msg_dim = 2 * memory_dim + self.time_encoder.dim + event_dim
         self.gru = nn.GRUCell(msg_dim, memory_dim)
 
         n = layout.total
@@ -134,7 +134,7 @@ class EventMemory(nn.Module):
         self.register_buffer("pend_valid", torch.zeros(n, dtype=torch.bool))
         self.register_buffer("pend_other", torch.zeros(n, dtype=torch.int64))
         self.register_buffer("pend_t", torch.zeros(n, dtype=torch.int64))
-        self.register_buffer("pend_raw", torch.zeros(n, raw_dim))
+        self.register_buffer("pend_event_features", torch.zeros(n, event_dim))
 
     # -- state -------------------------------------------------------------
 
@@ -152,7 +152,7 @@ class EventMemory(nn.Module):
         self.pend_valid.zero_()
         self.pend_other.zero_()
         self.pend_t.zero_()
-        self.pend_raw.zero_()
+        self.pend_event_features.zero_()
 
     def detach(self) -> None:
         """Cut the autograd graph between steps.
@@ -188,7 +188,7 @@ class EventMemory(nn.Module):
                 self.pend_t[flat], self.last_update[flat], self.seen[flat]
             )
             enc = self.time_encoder(age, seen)
-            message = torch.cat([base, other, enc, self.pend_raw[flat]], dim=-1)
+            message = torch.cat([base, other, enc, self.pend_event_features[flat]], dim=-1)
             updated = self.gru(message, base)
 
             v = valid.unsqueeze(-1)
@@ -209,13 +209,19 @@ class EventMemory(nn.Module):
 
     @torch.no_grad()
     def commit(
-        self, src: Tensor, dst: Tensor, t_ms: Tensor, raw: Tensor, order: Tensor
+        self,
+        src: Tensor,
+        dst: Tensor,
+        t_ms: Tensor,
+        event_features: Tensor,
+        order: Tensor,
     ) -> None:
         """Flush pending messages into state, then store this batch's messages.
 
         `src`/`dst` are flat global memory indices `[E]`; `t_ms` is int64
-        milliseconds; `raw` is `[E, raw_dim]`; `order` is the stream position,
-        used to decide which of several events on one entity in this batch wins.
+        milliseconds; `event_features` is `[E, event_dim]`; `order` is the
+        stream position, used to decide which of several events on one entity
+        in this batch wins.
         """
         if src.numel() == 0:
             return
@@ -223,7 +229,7 @@ class EventMemory(nn.Module):
         nodes = torch.cat([src, dst])
         others = torch.cat([dst, src])
         times = torch.cat([t_ms, t_ms])
-        raws = torch.cat([raw, raw])
+        features = torch.cat([event_features, event_features])
         seq = torch.cat([order, order])
 
         # 1. Flush: apply whatever was pending for these nodes.
@@ -255,11 +261,13 @@ class EventMemory(nn.Module):
         self.pend_valid[winners] = True
         self.pend_other[winners] = others[pick]
         self.pend_t[winners] = times[pick]
-        self.pend_raw[winners] = raws[pick].to(self.pend_raw.dtype)
+        self.pend_event_features[winners] = features[pick].to(
+            self.pend_event_features.dtype
+        )
 
     def bytes_held(self) -> int:
         total = 0
-        for name in ("memory", "last_update", "seen", "pend_valid", "pend_other", "pend_t", "pend_raw"):
+        for name in ("memory", "last_update", "seen", "pend_valid", "pend_other", "pend_t", "pend_event_features"):
             buf = getattr(self, name)
             total += buf.numel() * buf.element_size()
         return total

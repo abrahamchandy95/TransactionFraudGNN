@@ -81,7 +81,7 @@ def _summarize(path: Path, payload: dict) -> list[str]:
                          f"fit {ref.get('n_fit_rows', 0):,} rows / "
                          f"{ref.get('n_fit_positives', 0)} positives"))
     for run in runs:
-        d = run.get("delta_vs_hgb_raw") or {}
+        d = run.get("delta_vs_hgb") or {}
         if "lower" in d:
             out.append(_line(f"  seed {run.get('seed')} delta vs tree",
                              f"[{d['lower']:+.4f}, {d['upper']:+.4f}]"))
@@ -104,7 +104,7 @@ def _summarize(path: Path, payload: dict) -> list[str]:
 
     # 6. The operating points a fraud team buys.
     out.append("OPERATING POINTS (model | tree)")
-    ref = (first.get("reference_models") or {}).get("hgb_raw") or {}
+    ref = (first.get("reference_models") or {}).get("hgb_event_features") or {}
     for field, label in (("recall_at_fpr", "recall@"), ("precision_at_k", "precision@")):
         for key, value in (test.get(field) or {}).items():
             other = (ref.get(field) or {}).get(key)

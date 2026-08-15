@@ -168,7 +168,7 @@ class _ReferenceBatcher(StreamBatcher):
             endpoint_present={k: torch.as_tensor(v, device=dev) for k, v in present_np.items()},
             t_ms=torch.as_tensor(t_ms, device=dev),
             event_seq=torch.as_tensor(page.event_seq[lo:hi], device=dev),
-            raw=torch.as_tensor(page.raw[lo:hi], device=dev),
+            event_features=torch.as_tensor(page.event_features[lo:hi], device=dev),
             y=torch.as_tensor(page.label[lo:hi].astype(np.float32), device=dev),
             y_known=torch.as_tensor(page.label_available_ts_ms[lo:hi] > 0, device=dev),
             label_available_ts_ms=torch.as_tensor(
@@ -185,7 +185,7 @@ def _pages(
     counts: dict[str, int],
     n_pages: int,
     rows_per_page: int,
-    raw_dim: int = 7,
+    event_dim: int = 7,
     absent: float = 0.15,
 ) -> list[EventPage]:
     """Synthetic pages: grouped timestamps, absent endpoints, dense event_seq."""
@@ -210,7 +210,7 @@ def _pages(
                 transaction_id=[],
                 event_seq=np.arange(seq, seq + n, dtype=np.int64),
                 ts_ms=ts_ms.astype(np.int64),
-                raw=rng.random((n, raw_dim), dtype=np.float32),
+                event_features=rng.random((n, event_dim), dtype=np.float32),
                 label=rng.random(n) < 0.01,
                 label_available_ts_ms=np.where(
                     rng.random(n) < 0.6, ts_ms + 86_400_000, 0
@@ -227,7 +227,7 @@ def _tensors(batch: Batch) -> dict[str, Tensor]:
     out: dict[str, Tensor] = {
         "t_ms": batch.t_ms,
         "event_seq": batch.event_seq,
-        "raw": batch.raw,
+        "event_features": batch.event_features,
         "y": batch.y,
         "y_known": batch.y_known,
         "label_available_ts_ms": batch.label_available_ts_ms,

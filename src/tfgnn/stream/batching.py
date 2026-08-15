@@ -401,7 +401,7 @@ class StreamBatcher:
             endpoint_present={k: torch.as_tensor(v, device=dev) for k, v in present_np.items()},
             t_ms=torch.as_tensor(t_ms, device=dev),
             event_seq=torch.as_tensor(page.event_seq[lo:hi], device=dev),
-            raw=torch.as_tensor(page.raw[lo:hi], device=dev),
+            event_features=torch.as_tensor(page.event_features[lo:hi], device=dev),
             y=torch.as_tensor(page.label[lo:hi].astype(np.float32), device=dev),
             y_known=torch.as_tensor(page.label_available_ts_ms[lo:hi] > 0, device=dev),
             label_available_ts_ms=torch.as_tensor(

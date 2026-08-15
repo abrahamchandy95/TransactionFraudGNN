@@ -395,7 +395,7 @@ class Trainer:
             "events_consumed": self.guard.events,
             "memory_bytes": self.model.memory.bytes_held(),
             "ablation": {
-                "use_raw": self.model.config.use_raw,
+                "use_event_features": self.model.config.use_event_features,
                 "use_memory": self.model.config.use_memory,
                 "use_relational": self.model.config.use_relational,
                 "relational_reads_memory": self.model.config.relational_reads_memory,

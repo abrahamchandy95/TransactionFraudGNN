@@ -41,7 +41,7 @@ arithmetic. Do not carry the favourable ratio into a room where it may not hold.
 which were wrong until 2026-08-06:
 
 ```
-EventMemory        638 B/entity   (dim 128, raw 25)
+EventMemory        638 B/entity   (dim 128, event 25)
 2 neighbor stores  544 B/entity   (16 slots; 16*size + 16 per store)
                  1,182 B/entity
 ```
@@ -347,7 +347,7 @@ State these before being asked.
 | | AUC-PR | recall @ 0.1% FPR | precision @ 1k |
 |---|---:|---:|---:|
 | `fused` (memory + R-GCN) | **0.5685** ± 0.0158 | 0.735 | 23.8% |
-| `hgb_raw` (gradient-boosted trees, same 33 columns) | 0.1771 | 0.232 | 9.1% |
+| `hgb_event_features` (gradient-boosted trees, same 33 columns) | 0.1771 | 0.232 | 9.1% |
 | every null baseline | ≤ 0.00104 | — | — |
 
 Paired bootstrap on identical test rows: `[+0.3228, +0.4392]` and

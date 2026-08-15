@@ -480,7 +480,7 @@ def _assert_columns_are_covered(
             f"{STATS_QUERY} returns log moments and a PLE sample for 'amount' "
             f"only, but HEAVY_TAILED now also holds {unsupported_tails}. Those "
             "columns would silently lose their PLE block -- the encoding the "
-            "measured raw_only = 0.0031 failure was traced to. Extend the "
+            "measured event_only = 0.0031 failure was traced to. Extend the "
             "query or run without --fast-bootstrap."
         )
 

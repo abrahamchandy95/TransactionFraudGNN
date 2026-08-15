@@ -62,7 +62,7 @@ RELATION_TYPES = tuple(ENDPOINT_RELATIONS)
 
 @dataclass(slots=True)
 class _StubEncoder:
-    """Row-dependent, so a reordering shows up in `raw` and not only in ids."""
+    """Row-dependent: a reordering shows up in the features, not only in ids."""
 
     def output_columns(self) -> tuple[str, ...]:
         return ("amount",)
@@ -315,7 +315,7 @@ def _flatten(pages: Iterator[EventPage]) -> tuple[list[int], dict[str, Any]]:
     sizes: list[int] = []
     seq: list[int] = []
     ts: list[int] = []
-    raw: list[np.ndarray] = []
+    features: list[np.ndarray] = []
     label: list[np.ndarray] = []
     available: list[np.ndarray] = []
     ends: dict[str, list[np.ndarray]] = {n: [] for n in ENDPOINT_RELATIONS.values()}
@@ -324,7 +324,7 @@ def _flatten(pages: Iterator[EventPage]) -> tuple[list[int], dict[str, Any]]:
         sizes.append(len(page))
         seq.extend(int(v) for v in page.event_seq)
         ts.extend(int(v) for v in page.ts_ms)
-        raw.append(page.raw)
+        features.append(page.event_features)
         label.append(page.label)
         available.append(page.label_available_ts_ms)
         ids.extend(page.transaction_id)
@@ -334,7 +334,11 @@ def _flatten(pages: Iterator[EventPage]) -> tuple[list[int], dict[str, Any]]:
         "event_seq": seq,
         "ts_ms": ts,
         "transaction_id": ids,
-        "raw": np.concatenate(raw) if raw else np.zeros((0, 1), dtype=np.float32),
+        "event_features": (
+            np.concatenate(features)
+            if features
+            else np.zeros((0, 1), dtype=np.float32)
+        ),
         "label": np.concatenate(label) if label else np.zeros(0, dtype=bool),
         "available": np.concatenate(available) if available else np.zeros(0, dtype=np.int64),
         "endpoints": {n: np.concatenate(v) if v else np.zeros(0, dtype=np.int64) for n, v in ends.items()},
@@ -358,7 +362,10 @@ def _compare(result: _Result, label: str, want: Any, got: Any) -> None:
     result.check(f"{label}: event_seq", want_flat["event_seq"] == got_flat["event_seq"])
     result.check(f"{label}: event_ts_ms", want_flat["ts_ms"] == got_flat["ts_ms"])
     result.check(f"{label}: transaction_id", want_flat["transaction_id"] == got_flat["transaction_id"])
-    result.check(f"{label}: raw features", np.array_equal(want_flat["raw"], got_flat["raw"]))
+    result.check(
+        f"{label}: event features",
+        np.array_equal(want_flat["event_features"], got_flat["event_features"]),
+    )
     result.check(f"{label}: labels", np.array_equal(want_flat["label"], got_flat["label"]))
     result.check(f"{label}: label clocks", np.array_equal(want_flat["available"], got_flat["available"]))
     for node in ENDPOINT_RELATIONS.values():

@@ -96,7 +96,7 @@ At most `capacity` chunks are alive at once and a chunk is one page, so
     capacity        = --reader-buffer-pages, default 2 * readers
 
 `page_bytes` is the assembled `EventPage`: at page_size 10,000 and the current
-encoder width that is ~2.1 MB of float32 `raw`, ~0.4 MB of int64 columns and
+encoder width that is ~2.1 MB of float32 features, ~0.4 MB of int64 columns and
 ~0.8 MB of `transaction_id` strings, call it **~3.3 MB**. At the default
 `--readers 4` that is capacity 8 -> **~26 MB**. Independent of window size: the
 17.4M-row window and a 17.4B-row window cost the same to reorder.

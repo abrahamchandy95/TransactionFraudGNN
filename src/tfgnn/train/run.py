@@ -36,12 +36,12 @@ from tfgnn.train.loop import Trainer, TrainConfig
 
 #: The ablation matrix. Each arm is a config triple; the forward pass is identical.
 ARMS: dict[str, dict[str, bool]] = {
-    "fused":          {"use_raw": True,  "use_memory": True,  "use_relational": True},
-    "raw_only":       {"use_raw": True,  "use_memory": False, "use_relational": False},
-    "memory_only":    {"use_raw": False, "use_memory": True,  "use_relational": False},
-    "relational_only": {"use_raw": False, "use_memory": False, "use_relational": True},
-    "raw_memory":     {"use_raw": True,  "use_memory": True,  "use_relational": False},
-    "raw_relational": {"use_raw": True,  "use_memory": False, "use_relational": True},
+    "fused":          {"use_event_features": True,  "use_memory": True,  "use_relational": True},
+    "event_only":       {"use_event_features": True,  "use_memory": False, "use_relational": False},
+    "memory_only":    {"use_event_features": False, "use_memory": True,  "use_relational": False},
+    "relational_only": {"use_event_features": False, "use_memory": False, "use_relational": True},
+    "event_memory":     {"use_event_features": True,  "use_memory": True,  "use_relational": False},
+    "event_relational": {"use_event_features": True,  "use_memory": False, "use_relational": True},
     # STRUCTURE ONLY, and it exists because `relational_only` is NOT a clean
     # ablation of "topology without state". `RelationalEncoder` applies a
     # per-type self-transform to each node's own input, and that input IS the
@@ -49,9 +49,9 @@ ARMS: dict[str, dict[str, bool]] = {
     # memory reaches the head through the relational block even with
     # `use_memory=False`. Setting the flag false swaps the node input for a
     # per-TYPE embedding, leaving only who-is-connected-to-whom.
-    "structure_only": {"use_raw": False, "use_memory": False, "use_relational": True,
+    "structure_only": {"use_event_features": False, "use_memory": False, "use_relational": True,
                        "relational_reads_memory": False},
-    "fused_no_mem_input": {"use_raw": True, "use_memory": True, "use_relational": True,
+    "fused_no_mem_input": {"use_event_features": True, "use_memory": True, "use_relational": True,
                            "relational_reads_memory": False},
 }
 
@@ -117,11 +117,11 @@ def run(
               "run; its metrics are not comparable to a full pass.")
         stream = EventStream(
             event_seq=stream.event_seq[:limit], ts_ms=stream.ts_ms[:limit],
-            raw=stream.raw[:limit], label=stream.label[:limit],
+            event_features=stream.event_features[:limit], label=stream.label[:limit],
             label_available_ts_ms=stream.label_available_ts_ms[:limit],
             endpoints={k: v[:limit] for k, v in stream.endpoints.items()},
             present={k: v[:limit] for k, v in stream.present.items()},
-            raw_columns=stream.raw_columns,
+            feature_names=stream.feature_names,
         )
 
     layout = index.layout(MEMORY_NODE_TYPES)
@@ -136,7 +136,7 @@ def run(
         print(f"  {name:<11} {hi-lo:>12,} rows  {sup:>12,} supervised  {pos:>7,} fraud")
 
     cfg = ModelConfig(memory_dim=memory_dim, hidden_dim=hidden_dim, **ARMS[arm])
-    model = FusedFraudModel(cfg, index.counts, raw_dim=stream.raw.shape[1]).to(device)
+    model = FusedFraudModel(cfg, index.counts, event_dim=stream.event_features.shape[1]).to(device)
     print(f"\narm={arm}  params={sum(p.numel() for p in model.parameters()):,}  "
           f"memory={model.memory.bytes_held()/1e6:.0f} MB  device={device}")
 
