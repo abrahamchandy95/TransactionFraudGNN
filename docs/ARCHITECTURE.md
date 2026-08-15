@@ -31,12 +31,11 @@ setup):
 
 **Preprocessing turns one payment into numbers the model can read.**
 
-A transaction leaves TigerGraph as an ordinary record: some text ids, a decimal
-amount, a category code, a timestamp. None of it can be fed to a neural network
-as it stands. Three things have to be built first, and **none of the three
-exists in the database**:
+A transaction leaves TigerGraph as an ordinary record: text ids, a decimal
+amount, a category code, a timestamp. 
+We build the following:
 
-1. **A feature vector for the payment itself.** Its own fields, encoded into a
+1. **A feature vector for the payment** Its own fields, encoded into a
    fixed-width row of float32. Built by `Encoder.transform`.
 2. **A row number for each entity it touches.** The card, merchant and device
    arrive as text ids, while the memory table is a plain tensor, so every id has
@@ -48,11 +47,11 @@ exists in the database**:
 Doing that for every payment in the selected window, in time order, is what this
 section covers, including how much of the work evaluation has to repeat.
 
-Two properties shape how it is done:
+Preprocessing has two properties:
 
 - **Nothing is written to disk.** Pages arrive over the API, become arrays, and
   are consumed. There is no intermediate file at any stage.
-- **The window is read twice by default.** The first read exists only to fit the
+- **The window is read twice.** The first read exists only to fit the
   encoder, and fitting it cannot happen in the same pass that uses it. One
   opt-in path collapses the two, and it is covered below.
 
@@ -120,7 +119,7 @@ got under `encoder_features` in its metrics payload. `page_size` and
 ### 1.1 Pass one: fitting the encoder, before anything is encoded
 
 `stream.source.bootstrap_remote` walks the window with **two REST calls per
-page** and never asks for the label query at all. It learns exactly three
+page** and never asks for the label query at all. It learns three
 things:
 
 | product | what it is | how it is derived |
@@ -136,7 +135,7 @@ summary is cached to `artifacts/bootstrap_cache.json`, keyed by the window
 *and* by which implementation produced it, because the two mint different dense
 ids for the same entity.
 
-**Why this cannot be folded into the training pass.** The encoder must be fitted
+**This cannot be folded into the training pass.** The encoder must be fitted
 on train rows only, or a mean computed over the test period silently encodes the
 future into every training row. The train window is a row quantile, so the cuts
 have to exist before the first column statistic is fitted, and the cuts are not
@@ -180,7 +179,7 @@ row plus one, and every step inside a page must be exactly one. A reordering, a
 gap, an overlap, and a duplicated row each violate one of those two, and there
 is no fourth failure mode this design can produce.
 
-**What the client does to a page, once it arrives.** Four things, all of them
+Four things happen to a page, once it reaches the client, and these take
 milliseconds against a page that took seconds to transport:
 
 1. **Join the three payloads positionally.** All three queries take the same
@@ -202,7 +201,7 @@ milliseconds against a page that took seconds to transport:
    will see. The fused and split assembly paths share this tail deliberately, so
    the two cannot drift.
 
-### 1.3 Why the encoded window is held in RAM
+### 1.3 The encoded window is held in RAM
 
 A run is up to `seeds × (max_epochs + 1)` ordered passes over the same window;
 re-reading it that many times over REST is a workload no database should serve.
@@ -224,7 +223,7 @@ but nothing that duplicates the stream. That is what makes the export optional,
 and it is a different claim from "nothing is resident":
 [`STREAMING.md`](STREAMING.md) holds the resident budget.
 
-### 1.4 What training reads, once per epoch
+### 1.4 Training per epoch
 
 An epoch is one ordered pass over all four windows, warm-up through test, and a
 `Batch` reaches the model in the same order the database produced it. **A TGN's
@@ -241,16 +240,14 @@ Three things happen around each pass rather than inside the model:
   from `(seed, epoch)`, TGL's Algorithm 2, so a given pair of events does not
   share a batch in every epoch. The evaluation pass uses the fixed grid instead,
   so a reported number is never a function of which boundaries were drawn.
-- **Split membership is derived, never stored.** No `split_id` column exists on
-  either side; the trainer labels each batch from its first row's timestamp.
+- **Split membership is derived** The trainer labels each batch from its first row's timestamp.
 
 The write is strictly after the score: `model.commit` then `batcher.commit`, so
 an event cannot enter the memory or the neighborhood that scored it.
 
-### 1.5 What evaluation has to repeat, and it is nearly all of it
+### 1.5 Evaluation has to repeat nearly all of it
 
-The eval pass is not a cheap tail on training. It reloads the best-validation
-checkpoint, **resets the memory table and the neighbor buffers, and replays the
+The eval pass reloads the best-validation checkpoint, **resets the memory table and the neighbor buffers, and replays the
 entire window from the first warm-up row**, under `no_grad` and on the fixed
 batch grid. It scores only the validation and test windows, and it streams,
 samples, and commits **every row in the window** to produce those scores.
@@ -260,9 +257,7 @@ memory a test event reads is the product of every earlier event in the window,
 and the neighbor slots that supply its subgraph are filled by the same walk.
 Scoring the test window against a table left warm from the training pass would
 score it against state a live system could not have held at that instant, and
-scoring it from cold memory would depress the metric instead. Replaying is the
-only thing that reconstructs the state the model would actually have had.
-
+scoring it from cold memory would depress the metric instead. 
 So the per-seed budget is `max_epochs + 1` ordered passes, and the run prints it
 that way before the first epoch.
 
@@ -271,9 +266,7 @@ train-only fit from the bootstrap, and under replay the val and test rows were
 already encoded during epoch 1, so the eval pass pays no encoding cost at all.
 No new query is issued and no snapshot is read.
 
-**What evaluation adds, and only evaluation.** It is the one pass that collects
-the context arrays (Card and Device ids with their presence masks, timestamps,
-labels, and label-availability stamps) for the **whole window in stream order**.
+**Evaluation adds context arrays** for the **whole window in stream order**.
 Three products need them, and each needs more than the test rows:
 
 - the **label-based nulls**, which need the full chronological history before the
@@ -284,10 +277,8 @@ Three products need them, and each needs more than the test rows:
   before test, so it is a vectorized pass over the window's own arrays rather
   than a query.
 
-Because that pass runs on the fixed grid, everything derived from the context
-alone is bit-identical across seeds and is computed once per configuration.
-A fingerprint over the context is asserted per seed, so "identical across seeds"
-is a checked invariant rather than an argument.
+A fingerprint over the context is asserted per seed, so it is identical across
+rows.
 
 Separately, the **tree reference model does its own full pass** over the same
 encoded pages before any seed starts, reusing the replay's page blocks as
@@ -295,7 +286,7 @@ no-copy views rather than materializing the full window-by-width feature
 matrix. `--no-tabular` removes that pass; `--controls <column>` adds one per
 control, since the reference is refitted on the same ablated columns.
 
-### 1.6 The offline branch, and what the corpus cannot tell you
+### 1.6 The offline branch
 
 There is an offline branch, and it is a convenience rather than a stage:
 `python -m tfgnn.export.run` writes a gated, manifest-reconciled Parquet
@@ -397,7 +388,7 @@ memory node type (`fused.py:155`), and it is what `x_dict` falls back to when
 *structure* from *state*. It costs `3 × memory_dim` parameters and never runs in
 the default configuration.
 
-### 2.2 Why Card, Merchant and Device are node types, and nothing else
+### 2.2 Card, Merchant and Device are node types
 
 `MEMORY_NODE_TYPES = ("Card", "Merchant", "Device")` (`src/tfgnn/contract.py:66`,
 mirrored as the `ModelConfig` default at `fused.py:71`). Device is in on
