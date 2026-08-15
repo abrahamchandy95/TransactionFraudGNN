@@ -20,13 +20,13 @@
 > also the number that must not go in front of a client, for one specific
 > reason:
 >
-> **§1's leak argument inverts at 0.8532.** That argument is "the model scored
+> **The leak argument in "The honest statement" inverts at 0.8532.** That argument is "the model scored
 > 0.4279 while a *non-causal* device fraud counter — one that consumes test
 > labels — scores 0.8428 on the identical rows, so a model consuming test labels
 > would have scored far higher than observed." At 0.8532 the model scores
 > **above** the label-consuming control, and the sentence stops being evidence
-> of anything. This document's own §7 sets the threshold explicitly: *above
-> ~0.70, audit for leakage before celebrating.* That audit has not been run on
+> of anything. This project's standing threshold is explicit: *above ~0.70,
+> audit for leakage before celebrating.* That audit has not been run on
 > this arm.
 >
 > Evidence that points the other way, and is real: `--drop-columns amount`
@@ -136,7 +136,8 @@ is six columns, not nine.
 
 So the earlier claim that "the R-GCN's contribution is propagating memory, not
 topology" is **not established**. It remains the most plausible reading of the
-matched pairs, and it is now a hypothesis with a stated test (§4), not a finding.
+matched pairs, and it is now a hypothesis with a stated test (see "What would
+be required to trust this"), not a finding.
 
 - The best arm is also mislabeled: **`raw_relational` is not memory-free.** It
   sets `use_memory=False` but `relational_reads_memory=True`, routing the seed's

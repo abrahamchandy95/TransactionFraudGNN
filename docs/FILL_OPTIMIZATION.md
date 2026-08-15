@@ -48,7 +48,7 @@ graph that has OOMed once.
 
 These exist, are tested to the extent possible offline, and none has ever
 executed on the live instance. They are the first ~6–9× and they cost nothing
-new to design. (The fused query of §3 has since joined this list.)
+new to design. (The fused fill-page query has since joined this list.)
 
 1. **`event_seq` attribute index** (`gsql/schema/schema_v2_event_seq_index.gsql`)
    — removes the full scan + tail sort from every call that can use it.
@@ -313,7 +313,7 @@ decomposition, not measurements — rehearse on a short window first, exactly as
 ## 4. Smaller moves, ranked
 
 **4.1 Labels range variant — moot.** A one-line predicate change to
-`tfgnn_export_labels_page` was the fallback if fusion were deferred; §3 is
+`tfgnn_export_labels_page` was the fallback if fusion were deferred; the fused query is
 built, and in fused mode the labels query is never called at all.
 
 **4.2 Check whether responses are already gzip-compressed. Zero code.**
@@ -330,7 +330,7 @@ of the 4.94 MB is the id string, and the fill's consumers never use it once
 joins move to `event_seq` (`ReplayStreamSource` already discards it; serving
 and the Parquet snapshot keep their own queries). This breaks the
 "row-identical to the paged query" diff property that `exports_range.gsql`
-deliberately preserves — do it only inside the fused query (§3), which is a
+deliberately preserves — do it only inside the fused query, which is a
 new contract anyway, not by narrowing the existing range query.
 
 **4.4 Pack rows as delimited strings server-side.** TigerGraph prints tuple
@@ -385,7 +385,7 @@ keep expansions on the client.**
 
 ## 6. Projected end state
 
-| stage | today (MEASURED) | built, unrehearsed | + fused query (§3, also built) |
+| stage | today (MEASURED) | built, unrehearsed | + fused query (also built) |
 |---|---|---|---|
 | bootstrap | ~10.4 h | minutes (`--fast-bootstrap`) | same |
 | fill | ~13.4 h | ~1.5–2 h (index + range + 4 readers) | **~45–75 min** |
@@ -479,7 +479,7 @@ grad_norm is the in-repo precedent.
   no.
 * **Compression is already negotiated client-side** — `Accept-Encoding: gzip,
   deflate, zstd` goes out on every query. The only open question is whether
-  the server honors it: one `curl -v` after the run (§4.2), zero code.
+  the server honors it: one `curl -v` after the run (the gzip check above), zero code.
 * **The epoch is ~91% model compute on CPU.** The 3–8× lever is CUDA + AMP +
   `torch.compile` — numerics-changing, so it is the first post-final-run
   re-baseline, never a mid-campaign patch.

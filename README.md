@@ -175,8 +175,8 @@ text summary and the charts — one command, and everything lands in
 | `fused_h1l1.s*.pt` | one checkpoint per seed |
 
 **On which number it produces, read [`docs/RESULTS.md`](docs/RESULTS.md)
-first** — start with §4, which records what later runs changed about how to
-read the rest of that file. The comparison that bounds the claim is
+first** — start with "Amendments", which records what later runs changed about
+how to read the rest of that file. The comparison that bounds the claim is
 `test AUC-PR vs hgb_raw`, not the margin over a null. The rest:
 
 ```bash
@@ -228,9 +228,9 @@ PYTHONPATH=src .venv/bin/python -m tfgnn.export.run --cutoff-seq 38779423 --labe
 | | |
 |---|---|
 | GSQL schema | applied; 12 vertex types, 16 forward + 16 reverse edges, 43.8M transactions loaded |
-| GSQL queries | **33 of 33 installed and compiled**, instance in sync with the repo registry — [`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md) §8 |
+| GSQL queries | **33 of 33 installed and compiled**, instance in sync with the repo registry — [`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md), "Query-surface status" |
 | corpus profile | **measured** — [`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md) |
-| hard gates | run: 43 gates, **3 violated**, all understood — §2 of the same doc |
+| hard gates | run: 43 gates, **3 violated**, all understood — [`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md), "Hard gates: three real failures" |
 | export client | **run against the instance**; a 30,001-event pilot exported and reconciled |
 | dataset build | **run on real exported data** |
 | model | **trains end to end on real data**; all six ablation arms execute |
@@ -241,7 +241,8 @@ Remaining blockers, in order:
 1. **A full export is ~48 hours.** Measured: ~668 transactions/s and ~294/s for
    event relations, with a ~3.2 s full-scan cost per page because `event_seq`
    has no index. Three fixes are identified (index, range-parallel, export less)
-   and none is done. See §3.
+   and none is done. See [`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md),
+   "Export throughput".
 2. **`tfgnn_validate_point_in_time_topology` OOMs the instance** at 43.8M
    transactions (`System Memory in Critical state`). It needs to page. It is a
    validation query, not an export dependency.

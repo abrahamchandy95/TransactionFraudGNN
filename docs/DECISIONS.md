@@ -133,8 +133,8 @@ Three consequences, all load-bearing:
    (`src/tfgnn/stage4/model.py:124`) is `n_cards + n_merchants` and gains a type
    predicate (`index < n_cards` is a Card). There is no third offset.
 3. **`Card` and `Merchant` keep almost no attributes.** Neither vertex has a
-   feature role left, so the ~26-attribute build-output block on each is deleted
-   (§2). This will feel wrong to the next reader; it is not wrong. Memory is the
+   feature role left, so the ~26-attribute build-output block on each is deleted.
+   This will feel wrong to the next reader; it is not wrong. Memory is the
    component whose job is per-entity state.
 
 ### D-M2. Two message-passing layers
@@ -524,7 +524,8 @@ it.** Until the gate has run, every `_at_onset` column is provisional.
 ### D-C7. Splits are calendar time, read once
 
 One stream, four UTC boundaries, no forward chaining and no k-fold. The measured
-boundaries are in [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) §7 and implemented in
+boundaries are in [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md), "Splits implied
+by the measurements", and implemented in
 `src/tfgnn/data/splits.py`; warm-up updates memory and takes no loss, train takes
 the loss, val owns every selection decision, and test is read **once** (`D-N9`).
 
@@ -756,7 +757,7 @@ label bit for bit).
 
 ## 6. Open
 
-Spec §11, items 1–15, in the same order. Each carries the evidence that would
+The spec's ablation list, items 1-15, in the same order. Each carries the evidence that would
 settle it and who pays for that evidence. Nothing here may be settled by
 argument, and nothing here may be settled on test.
 

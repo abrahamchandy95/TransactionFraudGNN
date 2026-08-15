@@ -1,11 +1,17 @@
 # Architecture
 
-**One supervised graph neural network reads a payment authorization and emits a
-fraud logit.** It fuses a TGN memory over the per-entity event stream with a
-typed R-GCN over each transaction's temporal neighborhood, and it is trained on
-the fraud label directly. The scoring moment is the authorization *request*, so
-every number the model reads must come from strictly before that moment.
-Everything below is how that is achieved.
+**A supervised graph neural network scores each payment and emits one fraud
+logit.** 
+
+Three things reach the model at that moment: the payment's own attributes, the
+state its card, merchant and device carry from every earlier payment, and the
+neighborhood those three entities sit in. A TGN memory holds that per-entity
+state and advances it along the event stream; a typed R-GCN reads the
+neighborhood, whose node features are that same memory. One head consumes all
+three, trained on the fraud label directly. The payment's own attributes are the
+smallest of the three. The rest is history, so every number the model reads must
+come from strictly before the payment being scored. Everything below is how that
+is achieved.
 
 Companion documents this one defers to, each owning one thing
 (`REFERENCES.md` holds the upstream TGN/TGAT provenance, `CUDA.md` the GPU
@@ -109,7 +115,7 @@ re-page concurrently.
 
 **A TGN's memory at event *n* depends on event *n−1*.** Every event must be
 *visited* in order, which is a streaming requirement rather than a download
-requirement. Ordering is enforced, not assumed: see §3.
+requirement. Ordering is enforced, not assumed: see "Time".
 
 **The encoder is fitted on the train window only.** That is why the bootstrap
 exists as a separate pass — the split cuts have to be known before any column
@@ -126,7 +132,8 @@ number is an aggregate. See [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md).
 `memory_dim = 128`, `time_dim = 64`, `hidden_dim = 128`, `layers = 1`,
 `heads = 2`. The authority is `ModelConfig` (`src/tfgnn/model/fused.py:42`) and
 every number here is its default. The cross-relation reduction is *not* a
-`ModelConfig` field — it is fixed inside `RelationalEncoder` (§2.3).
+`ModelConfig` field — it is fixed inside `RelationalEncoder` (see "The four
+relation keys").
 
 **Memory-bearing types are `Card`, `Merchant`, `Device`** — three, not two — and
 the forward pass loops over `cfg.memory_node_types` rather than branching on a
@@ -193,7 +200,7 @@ conv's `in_channels` off `memory_dim`, which `EventMemory`'s `GRUCell`
 (`src/tfgnn/model/memory.py:121`) couples end to end — input
 `2 * memory_dim + time + raw`, output `memory_dim`. So there is no place for a
 static node feature to enter, and per-event facts reach the model through the
-single `raw` tensor instead (§2.4).
+single `raw` tensor instead (see "What reaches the model per event").
 
 **There is no per-*node* id embedding** — `D3d` forbids it, and it could not
 generalize to a card unseen in training anyway. A per-*type* embedding does
@@ -208,7 +215,7 @@ the default configuration.
 `MEMORY_NODE_TYPES = ("Card", "Merchant", "Device")` (`src/tfgnn/contract.py:66`,
 mirrored as the `ModelConfig` default at `fused.py:71`). Device is in on
 measurement, not analogy: 2,361 devices run at >10× the base fraud rate and 829
-bridge two or more compromised cards (`CORPUS_PROFILE.md` §3.3). Three types are
+bridge two or more compromised cards (`CORPUS_PROFILE.md`, "Device rings"). Three types are
 **275,774** entities.
 
 A memory row needs events to update it. `commit` walks the ordered endpoint pairs
@@ -262,7 +269,8 @@ sourced from the static Party/Account export and opt-in via `--static-relations`
 They are declared so the measurement stays testable, and left off because the
 corpus says they are decoration: transactions whose owning Party shares an
 identity attribute with another Party run at **0.99×–1.14×** the base fraud rate
-(`CORPUS_PROFILE.md` §3.4). They also cost nothing until asked for — the static
+(`CORPUS_PROFILE.md`, "Party-level shared-identity rings carry essentially
+nothing"). They also cost nothing until asked for — the static
 relation pages are skipped unless the export is run with `--static-relations`
 (`export/run.py:128-134`), and even with that export present no module builds
 edge tensors for them: `StreamBatcher` iterates the hardcoded `RELATION_ROUTING`
@@ -332,7 +340,7 @@ by `Encoder.output_columns()` (`load.py:368`).
 Nine columns are declared. **Three are dead constants corpus-wide** —
 `device_risk_score ≡ −1`, `ip_risk_score ≡ −1`, `currency ≡ ""` — which
 `CONSTANT_COLUMNS` did not catch and `Encoder.fit` drops on measurement
-([`RESULTS.md`](RESULTS.md) §3). The live feature set is **six**, and the encoded
+([`RESULTS.md`](RESULTS.md), "Bugs found and fixed"). The live feature set is **six**, and the encoded
 tensor is:
 
 ```
@@ -483,7 +491,7 @@ Three consequences, all of which ship:
   is ambiguous with a legitimate stamp and indistinguishable from a genuinely
   quiet card, and encoding novelty as a continuous extreme would be a calendar
   proxy, because novelty correlates with lateness in a calendar-split stream. The
-  bit rides into the head beside each memory slot (§2).
+  bit rides into the head beside each memory slot (see "The model").
 - **`last_update` is never initialized from a `first_seen` stamp.** It looks
   safe, and it breaks the moment static Card↔Card relations enter the
   neighborhood: a ring-mate card that has never transacted becomes a sampled
@@ -663,7 +671,8 @@ database exists for.
 measured rather than assumed:** 1,688 of 3,692 merchants carry fraud, 27 of them
 over 100 distinct compromised cards, one at **1,809**, and a single merchant
 accounts for 5,486 fraudulent transactions — **10.5% of all fraud in the corpus**
-([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) §3.2). The path is exactly two hops, so
+([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md), "Merchant breach cohorts"). The
+path is exactly two hops, so
 two layers suffice *structurally*, under `--hops 2 --layers 2`:
 
 ```

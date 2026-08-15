@@ -4,7 +4,7 @@ Every claim here was verified against primary sources (RAPIDS 26.06 docs, the
 `rapidsai/cugraph-gnn` source on `main`, pylibcugraph docstrings, PyG release
 notes) in August 2026. Nothing below has been *executed* on a CUDA machine from
 this repository — this Mac has no CUDA — so the install recipe and the temporal
-caveat in §3 must be validated on the box before a full-scale run.
+caveat in the cuGraph section must be validated on the box before a full-scale run.
 
 ---
 

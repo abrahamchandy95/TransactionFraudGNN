@@ -91,14 +91,15 @@ That makes the system shard cleanly on `hash(card_id)`:
  own ring buffers, own GRU replica
              │
              ▼
-    Merchant memory ── the ONE piece of contended state (§4)
+    Merchant memory ── the ONE piece of contended state (see below)
 ```
 
 Device shards with the card because a device is overwhelmingly associated with a
 small set of cards; a device spanning shards costs a duplicated row, not a
 correctness problem, because its ring buffer is per-shard history.
 
-**Consequence for ingest:** at tier-1 volume you do not batch-export. See §3.
+**Consequence for ingest:** at tier-1 volume you do not batch-export. See
+"Transport is the binding constraint, not the GPU".
 
 ---
 
@@ -106,7 +107,7 @@ correctness problem, because its ring buffer is per-shard history.
 
 **Measured** (`data/snapshot/export_summary.json`): 2,000,001 rows in 5,106.6 s
 end-to-end across the three lockstep queries = **392 txn/s**. Component fits
-(`docs/INSTALL_AND_EXPORT.md` §3): ~668 transaction rows/s, ~294 txn/s for event
+(`docs/INSTALL_AND_EXPORT.md`, "Export throughput"): ~668 transaction rows/s, ~294 txn/s for event
 relations, with a **~3.2 s fixed full scan per page** because `event_seq` has no
 index.
 
@@ -230,16 +231,18 @@ Be precise here; it is checkable in the room.
   5.9 TiB table is backwards. Its traceable speedups vs TGL are 1.24× / 1.91× /
   2.93× on 2 / 4 / 8 GPUs.
 
-So the sharding tier in §2 is **engineering to be funded**, with a named
-research risk in §4 — not a solved problem being resold.
+So the sharding tier in "Why sharding works here" is **engineering to be
+funded**, with a named research risk in "Merchant contention" — not a solved
+problem being resold.
 
 ---
 
 ## 6. What must be measured on the client instance first
 
-1. **Entity cardinality and events-per-entity** (§0). Selects the design.
+1. **Entity cardinality and events-per-entity** (see "The one question that
+   determines the architecture"). Selects the design.
 2. **Export throughput on their hardware.** Ours is 392 txn/s; theirs sets every
-   timeline in §3.
+   timeline in "Transport is the binding constraint, not the GPU".
 3. **Whether `event_seq` or an equivalent is dense.** Range-parallel backfill
    depends on it.
 4. **Label latency distribution.** Ask this early; it constrains the evaluation
@@ -314,7 +317,8 @@ State these before being asked.
   `--stop-after-seq` bounds: both were exported with the same flags.
 
   Every other null is dead on that window too (all five at or below prevalence),
-  which is why `train/tabular.py` exists — see §7.1.
+  which is why `train/tabular.py` exists — see "The comparison that replaced
+  the null baselines".
 
 - **Absolute numbers are dominated by one column.** The `amount`-drop control
   takes the model from 0.5685 to 0.0763 (13% retained) and the reference tree
@@ -327,12 +331,12 @@ State these before being asked.
   currently run `--skip-gates`. The leak evidence that exists is code-execution
   audit plus a positive control on a 300k-row window — real, but not a
   whole-graph proof.
-- **Which number to quote:** read [`RESULTS.md`](RESULTS.md) §4 first — it
-  records what later runs changed about how to read the rest of that file. The
+- **Which number to quote:** read [`RESULTS.md`](RESULTS.md), "Amendments",
+  first — it records what later runs changed about how to read the rest of that file. The
   quotable claim is no longer an AUC-PR on its own but the **paired margin over
   the reference model**, because on a test window shorter than the 30-day
   confirmation delay every null baseline degenerates and a bare AUC-PR is
-  uncompared. See §7.1.
+  uncompared. See "The comparison that replaced the null baselines".
 
 ---
 

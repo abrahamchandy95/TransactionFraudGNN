@@ -194,7 +194,7 @@ enough history".
 Three readings that change in r4 without changing the text:
 
 - Rule 1's "every stage" now means one model, so the hash is compared **across
-  runs** — the null-structure run of D7.1, the ablations of §11, the
+  runs** — the null-structure run of D7.1, the ablations, the
   message-module swap — rather than across arms.
 - Rule 3's "export-time edge masking" is now the per-seed
   `onset_event_seq < seed.event_seq` / `resolved_at_event_seq < seed.event_seq`
@@ -459,7 +459,7 @@ itself.
 relations.** One identically-named admission field on every filterable element,
 so the filter expression is **byte-identical** across warm-up, train, val and
 test — and a bug then fails loudly on training data instead of quietly on test
-data. That is why §4 of the spec gives all three derived relations the same
+data. That is why the spec gives all three derived relations the same
 `onset_event_seq` / `resolved_at_event_seq` admission shape rather than a
 per-relation invented name, and why the sampler's predicate is one expression
 compared against `seed.event_seq`.
@@ -553,7 +553,7 @@ Two open items carry a leak surface: whether the merchant fan-in may be
 stratified on features of the candidate card (one step from a sampler that reads
 the label, and it needs its own null-structure run if uniform reservoir sampling
 fails the reach gate), and `endpoint_party_degree_at_onset` versus
-as-of-seed-`t`. The open list is in [`DECISIONS.md`](DECISIONS.md) §6.
+as-of-seed-`t`. The open list is in [`DECISIONS.md`](DECISIONS.md), "Open".
 
 ---
 
@@ -612,7 +612,7 @@ identity edges carry one value, so `MAX`-of-two is not a cutoff,
 `holder_card_count_at_onset` equals the party's **final** card count — verbatim
 the leak `gsql/schema/schema.gsql:859-862` names — and
 `endpoint_party_degree_at_onset` reads the party's final PII set. Four fatal
-consequences from one premise, and `assert_edge_stamp.gsql`'s own §B now states
+consequences from one premise, and `assert_edge_stamp.gsql`'s own section B now states
 all four in the same terms.
 
 **The answer is that r4 regenerates the corpus and the generator owns the
@@ -810,7 +810,7 @@ value `3` for warm-up is decided; the objection that `3` sorts above `test` and
 silently changes the meaning of every surviving `split_id > k` idiom is real, and
 the mitigation is mandatory. **The five items below no longer share a status: 1
 and 5 are written, 2, 3 and 4 are not**, and the boundary is the same one as in
-§4 — the database side shipped with the r4 layer and the PyTorch side did not.
+the ordering tripwire set — the database side shipped with the r4 layer and the PyTorch side did not.
 
 **BUILT (in-database):**
 
@@ -895,7 +895,8 @@ pair.
 ### D-N8. `stream_seam_violations` and the ordering gate set
 
 Its own section, below. It is a decision and not a checklist item because with
-D5 retired, ordering is the entire leak guarantee. §4 now carries a per-member
+D5 retired, ordering is the entire leak guarantee. The ordering tripwire set
+now carries a per-member
 status; `stream_seam_violations` itself, the member this decision is named after,
 is **still not built**.
 
@@ -961,8 +962,9 @@ below.** "Built" here means the gate is written and registered, not that it has
 returned a verdict on the full corpus. The GSQL side has since been installed —
 **33 of 33 queries installed** against the live instance, and the gate run
 recorded 43 gates with 3 violations, all understood
-([`INSTALL_AND_EXPORT.md`](INSTALL_AND_EXPORT.md) §1,
-[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) §2). One gate still cannot run at full
+([`INSTALL_AND_EXPORT.md`](INSTALL_AND_EXPORT.md), "The install",
+[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md), "Labels, and the two things that will
+silently ruin a run"). One gate still cannot run at full
 scale: `tfgnn_validate_point_in_time_topology` OOMs the instance at 43.8M
 transactions and needs to page.
 
@@ -1080,7 +1082,8 @@ repo's clamp lives only in its own `GraphAttentionEmbedding.forward`
 (`src/tfgnn/stage4/model.py:212`).
 
 For any node whose `last_update` is still 0 — every node's first appearance,
-plus every node with an empty message store after a train→eval flush (§5 below)
+plus every node with an empty message store after a train→eval flush
+("The mid-epoch mode switch" below)
 — `t_rel` equals the raw `t`. Switching `t` from `event_seq` to `unix_time`
 seconds makes that term ~50× larger **and** makes it an absolute calendar stamp
 entering a learned encoder, monotone in calendar time, on exactly the population

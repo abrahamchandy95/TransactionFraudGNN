@@ -71,7 +71,8 @@ flows: one O(1) insert per event, bounded ring buffer per entity.
 
 The remote-sampling path stays available for the static PII relations, where it
 genuinely is the right tool. Those measure 0.99×–1.14× lift
-(`CORPUS_PROFILE.md` §3.4), so they are off by default.
+(`CORPUS_PROFILE.md`, "Party-level shared-identity rings carry essentially
+nothing"), so they are off by default.
 
 ---
 
@@ -176,7 +177,7 @@ the failure this design is built around: caching a local id produces
 plausible-looking garbage rather than an error in any implementation that does
 not check.
 
-It is also what makes §5's induction claim hold. A never-seen entity needs no new
+It is also what makes the induction claim hold. A never-seen entity needs no new
 parameter and no re-indexing — it already owns a global id from the node export,
 its memory row is the zero vector, and sampling it returns zero edges. Valid and
 empty, rather than missing.

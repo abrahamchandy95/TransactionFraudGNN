@@ -1,7 +1,8 @@
 # The first live install, and what the instance actually costs
 
 Everything here was measured against the live TigerGraph 4.2 instance on
-2026-08-06. It replaces the estimates in `SUMMARY.md` §4 and §5, which were
+2026-08-06. It replaces the estimates in `SUMMARY.md`, "What is NOT
+built, and what blocks it" and "Risks, ranked", which were
 guesses made before anything had ever been compiled or paged.
 
 ---
@@ -64,8 +65,8 @@ reports the endpoint set, which is the only thing that matters to a client.
 
 | gate | value | verdict |
 |---|---|---|
-| `label_unknown_bad_value_MUST_BE_ZERO` | **5,014,402** | **Confirms `docs/CORPUS_PROFILE.md` §2.1 independently.** Immature rows carry `fraud_label = 0` instead of the schema's `-1`. The pipeline is already correct here: supervision comes from `tfgnn_export_labels_page`, which emits only rows that are mature under both as-of clocks, and everything else is masked out of the loss. |
-| `merchants_missing_cutoff_visible_operator_MUST_BE_ZERO` | **2,174** | Confirms §5. 58.9% of merchants have no `Party_Operates_Merchant` edge. **Does not affect training**: `Party_Operates_Merchant` feeds only `contract.OPTIONAL_RELATION_KEYS`, which is off by default. It does block any future use of the merchant-operator relation. |
+| `label_unknown_bad_value_MUST_BE_ZERO` | **5,014,402** | **Confirms `docs/CORPUS_PROFILE.md`, "`fraud_label` is populated on rows whose label is not yet known", independently.** Immature rows carry `fraud_label = 0` instead of the schema's `-1`. The pipeline is already correct here: supervision comes from `tfgnn_export_labels_page`, which emits only rows that are mature under both as-of clocks, and everything else is masked out of the loss. |
+| `merchants_missing_cutoff_visible_operator_MUST_BE_ZERO` | **2,174** | Confirms `docs/CORPUS_PROFILE.md`, "Data-quality defects that block the documented gates". 58.9% of merchants have no `Party_Operates_Merchant` edge. **Does not affect training**: `Party_Operates_Merchant` feeds only `contract.OPTIONAL_RELATION_KEYS`, which is off by default. It does block any future use of the merchant-operator relation. |
 | `lifecycle_date_after_first_seen_MUST_BE_ZERO` | **63** | 63 vertices out of 45.3M have a lifecycle date after their first observation. Negligible, and it touches no column the model reads. |
 
 `tfgnn_validate_point_in_time_topology` **cannot run at this scale**:
@@ -134,7 +135,8 @@ discovered in this session.
 2. **Range-partition and parallelize.** `start_after_seq` / `stop_after_seq`
    already make each worker's window disjoint, so *N* workers over *N* seq
    ranges need no coordination. This attacks the marginal cost, which is the
-   dominant term. Caution: the instance already OOMed once (§2), and concurrent
+   dominant term. Caution: the instance already OOMed once (see "Hard gates:
+   three real failures"), and concurrent
    full scans multiply its memory pressure.
 3. **Export less.** Everything in `contract.MEMORY_NODE_TYPES` needs its node
    page; `IP_Address` (850,306 rows) and the eight unused node types do not, and

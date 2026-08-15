@@ -4,7 +4,7 @@ Every number here was read from the live TigerGraph instance on 2026-08-06 again
 graph `TransactionFraud_GNN`, by interpreted GSQL over the full vertex set. Nothing
 in this file is an estimate, a plan, or carried over from the retired pre-pivot era.
 
-Reproduce with `python -m tfgnn.probe.profile` (see §9 for the exact queries).
+Reproduce with `python -m tfgnn.probe.profile` (see "Reproducing this file" for the exact queries).
 
 > **This file is the description of the data, and the only one.** There is no
 > generator: the corpus is resident and was loaded outside this repository. An
@@ -135,14 +135,16 @@ evolving in event time — the thing TGN memory exists to model.
 **The obvious objection, and why it does not hold here.** A "has this card had a
 confirmed fraud recently" counter looks like it would capture exactly this. It
 cannot, and the reason is the label clock rather than the burst structure:
-**fraud is confirmed at exactly 30 days (§2.2) and 93.2% of runs finish inside 7
+**fraud is confirmed at exactly 30 days (see "Label latency is a perfect
+label proxy") and 93.2% of runs finish inside 7
 days.** The confirmation lands roughly three weeks after the card has stopped
 being used. Measured on the 2M window, that counter scores AUC-PR **0.0013**.
 
 So the burst is real signal *and* it is unreachable from confirmed labels, which
 is precisely the gap a model over row features, memory and topology can fill. It
 still has to clear the counter — that is what `train/baselines.py` is for — but
-clearing it is a low bar, not the decisive test. See §6.
+clearing it is a low bar, not the decisive test. See "What the profile
+implies for the model".
 
 ### 3.2 Merchant breach cohorts — the R-GCN's case
 
@@ -246,8 +248,8 @@ be checked before either is used.
 | defect | measured | consequence |
 |---|---|---|
 | **2,174 of 3,692 merchants have no `Party_Operates_Merchant` edge** (58.9%) | 1,518 operator edges, 0 merchants with >1 | `tfgnn_validate_graph`'s "exactly one cutoff-visible operating Party per Merchant" gate **fails as loaded**. Either the gate is wrong or the load is incomplete. Must be resolved before the gate can be honored. |
-| `fraud_label` written on immature rows | 5,014,402 rows | §2.1 — `label_known` is mandatory |
-| Label latency separates classes perfectly | §2.2 | `label_available_*` is a leak channel |
+| `fraud_label` written on immature rows | 5,014,402 rows | `label_known` is mandatory; see "`fraud_label` is populated on rows whose label is not yet known" |
+| Label latency separates classes perfectly | see "Label latency is a perfect label proxy" | `label_available_*` is a leak channel |
 | `Transaction_At_Location` on POS rows only | 24,608,172 / 43,798,919 | The location relation is not missing data; it is deterministic from `channel`. Treating its absence as a feature re-encodes `channel`. |
 
 ---
@@ -261,13 +263,13 @@ be checked before either is used.
    breach cohort (27 merchants over 100 compromised cards, one at 1,809) is the
    two-hop signal worth building for. Device rings are a real but smaller second.
    Party-PII rings are not worth load-bearing weight.
-3. **The first baseline to clear is a counter, not a tree.** Given §3.1, a
+3. **The first baseline to clear is a counter, not a tree.** Given "Per-card fraud is bursty", a
    point-in-time "days since this card's last confirmed fraud" feature will be very
    strong on its own. Any claim for the fused model has to clear that, and the
    ablation matrix must include it. This is cheap and it is the comparison a reviewer
    will make first. The tabular reference model (`train/tabular.py`) is the second.
 4. **Constant and duplicated columns must be dropped at the schema-contract level**
-   (§4), not silently carried as dead input width. The pre-pivot era measured that
+   ("Feature reality check"), not silently carried as dead input width. The pre-pivot era measured that
    dead input slots actively cost accuracy: 44 of 96 memory slots carrying nothing
    scored 0.1888 against memory-only's 0.3964.
 5. **The evaluation window is 120 days shorter than the corpus.** Splits must be laid
@@ -325,7 +327,7 @@ not an export dependency.
 Every figure came from interpreted GSQL run through `pyTigerGraph` 2.0.4 with
 `SYNTAX v2`, in six passes:
 
-| § | pass | cost |
+| section | pass | cost |
 |---|---|---|
 | 1 | `getVertexCount("*")`, `getEdgeCount("*")` | instant |
 | 2 | full scan: min/max `event_ts_ms`/`event_seq`, label cross-tab, delay buckets | 32s + 44s |
