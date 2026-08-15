@@ -5,27 +5,14 @@ link, and what we take from it versus what we changed. **Reference only.** The
 decisions themselves live in [`docs/DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md)
 and the DDL of record is `gsql/schema/schema.gsql`.
 
-## Read this first: the recipe we mirrored is gone
+**TGN is the primary architectural reference**; R-GCN supplies the typed relation
+layer inside the one model; SpotTarget is kept because the *retirement* of D3c is
+checkable against it.
 
-Through the eight-arm era this file was organized around one published recipe —
-NVIDIA's 2022 **GNN embeddings → XGBoost** contract, benchmarked on IBM
-TabFormer. That is no longer what this project does. There is no XGBoost, no
-embedding export, no baseline arm and no comparison. There is one supervised
-graph neural network that scores a single payment transaction and emits a logit.
-
-So the reference set **changes shape** rather than shrinking:
-
-| Was | Is |
-|---|---|
-| NVIDIA 2022 blog — the recipe we mirror | historical: tried, measured, left |
-| IBM TabFormer — the dataset the reference numbers came from | still not our data; the caveat stands, and there is no longer a number it qualifies |
-| TGN — one of two model stages | **the primary architectural reference** |
-| R-GCN — the Stage 2 arm that lost | the typed relation layer inside the one model |
-| SpotTarget / D3c — the link-prediction leak surface | kept so the *retirement* of D3c is checkable |
-
-Everything this project has measured was measured under the old recipe on the old
-corpus, so those figures appear here as history with their source named, never as
-targets.
+Source paths cited below under `src/tfgnn/stage2/`, `src/tfgnn/stage4/`,
+`features_meta.py` and `gsql/aggregates/` belong to the pre-pivot tree and no
+longer resolve. They are kept as the record of where
+a claim was verified, not as navigation.
 
 ---
 
@@ -144,7 +131,7 @@ That is what collapses the four PII kinds (device, IP, phone, street address) in
   multi-hot, "a shared device outweighs a shared IP" is learnable as an attention
   weighting.
 - Per-mechanism attribution — the thing four keys were wanted for — comes from the
-  diagnostics join on `fraud_mechanism`, not from relation topology.
+  diagnostics join, not from relation topology.
 
 `same_holder` and `same_entity` stay **separate** keys for the opposite reason:
 same-holder is an exact issuance fact and ER is a probabilistic match carrying a
@@ -274,66 +261,9 @@ contract is `gsql/schema/schema.gsql` plus `src/tfgnn/features_meta.py`.
 
 ---
 
-## What we tried and left
+## Evaluated, not used
 
-### NVIDIA blog — "Optimizing Fraud Detection in Financial Services with GNNs and NVIDIA GPUs" (2022) — historical
-
-https://developer.nvidia.com/blog/optimizing-fraud-detection-in-financial-services-with-graph-neural-networks-and-nvidia-gpus
-
-The recipe this project used to mirror: R-GCN node embeddings appended to
-XGBoost's feature matrix. On transactions-only TabFormer with a minimal
-card↔merchant graph, plain XGBoost scores **0.79 AUC-PR** and the same XGBoost
-with R-GCN embeddings scores **0.90**. The 2022 implementation was DGL + RAPIDS
-cuDF + Triton on DGX A100.
-
-**We built it, measured it, and pivoted away from it.** The embedding arm scored
-**−0.0231 AUC-PR against its own paired baseline**, interval [−0.0325, −0.0129],
-P(better) = 0.000 — significantly *worse*, not noise (`SUMMARY.md`, section "What
-the previous era measured"). The
-diagnosis is in `src/tfgnn/stage4/model.py:14-19`: static per-snapshot embeddings
-from a link-prediction objective with no notion of recency, handed as 128 dense
-dimensions to a tree that can only threshold one at a time. On the same corpus the
-nine row-temporal features were worth **+0.3482** against the whole 37-defined /
-16-surviving graph block's **+0.0098** — roughly 35×. That is why r4 has one model
-and no embedding export, and why D5-R1 forbids exporting any memory vector, node
-embedding or logit and joining it back onto a transaction row: at that moment it
-becomes a label-derived entity aggregate whose cutoff nobody can state.
-
-**Standing caveat, unchanged: TabFormer is not our corpus, so 0.79 / 0.90 were
-never our targets.** They were never comparable to anything in this repo, before
-the pivot or after it.
-
-### NVIDIA blog — "Supercharging Fraud Detection in Financial Services with GNNs" (2024, updated 2025) — historical
-
-https://developer.nvidia.com/blog/supercharging-fraud-detection-in-financial-services-with-graph-neural-networks/
-
-The productized successor: same GNN-embeddings → XGBoost contract, GraphSAGE
-rather than R-GCN, and **no comparable AUC-PR published** — only a qualitative
-"GNN + XGBoost beats XGBoost alone". Kept as the record that the recipe we left is
-still the vendor recommendation, which is a reason to state our measured −0.0231
-plainly rather than quietly.
-
-### IBM TabFormer dataset — reference only, never our data
-
-https://github.com/IBM/TabFormer
-
-24M synthetic credit-card transactions, ~30K labeled fraud, ~100K cards / ~6K
-merchants: the dataset the 2022 numbers were measured on. We have never used it.
-
-The old corpus was ours, and its degeneracies are why the corpus is being
-regenerated: 22,505,700 rows assembled from 27,404,317 loaded, 68,618 cards,
-**1,027 merchants, one of which reached 51% of all cards.** The r4 corpus is
-generated in-repo and seeded: 200,000 parties, ~260,000 cards, **25,000
-merchants**, ~36,000,000 transactions over 18 months, ~0.13% fraud (~46,800 rows
-over ~15,500 cards). Top-merchant card reach is **gated into [8%, 12%]** — and
-that band is a deliberate understatement and a modeling choice, not a measured
-fact: real top-merchant household reach is far higher, and 8–12% is chosen to keep
-the graph non-degenerate.
-
-TabFormer also has no columns for the PII vertices this schema carries, and entity
-resolution over them is where the r4 ring relations come from.
-
-### TigerGraph tg-gnn — evaluated, not used
+### TigerGraph tg-gnn
 
 https://github.com/tigergraph/tg-gnn
 
@@ -350,58 +280,43 @@ split and an optional `time_attr`.
 
 **The cuGraph incompatibility, recorded so it is not re-litigated.**
 `cugraph`/`cudf` are Linux + CUDA only and are deliberately absent from
-`requirements.txt` (`requirements.txt:31-37`); the import in
-`src/tfgnn/stage2/cugraph_backend.py` is deferred for exactly that reason. Stage 2
-**refused** `--backend cugraph` outright at `src/tfgnn/stage2/run.py:215-244`,
-with three named gaps: a signature mismatch on `sample()`, isolated seeds absent
-from the id map, and one fold graph built at `max(cutoffs)` for all seeds — which
-is a **silent** D3a/D3c leak. So `"cugraph": true` in the r3
-`stage4_metrics_*.json` means *available*, not *used*: median step time was ~69 ms
-both with it absent and with it installed-but-unused. r4 deletes the Stage 2 path
-entirely, so this entry is history — kept because "we tried cuGraph" would
-otherwise read as a performance claim.
+`requirements.txt`. The pre-pivot tree carried a deferred `cugraph` backend that
+**refused** `--backend cugraph` outright, with three named gaps: a signature
+mismatch on `sample()`, isolated seeds absent from the id map, and one fold graph
+built at `max(cutoffs)` for all seeds — a **silent** D3a/D3c leak. `"cugraph":
+true` in those metrics files meant *available*, not *used*: median step time was
+~69 ms both with it absent and with it installed-but-unused. That path is
+deleted; this is kept because "we tried cuGraph" would otherwise read as a
+performance claim. For what CUDA actually buys today, see [`CUDA.md`](CUDA.md).
 
 ---
 
 ## Fraud-mechanism literature — and where there is none
 
-The r4 corpus plants six fraud mechanisms. This section records that they are
-**real, industry-recognized patterns rather than invented ones**, and is explicit
-about citation status per mechanism. Where no specific source is in hand, that is
-what is written. **No authors, titles, years or URLs are supplied from memory
-anywhere in this section.**
+The mechanisms this model is meant to catch are **real, industry-recognized
+patterns**, but the resident corpus carries no mechanism labels, so none of them
+can be measured separately here. What follows is explicit about citation status.
+**No authors, titles, years or URLs are supplied from memory anywhere in this
+section.**
 
-| Share | Mechanism | Pattern | Citation status |
-|---|---|---|---|
-| 35% | compromised-merchant contagion | a merchant's POS or e-commerce channel is breached over a window; cards that transacted there inside the window go bad 2–30 days later **at other merchants**, predominantly card-not-present | industry-recognized pattern (merchant/POS compromise followed by downstream CNP abuse); no specific paper recorded here |
-| 20% | ring / mule | several parties, one operator: shared identity documents or shared infrastructure, coordinated bursts. Split ~40% **document** rings (shared phone / phone-hash / address / birthdate, which ER *does* merge) and ~60% **infrastructure** rings (1–2 devices, 1–3 IPs, no name/phone/DOB overlap, which ER leaves as singletons) | industry-recognized pattern (mule networks, synthetic-identity rings); no specific paper recorded here. The 40/60 split is a **modeling choice**, made so `same_entity` and `shares_pii` each carry distinct structure and neither is redundant |
-| 15% | card testing | small probes to confirm a stolen card is live, often several inside one second, then a large hit | industry-recognized pattern; no specific paper recorded here. Its causal fingerprint in the feature set is `row_card_decline_count_1h`, which reads prior rows' `error` and **never** their `is_fraud` |
-| 10% | bust-out | an account is opened or reissued, behaves normally or sits unused, then is drained | industry-recognized pattern; no specific paper recorded here. This is the shape `Card.opened_unix_time` exists to expose — `row_card_tenure_seconds` cannot see "issued, then sat unused" |
-| 10% | account takeover via shared device / IP | a takeover shows up as new infrastructure attached to an existing party shortly before the fraud | industry-recognized pattern; no specific paper recorded here — **and its measurability in this schema is unresolved**, because Device/IP hang off Party, not off the transaction |
-| 10% | i.i.d. baseline | not a mechanism and not from any literature: a simple random sample from the completed stream with nothing re-drawn | by construction. Its job is to be undetectable — it is the irreducible-error floor that caps achievable recall. It is **not** D7.1's null-structure control |
-
-**What substitutes for a prevalence citation is a gate.** We cannot cite a rate,
-so we gate the generator instead, and the gate is the authority:
-
-| Gate | Value | What it prevents |
+| Mechanism | Pattern | Citation status |
 |---|---|---|
-| contagion oracle strength | for the oracle "this card transacted at a merchant inside a compromise window strictly before this row": test AUC-PR **< 0.35**, precision **≤ 0.02** | if a 2-hop reach solves the task, the model measures the generator |
-| benign co-use (D-N6) | `P(ring member \| shares a device) < 0.05`, and the same per kind | if only ring members share PII, the mere existence of a `shares_pii` edge **is** the ring label |
-| label-independent covariates | per-category KS between fraud and non-fraud log-amount **< 0.20**; single-column test AUC-PR of `amount` alone **< 0.010**; decline-code lift allowed at **1.4–1.6×** (real), 20× is an artifact | mechanisms must be relational, not smuggled into the marginals |
-| per-attachment stamps | for parties with ≥ 2 edges of a `Party_Has_*` type, **more than one distinct stamp for at least 60%** of such parties | an r3-style single-stamp corpus makes every `_at_onset` cutoff a rename, and `holder_card_count_at_onset` becomes the party's final card count |
-| null-structure control (D7.1) | a paired regenerate with `structure_correlated_fraud = FALSE`; **a run without one reports nothing** | with D5 retired this is the only evidence that a reported lift is not pipeline leakage |
+| compromised-merchant contagion | a merchant's POS or e-commerce channel is breached over a window; cards that transacted there inside the window go bad days later **at other merchants**, predominantly card-not-present | industry-recognized pattern; no specific paper recorded here. This is the one mechanism the measured corpus corroborates — 27 merchants are the common point of purchase for over 100 distinct compromised cards each ([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)) |
+| ring / mule | several parties, one operator: shared identity documents or shared infrastructure, coordinated bursts | industry-recognized pattern; no specific paper recorded here. Measured party-level shared-identity rings carry **0.99×–1.14×** the base rate in this corpus, so the pattern is real in the literature and absent from this data |
+| card testing | small probes to confirm a stolen card is live, often several inside one second, then a large hit | industry-recognized pattern; no specific paper recorded here. Its causal fingerprint in the feature set is a prior-decline count, which reads prior rows' `error` and **never** their label |
+| bust-out | an account is opened or reissued, behaves normally or sits unused, then is drained | industry-recognized pattern; no specific paper recorded here. This is the shape `Card.opened_unix_time` exists to expose — a tenure feature cannot see "issued, then sat unused" |
+| account takeover via shared device / IP | a takeover shows up as new infrastructure attached to an existing party shortly before the fraud | industry-recognized pattern; no specific paper recorded here — **and its measurability in this schema is unresolved**, because Device and IP hang off Party, not off the transaction |
 
-Per-mechanism recall is what the citations cannot give us and the diagnostics can:
-contagion (35%, the only two-hop mechanism) against the i.i.d. arm (10%) is the
-number that decides whether the graph earned anything, because an aggregate AUC-PR
-cannot distinguish "caught contagion" from "caught card testing twice as well and
-contagion not at all". Read on val, reported once on test.
+**Mechanism-stratified recall is not available.** An aggregate AUC-PR cannot
+distinguish "caught contagion" from "caught card testing twice as well and
+contagion not at all", and there is no diagnostics join in this corpus that would
+separate them. The instruments that do exist are the tabular reference model and
+the null-structure control (`D7.1`) — see [`DECISIONS.md`](DECISIONS.md) D-P3.
 
 ### Prior work named in this repo without a full citation
 
-These appear at `docs/legacy/systemprompt_XGBOOST_ERA.md:100-107` as the record of
-a 2026-08-01 research sweep on bipartite projections. They are reproduced exactly
-as recorded; nothing is filled in:
+These were recorded in a 2026-08-01 research sweep on bipartite projections. They
+are reproduced exactly as recorded; nothing is filled in:
 
 - a two-step bipartite walk *is* the walk on the degree-normalised projection —
   recorded as "Zhou et al., PRE 2007".
@@ -416,8 +331,8 @@ as recorded; nothing is filled in:
   "PinSage, xFraud VLDB'22, NVIDIA, AWS".
 
 Every one of these informed a decision the pivot has since deleted — the
-projections are gone. They are kept so the deletion is auditable, not because they
-support an r4 decision.
+projections are gone. They are kept so the deletion is auditable, not because
+they support a current decision.
 
 ---
 
@@ -432,8 +347,8 @@ we look at is its root **Makefile**, as a precedent for one-command ergonomics.
 Our targets are our own.
 
 One substantive thing it is cited *against*: its R-GCN is trained and tested
-transductively, with a learned embedding for each featureless node. r4 forbids
-that outright (D3d), and the price is measured rather than argued — **41.1% of
+transductively, with a learned embedding for each featureless node. D3d forbids
+that outright, and the price is measured rather than argued — **41.1% of
 test cards (5,287 of 12,868) never appeared in training, and 36.4% of test rows
 carried an unseen card or merchant**, so a lookup table has no row for them. The
 architecture would not merely leak; it would not function.
@@ -460,31 +375,22 @@ constraint.
 - **`TransformerConv`** is the operator that makes the multi-hot work, because
   `lin_edge` routes `edge_attr` into the attention logits.
 - **The TGN evaluation protocol** supplies the chronological split, the
-  epoch-start memory reset and the score-then-update order. In r4 those are leak
+  epoch-start memory reset and the score-then-update order. Here those are leak
   controls with tripwires, plus a warm-up split the reference loop does not have.
 - **SpotTarget** and **PyG's untimestamped-relation behavior** are the two leak
   references we still depend on. D3c is retired and D3a survives with an inverted
   membership set; both entries stay so a reader can check the retirement and the
   inversion instead of taking them on trust.
 - **The TigerGraph solution kit** is the schema ancestor and nothing more: the
-  projections, the community family and `Merchant_Category` are all deleted in r4,
-  the first for leakage rather than utility.
-- **NVIDIA 2022 / 2024** and **IBM TabFormer** are history. We built the 2022
-  recipe, measured −0.0231 from the embedding arm, and pivoted to a single
-  supervised model. TabFormer was never our data, so 0.79 / 0.90 were never our
-  targets.
+  projections, the community family and `Merchant_Category` are all deleted, the
+  first for leakage rather than utility.
 - **tg-gnn** is evaluated and not used; the cuGraph path was probed, refused and
   never ran.
 - **The AWS sample** contributes Makefile ergonomics and one cited anti-pattern.
 - **The fraud-mechanism patterns** are industry-recognized and mostly uncited here
-  by choice; each is backed by a generator gate instead, because a gate is
-  checkable and a fabricated reference is not.
+  by choice, because a fabricated reference is worse than a stated gap.
 
-The current system and its engineering choices are in [`README.md`](../README.md).
-(`SUMMARY.md`, cited in a few places below, was working notes and is no longer
-part of the repository.) The r4 decisions are in
-[`docs/DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md); the reconciled
-working spec they were adjudicated from is
-[`docs/_r4_schema_spec.md`](_r4_schema_spec.md), which is an input to the record,
-not the record. Everything under `docs/legacy/` is the pre-pivot design, preserved
-unedited, and describes a system that no longer exists.
+The current system and its engineering choices are in [`README.md`](../README.md);
+the measured data is in [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md); the decisions are
+in [`DECISIONS.md`](DECISIONS.md) and
+[`DECISIONS_LEAK_CONTROL.md`](DECISIONS_LEAK_CONTROL.md).

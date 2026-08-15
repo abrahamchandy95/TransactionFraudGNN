@@ -1,14 +1,17 @@
-# Leak control in schema r4
+# Leak control
 
-Supersedes the r3 version of this file in full. The D-numbering is preserved so
-existing cross-references still resolve: every r3 decision D0–D10 appears below
-with a verdict — SURVIVES, RETIRED, or SURVIVES WITH A CHANGED SCOPE — and the
-reason. New r4 decisions are numbered D-N1…D-N10 and D-L1 so they cannot be
-confused with the r3 set. Derived from `docs/_r4_schema_spec.md` §7.4, §7.5 and
-§8, which is the authority where this file is ambiguous.
+The D-numbering is preserved so existing cross-references still resolve: every
+pre-pivot decision D0–D10 appears below with a verdict — SURVIVES, RETIRED, or
+SURVIVES WITH A CHANGED SCOPE — and the reason. Decisions taken at the pivot are
+numbered D-N1…D-N10 and D-L1 so they cannot be confused with the earlier set.
 
-Status: adopted with the r4 pivot. Every path in this file is relative to the
-project root.
+Status: adopted at the pivot. Every path in this file is relative to the project
+root. **Source paths under `src/tfgnn/stage2/`, `src/tfgnn/stage4/`,
+`src/baseline/` and `features_meta.py`, and GSQL paths under `gsql/identity/`,
+`gsql/aggregates/` and the `assert_*` / `permutation_control` files, belong to the
+pre-pivot tree and no longer resolve** — they are the record of where a defect or a guarantee was found, not
+navigation. Where this file describes the corpus, the authority is
+[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md).
 
 ---
 
@@ -19,9 +22,9 @@ question: is it label-free?** That question was answerable by inspection, it did
 not need a run, and it was the only leak test in this project that did not
 reduce to a statement about time.
 
-In r4 it always answers "no". The R-GCN's node input **is** the TGN memory
-vector (`docs/_r4_schema_spec.md` §6.1: `x_dict` is a partition of the memory
-table, nothing concatenated), and that memory is shaped by BCE gradients on
+Now it always answers "no". The R-GCN's node input **is** the TGN memory
+vector — `x_dict` is a partition of the memory table, nothing concatenated
+([`ARCHITECTURE.md`](ARCHITECTURE.md) D-M1) — and that memory is shaped by BCE gradients on
 `is_fraud`. So every input to every layer is label-derived by construction. The
 audit question is now vacuous — not "hard to answer", *vacuous*, because the
 answer is "yes, and deliberately so" for the whole model.
@@ -202,8 +205,8 @@ Three readings that change in r4 without changing the text:
 - **Rule 4 has no consumer, and its survival is not permission.** r4 declares no
   label-derived feature at all. It is kept because the pressure to add one
   (`Merchant.fraud_proximity`, a matured-fraud count, a device blocklist) is
-  stronger in r4 than it was in r3, not weaker — see D-L1 and the refusal table
-  in `docs/_r4_schema_spec.md` §10.
+  stronger after the pivot than before it, not weaker — see D-L1, and D-R6 in
+  [`DECISIONS.md`](DECISIONS.md) for the refusal and its measured price.
 
 ### D6. Temporal-model specifics — SURVIVES, all four bullets, plus a new finding
 
@@ -237,10 +240,10 @@ a gate.
   D7.1. Its only implementation is `gsql/validate/permutation_control.gsql`,
   which **has now been rewritten** for r4 — see below.
 - **D7.3 ablate the temporal features.** A disproportionate collapse when they
-  are removed is a known leakage signature. In r4 the row block is
-  **pre-registered at 11 columns before the first training run**
-  (`docs/_r4_schema_spec.md` §6.5), so this ablation is now a comparison against
-  a frozen contract rather than against whatever the block happened to contain.
+  are removed is a known leakage signature. The row block is **pre-registered
+  before the first training run** (`src/tfgnn/contract.py`), so this ablation is
+  a comparison against a frozen contract rather than against whatever the block
+  happened to contain.
   Read it knowing the measured history: this family absorbed +0.3482 of +0.3920
   total test AUC-PR gain and left the graph block +0.0098.
 - **D7.4 dev-versus-holdout gap.** A large gap between validation and a strictly
@@ -260,89 +263,74 @@ topology, run the identical pipeline at the identical seed, and compare. Any
 graph lift there is pipeline leakage, because there is no structure for it to
 have found.
 
-**Reason:** it is the only *ground-truth* leak test available, and it exists
-only because the dataset is generated. With D5 gone, no artifact in this model
-can be audited by inspection — memory is label-shaped by design, the R-GCN's
-node input is memory, and the head reads both. So the null-structure run is not
-one check among four; it is the only thing standing between a reported number
-and an unfalsifiable claim. This makes the generator's
-`--structure-correlated-fraud` flag a **required deliverable**
-(`docs/_r4_schema_spec.md` §9.5).
+**Reason:** it is the only *ground-truth* leak test available. With D5 gone, no
+artifact in this model can be audited by inspection — memory is label-shaped by
+design, the R-GCN's node input is memory, and the head reads both. So the
+null-structure run is not one check among four; it is the only thing standing
+between a reported number and an unfalsifiable claim.
 
-**D7.1 is STILL NOT RUNNABLE, and the r4 GSQL layer does not change that.** The
-gate needs a *regenerated corpus*, and the generator does not exist: `data/corpus/`
-is absent and nothing upstream of it runs. Re-verified against the tree, the
-string `structure_correlated_fraud` now appears in exactly **one** place under
-`src/` and `gsql/` — `gsql/validate/permutation_control.gsql`, in the header
-paragraph that distinguishes D7.1 from D7.2 — and in **no executable code, no
-query parameter and no generator flag**. That is a reference to the requirement,
-not an implementation of it. D7.1 has been specified since r3, has never been
-runnable, and remains the one gate whose satisfaction is owned entirely by an
-unbuilt component.
+**The regenerate route to D7.1 is dead, and it died with the generator.** The
+gate as originally specified needed a corpus regenerated with
+`--structure-correlated-fraud=FALSE`. The corpus is real, resident, and was
+loaded outside this repository ([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)), so
+there is nothing to regenerate and no flag to set.
 
-**Note what D7.1 is NOT.** The corpus's 10% i.i.d. fraud arm is not D7.1. A 10%
-i.i.d. subset inside a corpus whose other 90% is structure-correlated measures
-recall on unstructured rows; it says nothing about whether the pipeline leaks.
-Claiming D7's name for it would retire the actual control silently.
+**D7.1 IS STILL NOT RUNNABLE, and now it has no route at all.** Re-verified
+against the tree: `structure_correlated_fraud` appears **nowhere** under `src/`
+or `gsql/`, and `gsql/validate/permutation_control.gsql` — the degree-preserving
+rewire that was going to carry this burden as D7.2 — **does not exist in the
+current `gsql/` tree either.** Earlier revisions of this file and of
+`ARCHITECTURE.md` described that rewrite as done; it is not in the repository.
 
-**`gsql/validate/permutation_control.gsql` HAS BEEN REWRITTEN, not deleted, and
-the reason it could not be deleted is worth keeping.** The r3 file could not
-install against r4 — it overwrote `Card` and `Merchant` attributes that §2 of the
-spec removes (`pagerank`, `c_size`, `louvain_size`, `core_number` and
-`repeated_merchant_count` / `repeated_card_count`, at r3's `:216-220` and
-`:246-250`) and re-stamped `build_id` to `build_id_out`, and none of those columns
-exist any more. Deleting it was the obvious move and it was wrong: it is the
-repo's **only** structure-versus-activity-volume control, and its own header
-states the question it answers — are the features carrying structure, or activity
-volume the tabular baseline already had? That is precisely the question the
-eight-arm result raised and could not answer (measured graph gain +0.0098, R-GCN
-embeddings −0.0231).
+So the standing position is: D7.1 has been specified since before the pivot, has
+never been runnable, and its own rule — *a run without a null-structure control
+reports nothing* — is **currently unsatisfiable**. Either the rewire gets built
+(a degree-preserving permutation of the static Card↔Card relations, emitted in
+the same column format the real exports use, so one flag swaps the relation files
+underneath an otherwise identical run, gated on
+`degree_sequence_mismatch_MUST_BE_ZERO` and read on VAL only), or D7.1 is
+formally retired and the loss of the only ground-truth leak test is recorded
+against whatever is reported instead. It must not be left in this state silently.
 
-**What the r4 version does**, since the quantity to permute changed with the
-pivot. r4 has no per-entity graph feature columns left to reshuffle — D-N2 deleted
-the whole block, and the R-GCN's node input **is** the memory vector, which is not
-a column and is not in the database. So the r4 file attacks the **relation**
-instead: for one of the three static Card↔Card relations it re-derives the real
-row set from the graph, then emits a **degree-preserving rewire** — same node set,
-same per-card degree exactly, same row count, same per-`pii_kind` row count, every
-non-endpoint column including the onsets riding along on its own row — with the
-**pairings destroyed**. The output carries the column format, order and names of
-the three real exports, so one flag swaps the files in
-`data/corpus/static_relations/` and the rest of the run is identical. It is
-**read-only**: no attribute write, no insert, no delete, so it can be run against
-the live graph at any time without a rebuild behind it. Degree is held fixed by
-**stub matching under an exact bijection** — a four-round Feistel permutation with
-cycle-walking over the stub index space — not by r3's eight power-of-two strata,
-which is why it carries no `cards_untouched_small_stratum` dilution term: a card
-appearing *d* times in the stub list appears *d* times after any permutation of
-it, at degree 1 and at degree 400 alike.
+Note also what a rewire of the static relations would and would not buy: it
+randomizes the Card↔Card PII structure, which this corpus measures at 0.99×–1.14×
+lift, and cannot null the **event** relations that carry the actual two-hop
+merchant-breach signal. It is a weaker instrument than the null corpus was.
 
-**Its falsifiable gate is `degree_sequence_mismatch_MUST_BE_ZERO`**, recounted
-per card from the **rewired** pair list — the stubs read back through the
-permutation, the same values the emitted rows carry — and compared against the
-census taken from the real rows, so a broken Feistel, an exhausted cycle-walk, an
-odd stub list or a misaligned permutation all move it. It is joined by
-`degree_histogram_mismatch_MUST_BE_ZERO`, `cycle_walk_exhausted_MUST_BE_ZERO`,
-`pair_key_radix_overflow_MUST_BE_ZERO` and `unknown_relation_MUST_BE_ZERO`, the
-last because TigerGraph silently ignores unknown query parameters and a
-misspelled `relation` would otherwise emit zero rows and pass everything else.
-**Three counters were deliberately demoted to plain diagnostics with a header
-sentence saying why they cannot fail:** `rewired_edge_count`,
-`rewired_stamp_sum` and `pii_kind_count_mismatch` each equal their real
-counterpart **by construction**, because the rewire loop copies row *k*'s own
-attribute tuple onto rewired pair *k*, and a gate on a structurally-always-zero
-counter reads as a passing check — this repo's named failure class. `real_edge_count`
-carries no suffix for a different reason: its comparand is the export manifest's
-`rows_returned`, which no single query prints, so the comparison lives in Python.
+**The design of the rewire, for whoever builds it.** It is on record because the
+question it answers has not gone away: are the features carrying *structure*, or
+*activity volume* a tabular model already has? Sketch, as specified:
 
-**It is D7.2, it is read on VAL and never on test**, at the same seed and epochs
-as the real arm. Its whole output is a claim about the model that would shape what
-gets built next, so reading it on test is leak rule 5 directly, and D-N9 allows
-exactly one test pass which is not this one. Three of its counting loops are
-recorded in its own header as **FIRST-INSTALL PROBE ITEMS** — local-variable
-reassignment inside `ACCUM` is unverified on this engine — so like every other
-query in `gsql/`, it is statically validated and has never been compiled against
-TigerGraph.
+- For one static Card↔Card relation, re-derive the real row set from the graph
+  and emit a **degree-preserving rewire** — same node set, same per-card degree
+  exactly, same row count, same per-`pii_kind` row count, every non-endpoint
+  column including the onsets riding along on its own row — with the **pairings
+  destroyed**. Output carries the column format, order and names of the real
+  exports, so one flag swaps the files and the rest of the run is identical.
+- **Read-only**: no attribute write, no insert, no delete, so it can run against
+  the live graph at any time without a rebuild behind it.
+- Degree held fixed by **stub matching under an exact bijection** — a four-round
+  Feistel permutation with cycle-walking over the stub index space. A card
+  appearing *d* times in the stub list appears *d* times after any permutation of
+  it, at degree 1 and at degree 400 alike, so there is no small-stratum dilution
+  term to carry.
+- Falsifiable gate: `degree_sequence_mismatch_MUST_BE_ZERO`, recounted per card
+  from the **rewired** pair list and compared against the census taken from the
+  real rows, so a broken Feistel, an exhausted cycle-walk, an odd stub list or a
+  misaligned permutation all move it. Joined by
+  `degree_histogram_mismatch_MUST_BE_ZERO`, `cycle_walk_exhausted_MUST_BE_ZERO`,
+  `pair_key_radix_overflow_MUST_BE_ZERO` and `unknown_relation_MUST_BE_ZERO` —
+  the last because TigerGraph silently ignores unknown query parameters, so a
+  misspelled `relation` would otherwise emit zero rows and pass everything else.
+- **Three counters must stay plain diagnostics, not gates**: `rewired_edge_count`,
+  `rewired_stamp_sum` and `pii_kind_count_mismatch` each equal their real
+  counterpart **by construction**, because the rewire copies row *k*'s own
+  attribute tuple onto rewired pair *k*. A gate on a structurally-always-zero
+  counter reads as a passing check, which is this repo's named failure class.
+- **Read on VAL and never on test**, at the same seed and epochs as the real arm.
+  Its output is a claim about the model that would shape what gets built next, so
+  reading it on test is leak rule 5 directly, and D-N9 allows exactly one test
+  pass which is not this one.
 
 ---
 
@@ -491,11 +479,10 @@ only in docs.
 **Reason for retiring rather than implementing:** most of these are
 PyTorch-side invariants that must **crash the run**, and a value upserted to a
 vertex after the run cannot gate what it was supposed to prevent. That is
-exactly why `Ctl_Feature_Snapshot` was specified and never built. r4 puts every
-gate in one of two places: a Python assertion that **raises**, or a line in
+exactly why `Ctl_Feature_Snapshot` was specified and never built. Every gate now
+lives in one of two places: a Python assertion that **raises**, or a line in
 `run_manifest.json` written next to the artifacts. The individual tripwires
-survive; the vertex does not. `Ctl_Model_Run` is refused on the same ground
-(`docs/_r4_schema_spec.md` §5).
+survive; the vertex does not. `Ctl_Model_Run` is refused on the same ground.
 
 ### D8.7. Edge-level `train_mask` / `val_mask` / `test_mask` — RETIRED with D3c
 
@@ -514,9 +501,10 @@ representations of one fact.
 
 ### D-L1. The dormant label block — RETIRED, and deleted from the DDL
 
-`Payment_Transaction.label_resolution_status` and `label_available_unix_time`
-are **deleted**, not activated. The proposal to activate them — add
-`label_available_event_seq`, add a `split_id == 4` label-pending tail, derive a
+The dormant adjudication columns on `Payment_Transaction` are **deleted**, not
+activated, and are deliberately not named here so no future feature list can
+pick them up by copying this file. The proposal to activate them — add an
+adjudication sequence column, add a `split_id == 4` label-pending tail, derive a
 "matured fraud count" merchant feature — is refused on three independent
 grounds, each sufficient:
 
@@ -527,16 +515,19 @@ grounds, each sufficient:
 2. **The cost is not marginal.** At a 90-day p50 the label-pending tail removes
    roughly 3 of 10 train months of loss from a corpus with ~46,800 positives
    total.
-3. **As specified, the columns *are* the label.** `label_available_unix_time > 0`
-   is `is_fraud` bit for bit, and `label_resolution_status = "confirmed_fraud"`
-   names the label in a string. Activating them puts an exact label duplicate on
+3. **As specified, the columns *are* the label.** A positive adjudication
+   stamp was the fraud bit for bit, and the companion status column named the
+   label outright in a string. Activating them puts an exact label duplicate on
    the one object every consumer reads.
 
-r3's protection was never discipline — it was that **nothing writes them**. That
-is not a property to rely on twice. If right-censoring must be measurable, the
-generator writes the lag distribution to `data/corpus/diagnostics/label_latency`,
-where D-N5's three enforcement layers apply. There is **no `split_id == 4`**;
-the domain is exactly `{0,1,2,3}`.
+The pre-pivot protection was never discipline — it was that **nothing writes
+them**. That is not a property to rely on twice. Right-censoring *is* measurable
+on this corpus without any of these fields: every legitimate row is adjudicated
+at exactly 120.0 days and every fraudulent row strictly before 90
+([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)), which is why `label_available_*` is
+a perfect label proxy and is refused as a feature by name in
+`src/tfgnn/contract.py`. There is **no `split_id == 4`**; the domain is exactly
+`{0,1,2,3}`.
 
 The `Merchant.fraud_proximity` pressure this was meant to relieve is refused
 separately, and it has an extra nail: **contagion frauds land at OTHER
@@ -558,11 +549,11 @@ they belonged to no longer exist.
 | Option A versus B for the R-GCN target relation | **Moot.** No link-prediction target; D5 retired |
 | Whether the kit-parity arm reports as finding or footnote | **Moot.** No arms |
 
-r4's open items are `docs/_r4_schema_spec.md` §11. The two with a leak surface
-are item 6 (whether the merchant fan-in may be stratified on features of the
-candidate card — one step from a sampler that reads the label, and it needs its
-own null-structure run if uniform reservoir sampling fails the reach gate) and
-item 5 (`endpoint_party_degree_at_onset` versus as-of-seed-`t`).
+Two open items carry a leak surface: whether the merchant fan-in may be
+stratified on features of the candidate card (one step from a sampler that reads
+the label, and it needs its own null-structure run if uniform reservoir sampling
+fails the reach gate), and `endpoint_party_degree_at_onset` versus
+as-of-seed-`t`. The open list is in [`DECISIONS.md`](DECISIONS.md) §6.
 
 ---
 
@@ -652,12 +643,13 @@ The per-attachment PII stamp is checked a second time on the export side, by
 `gsql/identity/02_measure_pii_degrees.gsql`, so a zero stamp cannot reach the
 `shares_pii` derivation even if the load gate were skipped.
 
-**The requirement on the generator is unchanged.** A gate is not a fix: these
-four keys can only *refuse* an r3-style lower-bound corpus, and the corpus that
-passes them has to be produced by a generator that stamps each attachment at the
-moment it happens. That generator does not exist yet (`docs/GENERATOR.md` is its
-spec, `data/corpus/` is absent), so the gate has never run and D-N1's premise is
-enforced-in-principle and unmeasured-in-fact.
+**A gate is not a fix, and this one cannot be satisfied by fiat.** These four
+keys can only *refuse* a single-stamp corpus; passing them requires a corpus
+whose `Party_Has_*` edges were stamped at the moment each attachment happened.
+The resident corpus was loaded outside this repository, so whether it carries
+per-attachment stamps is a question for the gate to answer rather than something
+this document can assert. Until it has been run against the live instance,
+D-N1's premise is enforced-in-principle and unmeasured-in-fact.
 
 ### D-N2. The `connected_card_count` question — RESOLVED, and the refusal has a stated cost
 
@@ -765,37 +757,33 @@ is the third option — declare it, bound it, and let the null-structure run of
 D7.1 carry the weight, since a corpus with topology-independent fraud has no ER
 structure for a future-dependent admission to exploit.
 
-### D-N5. Diagnostics are physically separated, and the gate is an ALLOWLIST
+### D-N5. The column gate is an ALLOWLIST — MOOT as written, and the allowlist survives
 
-`fraud_mechanism`, `mechanism_group_id`, `contagion_source_merchant_id`,
-`days_since_exposure`, breach windows, ring memberships and the relocated label
-lag live in `data/corpus/diagnostics/`, keyed on `transaction_id` or an entity
-id. Three enforcement layers, **none of them discipline**:
+**As written this decision is moot: there are no diagnostics.** It governed a
+separate directory holding mechanism labels, breach windows and ring
+memberships, physically isolated from the stream the trainer opens. The resident
+corpus carries none of that ([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)), so there
+is no destructive column to keep out and no per-mechanism recall to read. The
+column names are deliberately omitted: this file should not be the place a
+future feature list rediscovers them.
 
-1. **They are not in the artifact the trainer opens.** `data/corpus/stream/` and
-   `data/corpus/diagnostics/` are written by different functions, and the stream
-   loader has no code path that reads the diagnostics directory.
-2. **The stream loader asserts `set(parquet.columns) == STREAM_COLUMNS`
-   exactly** and raises on any unexpected column. An allowlist is the only
-   version that catches a column nobody anticipated; a deny list catches only
-   the ones already regretted. `features_meta.py:552-558` is the maintainer
-   conceding exactly this, having to keep listing `home_lat`/`home_lon` "so a
-   future edit that reintroduces them cannot make them features by accident".
-3. **They are not in the DDL**, so no GSQL query can read them and no export can
-   project them. Adding one requires a schema change, which in this repo is
-   drop-and-recreate.
+**What survives is the enforcement shape, and it is the load-bearing half.**
 
-A naming convention (`diag_*`) is a comment, not a layer. `fraud_mechanism` is
-simultaneously the most destructive column in the corpus and **load-bearing for
-the report**: per-mechanism recall on contagion (35% of frauds, the only two-hop
-signal) against the i.i.d. arm (10%) is the number that decides whether the
-graph earned anything, and an aggregate AUC-PR cannot distinguish "caught
-contagion" from "caught card-testing twice as well and contagion not at all" —
-which is precisely how the eight-arm zero-GNN-information result could have been
-misread. Second-order hazard, and it is leak rule 5 directly: **reading
-per-mechanism recall on TEST and then choosing an architecture from it is
-selection contamination.** Mechanism-stratified numbers are read on **val** and
-reported once on test (D-N9).
+1. **The loader asserts the column set exactly** and raises on any unexpected
+   column. An allowlist is the only version that catches a column nobody
+   anticipated; a deny list catches only the ones already regretted. The
+   pre-pivot tree is the maintainer conceding exactly this, having to keep
+   listing `home_lat` / `home_lon` "so a future edit that reintroduces them
+   cannot make them features by accident". `src/tfgnn/contract.py` is the
+   current enforcer, called by every tensor-building path.
+2. **A naming convention (`diag_*`) is a comment, not a layer.** If a diagnostics
+   artifact is ever produced for this corpus, separation must be structural —
+   different writer, no read path, not in the DDL — and not a prefix.
+
+The reporting rule also survives on its own terms: any stratified number, if one
+ever exists, is read on **val** and reported once on test (D-N9). Reading a
+stratified recall on TEST and then choosing an architecture from it is selection
+contamination, which is leak rule 5 directly.
 
 ### D-N6. Benign co-use is a corpus requirement, not a nicety
 
@@ -807,10 +795,13 @@ members, then the mere **existence** of a `shares_pii` edge is the ring label,
 and no argument about onsets, degrees or multi-hots can rescue it. The relation
 would be a label indicator with a timestamp on it.
 
-`fraud_mechanism` labels only frauds, so it cannot produce a precision number
-for the relation. The generator must therefore plant households, offices and
-shared-landline noise at a **declared rate** and emit a
-`benign_co_use_groups` diagnostic so the denominator exists.
+**In the resident corpus this gate is satisfied by the data rather than by a
+generator**, and it is the reason the static relations are ablation-only:
+party-level shared-identity structure measures **0.99×–1.14×** the base fraud
+rate ([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)). A `shares_pii` edge is nowhere
+near a label indicator here — it is close to no signal at all. The gate stays on
+the record because it is the check any *future* corpus has to pass before these
+relations may carry weight.
 
 ### D-N7. `split_id` domain and the loss mask — GSQL SIDE BUILT, PYTHON SIDE NOT
 
@@ -891,8 +882,8 @@ There is **no `split_id == 4` label-pending tail** (D-L1).
 `is_fraud` is retyped to `INT DEFAULT -1` for the same reason, and it is the same
 failure class: r3 declared `is_fraud INT,` with no DEFAULT, so GSQL's implicit
 default is `0` = NOT FRAUD and `assert_cardinality`'s `0 or 1` domain check
-**passes a defaulted row**. Pre-pivot the label reached XGBoost through an
-assembled matrix with its own row reconciliation; post-pivot it is the model's
+**passes a defaulted row**. Pre-pivot the label reached a tabular model through
+an assembled matrix with its own row reconciliation; post-pivot it is the model's
 only supervision at 0.13% prevalence, so a few thousand silently-defaulted rows
 move the loss. **Both halves are DONE:** the retype is in the r4 DDL at
 `gsql/schema/schema.gsql:536`, and the gate `count(is_fraud < 0) == 0` is
@@ -950,45 +941,52 @@ Ordering is now the whole guarantee, so this set is exhaustive by intent, and
 three of the seven record defects that were live in the repo and unrecorded
 anywhere before r4.
 
-**The built/missing line runs exactly along the database boundary, and in this
-file that is the only status distinction that matters.** Every in-database member
-now EXISTS, shipped with the r4 GSQL layer: the `id`-from-rank gate (4.3), the
-day-bucket gate (4.4), and the split-interval, zero-stamp and per-attachment
-stamp censuses collected in 4.7. Every PyTorch-side member is **still missing**,
-re-verified against the tree: `stream_seam_violations` (4.1), the widening of
-`assert_ordered` to `unix_time` (4.2), the pre-clamp non-negativity assert (4.5),
-and the `_compute_msg` override with its `memory_seen` buffer (4.6).
+**Status, re-verified against the current tree.** Every in-database member
+EXISTS: the `id`-from-rank gate (4.3), the day-bucket gate (4.4), and the
+split-interval, zero-stamp and per-attachment stamp censuses collected in 4.7.
+
+On the PyTorch side, the two ordering members are now **built**: `StreamGuard`
+(`src/tfgnn/train/loop.py:46`) closes the batch seam (4.1) and carries
+`last_ts_ms` as well as `last_seq`, which is the widening to wall-clock time
+(4.2). The time-encoding members (4.5, 4.6) are addressed structurally rather
+than as asserts — `TimeEncoder` (`src/tfgnn/model/time_encoder.py`) encodes
+`[log1p(clamp(dt, 0, MAX_AGE_MS)) * seen, seen]`, so a negative delta cannot
+propagate and the explicit `seen` bit disambiguates "never active" from "active
+at the epoch". **Whether a negative delta should additionally *raise* rather than
+being silently clamped is still open**, and 4.5 as originally written asked for
+the assert.
 
 **One qualification on the word "built", and it applies to every gate named
-below.** The r4 queries are validated **statically** — `gsql/` holds 17 scripts /
-16 queries and `scripts/validate_stage1_static.py` passes over all of them — and
-**nothing has been installed against a live TigerGraph instance.** No gate in
-this section has ever run on data, because the corpus does not exist yet: the
-generator of `docs/GENERATOR.md` is unbuilt and `data/corpus/` is absent. "Built"
-here means the gate is written, registered and statically checked. The first
-`install_all_gsql.sh` run against a fresh instance is still the real test.
+below.** "Built" here means the gate is written and registered, not that it has
+returned a verdict on the full corpus. The GSQL side has since been installed —
+**33 of 33 queries installed** against the live instance, and the gate run
+recorded 43 gates with 3 violations, all understood
+([`INSTALL_AND_EXPORT.md`](INSTALL_AND_EXPORT.md) §1,
+[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) §2). One gate still cannot run at full
+scale: `tfgnn_validate_point_in_time_topology` OOMs the instance at 43.8M
+transactions and needs to page.
 
-### 4.1 `stream_seam_violations` — STILL MISSING, and re-verified as missing
+### 4.1 `stream_seam_violations` — FIXED
 
-**Verified defect, and still live.** `assert_ordered`
-(`src/tfgnn/stage4/model.py:434`) is called **only per batch**, on
-`item.event_time`, at exactly three sites: `src/tfgnn/stage4/train.py:160`,
-`:232` and `:405`. **Nothing compares batch *N* to batch *N−1*.** `grep` over
-`src/tfgnn/stage4/` finds no `_last_event_seq` — the fix below has not been
-applied, and the r4 GSQL layer does not touch it, because the seam is between two
-PyTorch batches and no in-database gate can see it.
+**Was a verified defect.** The pre-pivot `assert_ordered` ran **only per batch**,
+on `item.event_time`. Nothing compared batch *N* to batch *N−1*, so
+`random.shuffle(batches)`, a `DataLoader` with `shuffle=True` over the batch
+list, or concatenating val before train **passed every existing check** and
+destroyed the entire temporal guarantee silently — and a per-epoch shuffle is the
+reflex on every other trainer. No in-database gate could ever see it, because the
+seam is between two PyTorch batches.
 
-So `random.shuffle(batches)`, a `DataLoader` with `shuffle=True` over the batch
-list, or concatenating val before train **passes every existing check** and
-destroys the entire temporal guarantee silently. `model.py`'s own header says
-there is no per-seed filter to fall back on, unlike the Stage 2 sampler — so
-there is no second line of defense. And a per-epoch shuffle is the reflex on
-every other trainer in this repo, which `assert_ordered`'s docstring names as
-the exact thing it exists to trip.
+**Fixed by `StreamGuard` (`src/tfgnn/train/loop.py:46`).** It carries `last_seq`
+and `last_ts_ms` across the seam; `check` raises when a batch starts before the
+previous one ended, and only `reset()` clears it.
 
-**Fix:** a Long buffer `self._last_event_seq`. `step()` refuses
-`event_time[0] < self._last_event_seq` and sets it to `event_time[-1]` after the
-write block; cleared only in `reset()`. One comparison per batch.
+**Read the manifest field carefully.** Every branch in `check` increments
+`violations` and then immediately raises, so a run that completes at all
+necessarily reports `stream_seam_violations: 0` — the field is a tautology, not a
+passed test. What enforces ordering is that the exception is fatal, which is
+strictly stronger than a counter would be. The manifest reports
+`ordering_enforcement: "raise"` alongside the count so an auditor does not read a
+green light that was wired to always be green.
 
 ### 4.2 `assert_ordered` widened to `unix_time` — STILL MISSING
 
@@ -1192,4 +1190,4 @@ also composes with D-N10: the pre-test replay is a cold-reset pass over
 | the schema deltas of D8 | `gsql/schema/schema.gsql` r4 header, and `run_manifest.json` for everything that was a `Ctl_*` field |
 | the link-prediction arm's specifics (D5) | nowhere; retired with the arm |
 | fold geometry and fold-width reasoning (D10) | nowhere; one stream, four calendar splits |
-| the refusal list for attributes | `docs/_r4_schema_spec.md` §10, which is longer and has the reasons |
+| the refusal list for attributes | `src/tfgnn/contract.py`, which is the enforced list; `DECISIONS.md` D-R6 has the reasons |

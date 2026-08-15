@@ -2,14 +2,17 @@
 
 Every number here was read from the live TigerGraph instance on 2026-08-06 against
 graph `TransactionFraud_GNN`, by interpreted GSQL over the full vertex set. Nothing
-in this file is an estimate, a plan, or carried over from the retired eight-arm era.
+in this file is an estimate, a plan, or carried over from the retired pre-pivot era.
 
 Reproduce with `python -m tfgnn.probe.profile` (see §9 for the exact queries).
 
-> **This file supersedes `docs/GENERATOR.md` as the description of the data.** There is
-> no generator: the corpus is resident and was loaded outside this repository. The
-> parameters in `GENERATOR.md` (200k parties, 25k merchants, 36M events, six planted
-> mechanisms) describe a corpus that was never built and do not match what is loaded.
+> **This file is the description of the data, and the only one.** There is no
+> generator: the corpus is resident and was loaded outside this repository. An
+> earlier design specified an in-repo seeded generator (200k parties, 25k
+> merchants, 36M events, six planted mechanisms); that corpus was never built,
+> its spec has been deleted, and none of its parameters match what is loaded.
+> One consequence is load-bearing and appears throughout the docs: there are **no
+> mechanism labels**, so mechanism-stratified recall is not available.
 
 ---
 
@@ -258,15 +261,15 @@ be checked before either is used.
    breach cohort (27 merchants over 100 compromised cards, one at 1,809) is the
    two-hop signal worth building for. Device rings are a real but smaller second.
    Party-PII rings are not worth load-bearing weight.
-3. **The honest baseline is not XGBoost — it is a counter.** Given §3.1, a
+3. **The first baseline to clear is a counter, not a tree.** Given §3.1, a
    point-in-time "days since this card's last confirmed fraud" feature will be very
    strong on its own. Any claim for the fused model has to clear that, and the
    ablation matrix must include it. This is cheap and it is the comparison a reviewer
-   will make first.
+   will make first. The tabular reference model (`train/tabular.py`) is the second.
 4. **Constant and duplicated columns must be dropped at the schema-contract level**
-   (§4), not silently carried as dead input width. The r4 era measured that dead input
-   slots actively cost accuracy: 44 of 96 memory slots carrying nothing scored 0.1888
-   against memory-only's 0.3964.
+   (§4), not silently carried as dead input width. The pre-pivot era measured that
+   dead input slots actively cost accuracy: 44 of 96 memory slots carrying nothing
+   scored 0.1888 against memory-only's 0.3964.
 5. **The evaluation window is 120 days shorter than the corpus.** Splits must be laid
    out on the mature stream, not the raw one.
 
@@ -291,23 +294,31 @@ both evaluation windows are fully mature and contain both classes.
 
 ## 8. Query-surface status
 
-**1 of the 29 queries in `gsql/` is installed**, and its body does not match
-the repository:
+**All 33 queries in `gsql/` are installed and in sync with the repository**,
+verified against the live instance on 2026-08-12:
 
 ```
-dynamic endpoints on TransactionFraud_GNN:
-  tfgnn_validate_graph        <- stale body, counts only
+graph: TransactionFraud_GNN
+installed: 33/33
 ```
 
-The other 28 — every export page, both manifests, all four temporal-context
-operations, all three profiling queries — have **never been compiled** against this
-instance. Installing them is step 1 of any export work, and it is where the
-"CASE-expression locals inside ACCUM" risk recorded in `SUMMARY.md` gets settled.
+An instance-side listing confirms there are **no extra queries** beyond the
+registry and none missing — the pre-pivot query surface is fully gone, not
+merely superseded. Re-check with:
 
-The old graph `TF_GNN` no longer exists on the instance. `.env` still names it
-(`GRAPHNAME=TF_GNN`) and must be updated to `TransactionFraud_GNN`.
+```
+PYTHONPATH=src .venv/bin/python -m tfgnn.tigergraph.install --check
+```
 
----
+Note that `--check` intersects the instance against the repo registry, so it
+reports coverage rather than drift: it cannot see a stale query the registry no
+longer names. The zero-extras result above came from comparing
+`Client.installed_queries()` against `queries.BY_NAME` directly.
+
+One query is installed but cannot run at full scale:
+`tfgnn_validate_point_in_time_topology` OOMs the instance at 43.8M transactions
+(`System Memory in Critical state`). It needs to page. It is a validation query,
+not an export dependency.
 
 ## 9. Reproducing this file
 

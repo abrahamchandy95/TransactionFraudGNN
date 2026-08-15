@@ -1,4 +1,4 @@
-# TF_GNN — stopping a payment before it completes
+# TransactionFraud_GNN — stopping a payment before it completes
 
 One supervised graph neural network reads a payment authorization and returns a
 fraud logit. It fuses a **TGN memory** over the per-entity event stream with a
@@ -194,9 +194,8 @@ The steps below are the ones `make` does *not* do, because they need `.env` and
 a reachable instance. Nothing pip-installs this project; entry points need
 `PYTHONPATH=src`.
 
-**`.env` currently names the deleted graph `TF_GNN` and must be changed to
-`TransactionFraud_GNN`.** `Settings` refuses to start otherwise, with that
-message.
+`.env` names `GRAPHNAME=TransactionFraud_GNN`. `Settings` refuses to start on
+the old `TF_GNN` name, with that message.
 
 Report what is and is not installed:
 
@@ -229,7 +228,7 @@ PYTHONPATH=src .venv/bin/python -m tfgnn.export.run --cutoff-seq 38779423 --labe
 | | |
 |---|---|
 | GSQL schema | applied; 12 vertex types, 16 forward + 16 reverse edges, 43.8M transactions loaded |
-| GSQL queries | **29 of 29 installed and compiled**, after three GSQL fixes — [`docs/INSTALL_AND_EXPORT.md`](docs/INSTALL_AND_EXPORT.md) §1 |
+| GSQL queries | **33 of 33 installed and compiled**, instance in sync with the repo registry — [`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md) §8 |
 | corpus profile | **measured** — [`docs/CORPUS_PROFILE.md`](docs/CORPUS_PROFILE.md) |
 | hard gates | run: 43 gates, **3 violated**, all understood — §2 of the same doc |
 | export client | **run against the instance**; a 30,001-event pilot exported and reconciled |

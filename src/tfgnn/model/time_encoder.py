@@ -53,9 +53,14 @@ def bounded_age(
     """`(log1p_age, seen_float)`, both `[N]`, safe to feed anything.
 
     `now_ms` and `last_update_ms` are int64 milliseconds. The subtraction happens
-    in int64 -- doing it in float32 would quantize a ~1.7e12 stamp to ~128ms
-    steps and silently destroy every sub-second delta, and float64 is
-    unavailable on Apple MPS.
+    in int64 because float32 cannot hold these stamps: a ~1.7e12 ms value lies in
+    [2**40, 2**41), where consecutive representable float32s are 2**17 = 131,072
+    ms apart -- roughly TWO MINUTES. Every delta shorter than that collapses to
+    zero, which takes the whole card-testing burst window with it, not merely the
+    sub-second deltas. (An earlier version of this note said "~128ms steps"; that
+    is the ulp at a ~1.7e9 SECONDS stamp, carrying a millisecond label. Verified:
+    np.spacing(np.float32(1.7e12)) == 131072.0.) float64 is unavailable on
+    Apple MPS, so int64 is the only correct choice.
     """
     delta = (now_ms - last_update_ms).clamp(min=0, max=MAX_AGE_MS)
     seen_f = seen.to(torch.float32)

@@ -1,11 +1,8 @@
-# Decisions — r4
+# Decisions
 
-What this project decided, and why. Replaces `docs/legacy/DECISIONS_DRAFT.md`,
-which specified a four-stage XGBoost comparison against IBM TabFormer and is
-preserved unedited as a record of a different project. Nothing in the legacy
-directory describes the current code.
+What this project decided, and why.
 
-Readable from zero: you do not need to have seen the old project. Where a
+Readable from zero: you do not need to have seen the pre-pivot project. Where a
 decision only makes sense against something that was tried and cost something,
 the measurement is quoted inline with where it came from.
 
@@ -14,12 +11,16 @@ the measurement is quoted inline with where it came from.
 `docs/DECISIONS_LEAK_CONTROL.md` owns `D0`–`D10`, `D-L1`, `D5-R1`/`D5-R2` and
 the `D-N` series. Leak decisions are **cross-referenced, never restated** here —
 two copies of a leak rule is how the copies diverge and the weaker one gets
-enforced. `docs/_r4_schema_spec.md` is the reconciled working spec this record is
-drawn from; where a section number appears below (§4.5, §9.5) it is a section of
-that file.
+enforced.
 
-The authority order, when two documents disagree: the spec, then this file, then
-the GSQL and Python headers, then anything in `docs/legacy/`.
+The authority order, when two documents disagree:
+[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) for anything about the data, then this
+file, then the GSQL and Python headers. **Source paths under `src/tfgnn/stage2/`,
+`src/tfgnn/stage4/`, `src/baseline/` and `features_meta.py`, and GSQL paths under
+`gsql/identity/`, `gsql/aggregates/`, `gsql/lifecycle/`, `gsql/prepare/`,
+`gsql/projection/` and `gsql/topology/`, belong to the pre-pivot tree and no
+longer resolve**; they are kept as the record of what
+was measured and where, not as navigation.
 
 ---
 
@@ -27,26 +28,10 @@ the GSQL and Python headers, then anything in `docs/legacy/`.
 
 ### D-P1. One supervised graph neural network scores one payment transaction and emits a logit
 
-No XGBoost. No baseline arms. No comparison to anything.
-
-The project **was** an eight-arm comparison harness: one XGBoost model trained
-repeatedly on byte-identical rows, differing only in which feature blocks it
-received (raw → + aggregates → + graph → + R-GCN embeddings → + temporal →
-+ TGN embeddings → + pair scores → R-GCN swap), every comparison a paired
-percentile bootstrap on the difference between two arms. The question was "how
-much does the graph add on top of what XGBoost already has?"
-
-It measured this, on test AUC-PR:
-
-| arm | test AUC-PR |
-|---|---|
-| raw | 0.1711 |
-| + aggregates | 0.2051 |
-| + graph (37 defined / 16 surviving columns) | 0.2150 |
-| **+ nine row-temporal features** | **0.5631** |
-
-R-GCN embeddings measured **−0.0231**. TGN embeddings added no measurable signal
-once XGBoost already held the temporal features.
+No baseline arms, and no comparison harness. The project was previously a
+multi-arm harness that fed graph embeddings to a tabular model and asked "how
+much does the graph add on top of what the tree already has?" That framing is
+retired — see D-R4.
 
 Three reasons for the pivot, in order of weight.
 
@@ -60,7 +45,7 @@ the experiment never tested what it was built to test.
 
 **2. The comparison design capped what any GNN could contribute.** Handing 128
 dense dimensions to a tree that thresholds one dimension at a time is the worst
-available consumer for an embedding, and every arm was scored *after* XGBoost
+available consumer for an embedding, and every arm was scored *after* the tree
 already held the strongest hand-built features. The nine row-temporal features
 were worth **+0.3482**, roughly **35×** the entire 37-defined/16-surviving graph
 block (**+0.0098**); `row_pair_gap_seconds` alone was **16.6% of total gain**
@@ -75,10 +60,12 @@ has no arm table.
 
 ### D-P2. Reason 1 has an expiry date, and that changes what goes on the record
 
-Degeneracy was a property of a corpus with 1,027 merchants. r4 regenerates with
-**25,000**, which is the fix. So every retirement justified by "the structure was
-degenerate" must be re-justified on a ground that survives the fix, or it will be
-correctly re-proposed the moment the new corpus is non-degenerate.
+Degeneracy was a property of a corpus with 1,027 merchants. The resident corpus
+has **3,692**, and the fan-out is no longer degenerate: 27 merchants are the
+common point of purchase for over 100 distinct compromised cards each, one for
+1,809 ([`CORPUS_PROFILE.md`](CORPUS_PROFILE.md)). So every retirement justified by
+"the structure was degenerate" must be re-justified on a ground that survives
+that, or it will be correctly re-proposed.
 
 The worked example is `Card_Card` / `Merchant_Merchant`: the reason on record is
 **leakage, not utility** (D-R3). `src/tfgnn/stage2/schema_spec.py` is explicit
@@ -90,18 +77,27 @@ utility argument must not be the one recorded.
 There is one model, so there is no lift to report. Two instruments replace the
 comparison, and both are pre-committed rather than chosen after the fact:
 
-- **Per-mechanism recall** via the diagnostics join on `fraud_mechanism`
-  (`data/corpus/diagnostics/`). Recall on the contagion mechanism (35% of fraud,
-  the only genuinely two-hop signal) against the i.i.d. arm (10%) is the number
-  that decides whether the graph earned anything. An aggregate AUC-PR cannot
-  distinguish "caught contagion" from "caught card-testing twice as well and
-  contagion not at all" — which is precisely how the eight-arm result could have
-  been misread.
+- **The tabular reference model** (`src/tfgnn/train/tabular.py`): a
+  `HistGradientBoostingClassifier` on the same encoder columns, the same causal
+  split and the same label clock, reported as `reference_models.hgb_raw`. It is
+  not an arm — it never receives an embedding and never competes for the
+  checkpoint. It answers the one question the null baselines cannot: how much do
+  the temporal memory and the R-GCN add over the same columns with no graph and
+  no sequence. If the fused model does not clear it on AUC-PR with a paired
+  interval excluding zero, the graph added nothing.
 - **The paired null-structure run** (`D7.1`, promoted from a listed item to a
   gate). A run without a paired null-structure regenerate reports nothing.
 
 Both are read on **val** for any architecture choice. Test is read once
 (`D-N9`).
+
+**Per-mechanism recall is not one of them, and cannot be.** The pre-pivot plan
+was to join a diagnostics table and report recall on the contagion mechanism
+separately, because an aggregate AUC-PR cannot distinguish "caught contagion"
+from "caught card-testing twice as well and contagion not at all".
+The resident corpus was loaded outside this repository and carries no mechanism
+labels, so that instrument does not exist. This is a real loss of resolution and
+is recorded as such rather than quietly dropped.
 
 ---
 
@@ -181,10 +177,9 @@ over 7,918 parties** left that relation inert. Four keys over two layers is
 weight matrix is the fix, and it is the same parameter-sharing argument that
 gives all five relations one shared time encoder (`D-T3`).
 
-**Per-mechanism attribution does not need relation keys.** It comes from the
-diagnostics join on `fraud_mechanism`, not from the relation topology. A
-TigerGraph `DISCRIMINATOR(endpoint_kind)` would be invisible to `HeteroConv`
-anyway; the collapse is an edge **feature**, not a discriminator.
+**Per-kind attribution does not need separate relation keys.** A TigerGraph
+`DISCRIMINATOR(endpoint_kind)` would be invisible to `HeteroConv` anyway; the
+collapse is an edge **feature**, not a discriminator.
 
 The export is **long, one row per (pair, endpoint kind)**, so the multi-hot and
 the minimum endpoint degree are aggregated **per seed** over admitted rows rather
@@ -201,9 +196,10 @@ it is 25× worse. Geography's useful form is per-pair and already ships:
 
 ### D-M4. The three identity relations are DERIVED AT EXPORT, not DDL edge types
 
-`same_holder`, `same_entity` and `shares_pii` are export products under
-`data/corpus/static_relations/`. No `Card_Same_Holder`, `Card_Same_Entity_Card`
-or `Card_Shares_{Device,IP,Phone}_Card` vertex-to-vertex edge is declared.
+`same_holder`, `same_entity` and `shares_pii` are **export products**, derived by
+`gsql/export/exports_relations.gsql`. No `Card_Same_Holder`,
+`Card_Same_Entity_Card` or `Card_Shares_{Device,IP,Phone}_Card`
+vertex-to-vertex edge is declared.
 
 The repo's own precedent settles it. `gsql/export/export_graph_edges.gsql:79`
 says of `Party_Shares_Device` / `Party_Shares_IP` that they are "NOT database
@@ -481,187 +477,76 @@ silently.
 
 ## 4. The corpus
 
-The generator is in-repo and seeded. One `manifest.json` records every fitted
-parameter and every realized figure a gate compares against.
+**[`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) is the description of the data and the
+authority for every number.** The corpus is real, resident, and was loaded
+outside this repository: 43,798,919 transactions over three calendar years,
+3,692 merchants, fraud prevalence 0.1198%.
 
-### D-C1. 200,000 parties, ~260,000 cards, 25,000 merchants
+**D-C1 through D-C5 are RETIRED.** They specified an in-repo seeded generator —
+200,000 parties, 25,000 merchants, 36M transactions over 18 months, six planted
+fraud mechanisms with a diagnostics table, a top-merchant reach gate — for a
+corpus that was never built. The spec is deleted; git history holds it. Nothing
+in it matches what is loaded, and the two consequences that matter downstream are:
 
-1.33 cards per party (75/19/5/1% at 1/2/3/4–6 cards) is a **modeling choice**
-representing one issuer's share of a wallet, not a population figure — real US
-adults hold ~3.8 credit cards. Two-state Markov dormancy; 18% of cards closed
-mid-window (14 points routine, 4 points fraud-driven, so a recently-opened card
-is 3.5× more likely to be a routine reissue than a fraud-driven one); 55% of
-cards opened before the stream starts, 45% during it.
+- **There are no mechanism labels.** Mechanism-stratified recall is not
+  available, so the instrument D-P3 originally leaned on does not exist. See
+  D-P3 for what replaced it.
+- **There are no generator gates.** Contagion oracle strength, benign co-use
+  rate, label-independent covariates and the reach band were all things a
+  generator was to be *held to*. On a real corpus they become things to
+  *measure*, and where they have been measured the answer is in the profile.
 
-A `Card` with **zero** transactions is legal, not a generator bug: it is the
-"issued, then sat unused" shape that `Card.opened_unix_time` exists to expose,
-and cards are opened through the last day of the window.
-
-### D-C2. 36,000,000 transactions is a TARGET; per-card intensity is the free parameter
-
-The naive product does not reach it. 45% of cards open mid-window and average ~9
-months of exposure, and 18% close early, so 260,000 cards over 549 days lands
-near **25–28M**. The brief fixes 36M, so intensity (or card count) is solved to
-hit it. Gate: realized total within **0.5%** of 36M, recorded in the manifest.
-
-The same over-determination shows up one level down and must be **solved
-jointly, not asserted separately**: a card's transaction count is fixed both by
-its intensity and by the sum of per-pair repeat rates over its merchant
-repertoire. An occasional card at 2.2 transactions/month over 18 months has 39.6
-transactions across 27 pairs (1.47 per pair), while a category table's
-subscription repeat rate of 17 would consume 43% of that card's entire budget
-from one merchant. Resolution: **repeat rate is conditioned on card intensity and
-repertoire size is solved per card**, with the manifest recording the realized
-first-visit share rather than a nominal 27.
-
-### D-C3. 25,000 merchants, and reach is the gate that everything else is fitted to
-
-Reach is the constraint; volume follows. The degeneracy being fixed is one
-merchant at 51% of cards.
-
-Implement as a **finite rank-Zipf normalized by the generalized harmonic
-`H(s, 25000)`, never by `zeta(s)`.** This is not a detail.
-`numpy.random.zipf(a)` samples `P(k) ∝ k^-a / zeta(a)`, and
-`1/zeta(2.0) = 60.8%`, `1/zeta(2.5) = 74.5%` — so implementing the brief's
-"exponent 2.0–2.5" that way puts **61–75% of all transactions on one merchant**,
-strictly worse than the 51%-of-cards degeneracy being fixed.
-
-**`s` is a fitted parameter recorded in the manifest, and the gate is the
-authority.** Do not publish an `alpha → s` formula; the one that was proposed
-(`s = 1/(alpha-1)`) is neither of the two standard mappings and its own author
-then used a value outside its derived range.
-
-| gate | value |
-|---|---|
-| top-merchant **card reach** | in `[8%, 12%]` |
-| top-merchant transaction share | `< 0.15` |
-
-At `s = 0.52`, `H(0.52, 25000) = 267.47` and `p(rank 1) = 0.3739%`, so with a
-per-card merchant repertoire of 27 the top merchant reaches
-`1 - (1 - p)^27 = 9.62%` of cards = 25,009 of 260,000 — inside the gate.
-**The gate binds the repertoire too**: repertoire 20 gives 7.22% and repertoire
-35 gives 12.29%, so the two parameters are fitted together.
-
-**Say in the report** that real top-merchant household reach is far higher (US
-panel data puts the largest grocer near 90% of households annually), so 8–12% is
-a **deliberate understatement** chosen to keep the graph non-degenerate. That is
-a modeling choice, not a measured fact about payments.
-
-Physical merchants are restricted to the card's home city plus a ~5% out-of-area
-tail, which is what makes `pair_home_distance_km` informative.
-
-### D-C4. Six planted fraud mechanisms, at 0.13% prevalence
-
-~46,800 fraudulent rows over ~15,500 cards.
-
-| mechanism | share | what it is |
-|---|---|---|
-| compromised-merchant contagion | 35% | merchant `M` breached over `[b_start, b_end]`; a card that shopped at `M` in the window goes bad 2–30 days later **at other merchants** |
-| ring / mule | 20% | k parties sharing identity or infrastructure, bursting together |
-| card testing | 15% | small probes then a large hit, often within the same second |
-| bust-out | 10% | issued, quiet, then terminal spend inside the card's own category-mix 99th percentile |
-| device / IP sharing | 10% | account takeover, visible only through `Party_Has_Device` / `_IP` attachment times |
-| i.i.d. baseline | 10% | undetectable by construction |
-
-Each mechanism is stamped on the fraudulent transaction in
-`data/corpus/diagnostics/` and **never** on the fact vertex. `fraud_mechanism` is
-the most attractive and most destructive column in the corpus; the three
-enforcement layers that keep it out of the model are `D-N5`.
-
-Two of these are gated rather than maximized, and both gates point the same way —
-a generator strong enough to make the task easy measures the generator:
-
-- **Contagion.** Oracle check: score 1 if this card transacted at a merchant
-  inside a compromise window strictly before this transaction, else 0. That
-  oracle's test AUC-PR must be **under 0.35** and its precision **at or under
-  0.02**.
-- **The i.i.d. arm is not re-drawn.** Those 4,680 rows are a simple random sample
-  from the completed stream — no re-drawing of amount, merchant, time, category,
-  `error` or `use_chip`. Their job is to be undetectable: they are the
-  irreducible-error floor that caps achievable recall. Making them "a bit
-  detectable" so the headline number looks better is refused. They are also
-  **not** `D7.1`: a 10% i.i.d. subset inside a corpus whose other 90% is
-  structure-correlated measures recall on unstructured rows, not the presence of
-  pipeline leakage.
-
-### D-C5. The ring mechanism SPLITS into document rings (~40%) and infrastructure rings (~60%), and the split is not optional
-
-- **Document rings, ~40%**: share phone / phone-hash / address / birthdate. ER
-  **merges** them, so they arrive as `same_entity`.
-- **Infrastructure rings, ~60%**: share 1–2 devices and 1–3 IPs, and often an
-  address, with **no** phone/name/DOB overlap. ER leaves them as singletons, so
-  they are reachable **only** via `shares_pii`.
-
-The reason it is not a tuning knob: `Party_Has_Phone_Hash` **is** on the ER match
-surface (`gsql/identity/03_match_parties.gsql`), so a ring that uniformly shares
-phone+device+address collapses into **one** `Resolved_Entity` — which
-`gsql/schema/schema.gsql:836-846` names as the failure that *deletes the
-structure the model exists to detect*. A uniform ring definition therefore has
-only bad outcomes: all-document rings make `shares_pii` decoration, all-
-infrastructure rings make `same_entity` empty, and either way one of two relation
-keys is fitted on nothing — the `7 Same_As edges over 7,918 parties` outcome
-again. Split, both relations carry distinct structure and neither is redundant.
-
-The corollary is `D-N6`, and it is a corpus **requirement**, not a nicety: if the
-only parties sharing phone+device+address are planted ring members, the mere
-**existence** of a `shares_pii` edge is the ring label, and no argument about
-onsets, degrees or multi-hots rescues it. The generator plants households,
-offices and shared-landline noise at a declared rate and emits a benign-co-use
-group diagnostic. Gate: `P(ring member | shares a device) < 0.05`, and the same
-for every other kind.
+Two decisions from that section survive on their own merits, because they
+constrain how this corpus is used rather than how a corpus was to be made.
 
 ### D-C6. Per-attachment identity stamps — the single premise the static relations rest on
 
 Every `_at_onset` column assumes `Party_Has_Card` and `Party_Has_Device` / `_IP`
-carry a **per-attachment** stamp. In r3 they do not.
-`gsql/validate/assert_edge_stamp.gsql:52` records `Party_Has_Card`'s stamp as
-"the party's first-transaction rank -- an observability lower bound, deliberately
-NOT the destination's rank", and `Party_Has_Std_*` as the party's first-seen rank,
-"identical on every tenure, and was silently wrong for exactly that reason until
-2026-07-30". Under that stamping, `MAX`-of-two-attachments is a **rename**,
-`holder_card_count_at_onset` equals the party's **final** card count — verbatim
-the leak `gsql/schema/schema.gsql:926` names — and
-`endpoint_party_degree_at_onset` reads the party's final PII set.
+carry a **per-attachment** stamp: the moment that party was first observed
+holding that value, so a device acquired in month 14 stamps month 14.
 
-r4 regenerates the corpus, so the generator owns the stamps: the moment that
-party was first observed holding that value, which for a device acquired in month
-14 is month 14. The mandatory gate (`D-N1`, spec §4.6) is measured on the loaded
-data, not asserted from a provenance label: for every party with ≥2 edges of a
-given `Party_Has_*` type, the count of **distinct** stamps must exceed 1 for at
-least 60% of such parties, and the corpus-wide fraction of parties whose stamps
-are all identical is **reported**. A corpus that fails is an r3-style lower-bound
-corpus and **no `_at_onset` column may be built on it.**
+Under the pre-pivot stamping they did not. `Party_Has_Card` carried the party's
+first-transaction rank — an observability lower bound, deliberately not the
+destination's rank — and `Party_Has_Std_*` carried the party's first-seen rank,
+identical on every tenure. Under that stamping, `MAX`-of-two-attachments is a
+**rename**, `holder_card_count_at_onset` equals the party's **final** card count,
+and `endpoint_party_degree_at_onset` reads the party's final PII set.
 
-### D-C7. Splits are calendar time, and the seasonality is shaped so `split_id` cannot become a label proxy
+**Whether the resident corpus carries per-attachment stamps is unmeasured**, and
+it is not something this document can assert on the corpus's behalf. The gate is
+`D-N1`: for every party with ≥2 edges of a given `Party_Has_*` type, the count of
+**distinct** stamps must exceed 1 for at least 60% of such parties, and the
+corpus-wide fraction of parties whose stamps are all identical is reported. It is
+measured on the loaded data, never inferred from a provenance label. **A corpus
+that fails it is a lower-bound corpus and no `_at_onset` column may be built on
+it.** Until the gate has run, every `_at_onset` column is provisional.
 
-One stream, four UTC boundaries in the manifest, no forward chaining and no
-k-fold:
+### D-C7. Splits are calendar time, read once
 
-| split | `split_id` | days | role |
-|---|---|---|---|
-| warm-up | 3 | 92 | updates memory, **no loss** |
-| train | 0 | 304 | loss |
-| val | 1 | 61 | selection |
-| test | 2 | 92 | read once |
+One stream, four UTC boundaries, no forward chaining and no k-fold. The measured
+boundaries are in [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md) §7 and implemented in
+`src/tfgnn/data/splits.py`; warm-up updates memory and takes no loss, train takes
+the loss, val owns every selection decision, and test is read **once** (`D-N9`).
 
-Row counts are **not** proportional to days, because the holiday multiplier puts
-Nov–Dec in both train (Y1) and test (Y2). `assert_cardinality`'s per-split
-histogram is compared to the manifest for **exact** equality: the dangerous
-direction is real training rows mislabeled 3, which silently shrinks the
-training set and reads as a modeling result.
+Three rules bind regardless of where the boundaries land:
 
-Seasonality is two-peak intra-day (peak:trough ≈ 15:1), intra-week with Fri/Sat
-highest, and an annual Nov–Dec ramp peaking ~1.55 with a Dec 25 dip. **Fraud
-prevalence is held FLAT** at 0.10–0.17% every month, with all 18 monthly values
-in the manifest: the holiday multiplier raises volume, not rate, so `split_id`
-cannot become a partial label proxy. **The split geometry is favorable and must
-not be lost** — train contains the Nov–Dec Y1 peak and test the Nov–Dec Y2 peak,
-while warm-up and val contain none, so both the fitted and the scored window see
-one holiday season. Record the boundaries and the multiplier curve so a future
-window shift is visible.
+1. **The per-split row histogram is checked for exact equality against the
+   manifest.** The dangerous direction is real training rows mislabeled as
+   warm-up, which silently shrinks the training set and reads as a modeling
+   result rather than an error.
+2. **Row counts are not proportional to days**, so a proportionality check is not
+   a substitute for the histogram.
+3. **The evaluation windows must be fully mature.** This corpus adjudicates every
+   legitimate row at exactly 120.0 days, so a window that is not mature carries
+   rows whose label is asserted from evidence that does not exist yet — and
+   `label_known` is the only correct filter. This is the constraint that makes
+   the usable stream 120 days shorter than the corpus.
 
-Test is read **once**. The six rolling-origin sub-windows are reported together,
-after selection is closed (`D-N9`).
+A fourth rule was inherited from the generator era and **no longer holds as
+stated**: seasonality was to be *shaped* so that fraud prevalence stayed flat
+month to month and `split_id` could not become a partial label proxy. On a real
+corpus, prevalence is whatever it is. If it drifts across the split boundaries,
+that is a measured hazard to report, not a generator parameter to retune.
 
 ---
 
@@ -735,9 +620,10 @@ per-attachment onsets and are therefore admissible per seed.
 
 `Has_Interaction_With_Merchant` goes with them: its stated job was to be the
 cutoff guard for the two projections. Its one useful column,
-`home_distance_km`, moves to the generator's pair file
-(`data/corpus/pairs/`, joined into the stream on `(card_number, merchant_id)`)
-as `pair_home_distance_km`. Also retired with the graph block:
+`home_distance_km`, was to move to a per-pair side file joined into the stream on
+`(card_number, merchant_id)` as `pair_home_distance_km`. **That file was a
+generator product and does not exist**, so the pair-distance feature is currently
+unavailable rather than relocated. Also retired with the graph block:
 `Community` / `Has_Community` (nothing wrote them; `cid` depended on `getvid` and
 was never stable across reloads), `Merchant_Category` / `Merchant_Assigned`
 (their six aggregates were near-global constants at 10 categories and worse at
@@ -747,22 +633,21 @@ was never stable across reloads), `Merchant_Category` / `Merchant_Assigned`
 inconsistent representations of one fact), and `fastrp`, which ran on the
 degenerate `Card_Card`.
 
-### D-R4. XGBoost, and the arm table
+### D-R4. The arm table
 
-**Retired.** `src/baseline/` retires with it. Replaced by one logit from one
-model (`D-P1`), and by `D-P3`'s two instruments as evidence.
-
-The eight arms' **numbers** remain quotable as measurements of a corpus and a
-pipeline that existed — they are cited throughout this file — and as nothing
-else. `docs/legacy/README.md` is their home.
+**Retired**, along with the `src/baseline/` tree that implemented it. Replaced by
+one logit from one model (`D-P1`), and by `D-P3`'s instruments as evidence. The
+ID is kept because `D-A1` and [`RESULTS.md`](RESULTS.md) both define the current
+tabular reference model by contrast with it.
 
 ### D-R5. The paired-bootstrap lift machinery
 
-`src/baseline/metrics.py:302` (`paired_bootstrap`) and `:150`
-(`bootstrap_aucpr`) are **retired**: a paired bootstrap on the difference between
-two arms needs two arms, and there is one model.
+`paired_bootstrap` and `bootstrap_aucpr` are **retired** with the baseline tree:
+a paired bootstrap on the difference between two arms needs two arms, and there
+is one model.
 
-Replaced by the null-structure control (`D7.1`) and per-mechanism recall on val.
+Replaced by the null-structure control (`D7.1`) and the tabular reference model
+(`D-A1`) on val.
 
 Reporting consequence, stated so it is not quietly lost: the null-structure
 control **is** a paired comparison — the same pipeline on two corpora — so a
@@ -773,16 +658,16 @@ difference carry uncertainty. This is a reporting requirement inferred from
 
 ### D-R6. Target encoding
 
-`src/baseline/features.py:53` (`TargetEncodingPlan`) and `:191`
-(`_target_encode`) are **retired** with XGBoost — and would be refused in r4 on
-their own merits, so they must not come back as "a merchant embedding".
+`TargetEncodingPlan` and `_target_encode` are **retired** with the baseline tree
+— and would be refused on their own merits, so they must not come back as "a
+merchant embedding".
 
 Target/label encoding of `merchant_id`, category, `use_chip` or `error` is
 `Merchant.fraud_proximity` in tabular clothing, and a 25,000-way identity is
 entity fingerprinting. The measured price of fingerprinting in this repo:
 `entity_scale.py` measured `avg_txn_amount` alone acting as a primary key for
 14,363 cards, with train ROC-AUC rising 0.904 → 0.983 while test **fell** 0.896 →
-0.829. The eight-arm era also measured the model routing around a missing feature
+0.829. The pre-pivot era also measured the model routing around a missing feature
 by memorizing merchant identity, so this is a known attractor, not a
 hypothetical. The sanctioned substitute is the **category one-hot**, on the
 merchant **node** (never on the card↔merchant edge, where it is constant per
@@ -864,8 +749,8 @@ its *argument* is carried over intact to the static relations' shared admission
 field), `D8.2`–`D8.6` (`Ctl_Feature_Snapshot`, replaced by `run_manifest.json`
 plus assertions that **raise**), `D8.7` (edge-level
 `train_mask`/`val_mask`/`test_mask`), and `D-L1` (the dormant label block,
-deleted from the DDL: as specified, `label_available_unix_time > 0` **is**
-`is_fraud` bit for bit).
+deleted from the DDL: as specified, a positive adjudication stamp **was** the
+label bit for bit).
 
 ---
 
@@ -1096,7 +981,7 @@ is `t` up to a shift and an uncapped age would be monotone in calendar time.
 
 ### D-A1. `hgb_raw`: a tabular reference model, and why it is not `D-R4` returning
 
-`D-R4` retired XGBoost as an **arm**: one of eight competitors in a comparison
+`D-R4` retired the tabular model as an **arm**: a competitor in a comparison
 harness, scored after it, and used as a consumer of GNN embeddings. That
 retirement stands. Nothing here reinstates an arm table, an embedding consumer,
 or target encoding (`D-R6`).
