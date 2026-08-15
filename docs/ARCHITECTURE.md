@@ -1,19 +1,16 @@
 # Architecture
 
-**A supervised graph neural network scores each payment and emits one fraud
-logit.** 
+**A supervised GNN scores each payment event and emits one fraud logit.** 
 
-Three things reach the model at that moment: the payment's own attributes, the
+Three things reach the model at evaluation: the payment's attributes, the
 state its card, merchant and device carry from every earlier payment, and the
-neighborhood those three entities sit in. A TGN memory holds that per-entity
-state and advances it along the event stream; a typed R-GCN reads the
-neighborhood, whose node features are that same memory. One head consumes all
-three, trained on the fraud label directly. The payment's own attributes are the
-smallest of the three. The rest is history, so every number the model reads must
-come from strictly before the payment being scored. Everything below is how that
-is achieved.
-
-Companion documents this one defers to, each owning one thing
+neighborhood. 
+A TGN memory table holds that per-entity state and advances it along the event stream
+while a typed R-GCN reads the neighborhood, whose node features are that same memory. 
+One head consumes the TGN table, R-GCN relations, and features, and these are
+trained on the fraud label.
+Importantly, every number the model reads must come from strictly before the payment 
+being scored.
 (`REFERENCES.md` holds the upstream TGN/TGAT provenance, `CUDA.md` the GPU
 setup):
 
