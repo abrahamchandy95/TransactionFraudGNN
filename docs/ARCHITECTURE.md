@@ -69,8 +69,7 @@ measured off a particular instance belong in
 [`CORPUS_PROFILE.md`](CORPUS_PROFILE.md); numbers a particular run produced
 belong in its metrics JSON; neither belongs here.
 
-Top to bottom, each stage below names what the payment *is* at that point. The
-last box is where preprocessing stops and "The model" takes over.
+End to End workflow
 
 ```
 TigerGraph · the graph of record
@@ -116,13 +115,13 @@ columns the encoder finds on the train window; every run records the value it
 got under `encoder_features` in its metrics payload. `page_size` and
 `batch_size` are flags with Makefile defaults.
 
-### 1.1 Pass one: fitting the encoder, before anything is encoded
+### 1.1 Fitting the encoder, before anything is encoded
 
 `stream.source.bootstrap_remote` walks the window with **two REST calls per
 page** and never asks for the label query at all. It learns three
 things:
 
-| product | what it is | how it is derived |
+| product | Description | how it is derived |
 |---|---|---|
 | the dense entity index | external id → row, minted once | sorted union of the Card/Merchant/Device ids seen on the endpoint pages, so it covers entities *active in the window* |
 | the split cuts | row quantiles 15 / 55 / 15 / 15 | the `event_ts_ms` observed at those row positions, learned rather than computed from the sequence bounds |
@@ -155,7 +154,7 @@ data passes then collapse into one. It is opt-in, and
 short window and diffs every product; until that prints agreement on a given
 instance, the fast path is a hypothesis rather than a speedup.
 
-### 1.2 Pass two: one ordered walk, and the cheapest contract installed
+### 1.2 Ordered walk
 
 The fill source is three layers, each adding one thing:
 
@@ -439,61 +438,8 @@ through keys 3 and 4.
 | 3 | `("Card", "used_device", "Device")` | Card → Device | `card_device` store, filled from the same events | `time_dim` |
 | 4 | `("Device", "rev_used_device", "Card")` | Device → Card | same `card_device` store, read from the other end | `time_dim` |
 
-**Optional — `contract.OPTIONAL_RELATION_KEYS` (`contract.py:122`), off by
-default and with no builder anywhere in the training path:** four Card→Card keys,
-`same_account`, `same_party`, `shares_device_owner` and `shares_document`,
-sourced from the static Party/Account export and opt-in via `--static-relations`.
 
-They are declared so the measurement stays testable, and left off because the
-corpus says they are decoration: transactions whose owning Party shares an
-identity attribute with another Party run at **0.99×–1.14×** the base fraud rate
-(`CORPUS_PROFILE.md`, "Party-level shared-identity rings carry essentially
-nothing"). They also cost nothing until asked for — the static
-relation pages are skipped unless the export is run with `--static-relations`
-(`export/run.py:128-134`), and even with that export present no module builds
-edge tensors for them: `StreamBatcher` iterates the hardcoded `RELATION_ROUTING`
-(`stream/batching.py:66-71`), which holds only the four default keys. Adding an
-optional key to `ModelConfig.relation_keys` alone therefore builds a
-`TransformerConv` that never receives an edge — the ablation needs a builder as
-well as a config change. Nothing in `gsql/schema/schema.gsql` materializes a
-Card-to-Card edge either; keys 5–8 are derived, not DDL edge types.
-
-**`edge_dim` is one scalar shared by every key, not a per-key width.**
-`FusedFraudModel` passes `edge_dim=config.time_dim` once into `RelationalEncoder`
-(`model/fused.py:165`), which hands that same value to every per-relation
-`TransformerConv`. And every key's `edge_attr` is the shared time encoding and
-nothing else — `self.time_encoder(*_edge_age(...))` (`model/fused.py:263-265`),
-width `time_dim`. **There is no per-key evidence vector**: no holder card count,
-no bottleneck score, no PII multi-hot. `TransformerConv` does route `edge_attr`
-through `lin_edge` into both the attention key and the value
-(`model/relational.py:12-16`), so "a shared device outweighs a shared IP" remains
-buildable as an attention weighting — it is simply not built.
-
-**Three details of the relational half are bug fixes, not style**
-(`model/relational.py:18-31`):
-
-- `aggr="mean"` across relations, not `"sum"` (`relational.py:95`), so a node's
-  representation does not scale with how many relations happened to fire in a
-  given batch.
-- `root_weight=False, bias=False` on every sub-conv, for the same reason at the
-  level of one relation: with N relations delivering edges and N varying per
-  batch, each sub-conv would otherwise add its own self-transform and bias.
-- The root transform is applied **once**, outside the `HeteroConv`:
-  `norm(ELU(root(x) + messages))` per layer and per node type, with zeros
-  substituted for any node type that received no messages
-  (`relational.py:106-121,129-144`). The head therefore consumes LayerNorm'd
-  output, which is the premise of the age scaling at `fused.py:226-231`.
-
-All four keys are split **in-process from two `TemporalNeighborStore` buffers**,
-not in the DDL: `insert` writes both orientations into a single flat,
-globally-indexed store (`stream/neighbors.py:111-119`), so `RELATION_ROUTING`
-reads `card_merchant` from the merchant end for key 1 and the card end for key 2,
-and `card_device` likewise for keys 3 and 4 (`stream/batching.py:66-77`). Type
-identity comes from `MemoryLayout`'s block offsets (`model/memory.py:70-99`), the
-only place type enters the flat index. There is no export column to forget and no
-reverse name to mis-key.
-
-### 2.4 What reaches the model per event
+### 2.4 Transaction Event to Model
 
 **There is ONE row tensor, and it goes to both destinations unchanged.**
 `Batch.event_features` is `[B, event_dim]` (`src/tfgnn/model/fused.py:95`) and it is the only
